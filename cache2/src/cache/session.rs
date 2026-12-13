@@ -21,6 +21,8 @@
 use std::io;
 use std::sync::Arc;
 
+use logforth_core::Logger;
+
 use crate::cache::runtime::CacheRuntime;
 use crate::config::CacheConfig;
 #[cfg(test)]
@@ -48,8 +50,9 @@ impl CacheSession {
         paths: RegionPaths,
         format_data: DataSuperblock,
         config: CacheConfig,
+        logger: Logger,
     ) -> io::Result<Self> {
-        Self::open_with_file_system(paths, format_data, config, OsFileSystem)
+        Self::open_with_file_system(paths, format_data, config, logger, OsFileSystem)
     }
 
     #[cfg(test)]
@@ -72,6 +75,7 @@ impl CacheSession {
             paths,
             data,
             cache_config(data.geometry, index_slots, options),
+            Logger::noop(),
         )
     }
 }
@@ -81,11 +85,13 @@ impl<F: FileSystem> CacheSession<F> {
         paths: RegionPaths,
         format_data: DataSuperblock,
         config: CacheConfig,
+        logger: Logger,
         file_system: F,
     ) -> io::Result<Self> {
         let index_slots = config.storage().index_slots();
         let append_shards = config.runtime().append_shards;
-        let mut persistence = RegionPersistence::new(paths, format_data, file_system);
+        let mut persistence =
+            RegionPersistence::new(paths, format_data, file_system, logger.clone());
         persistence.acquire_exclusive(config.runtime().io_mode)?;
 
         let opened = (|| {
@@ -106,6 +112,7 @@ impl<F: FileSystem> CacheSession<F> {
                 persistence.data_superblock()?,
                 persistence.clone_data_handles()?,
                 config,
+                logger,
             )?;
             Ok((runtime, startup))
         })();
@@ -135,6 +142,7 @@ impl<F: FileSystem> CacheSession<F> {
             paths,
             data,
             cache_config(data.geometry, index_slots, RuntimeOptions::default()),
+            Logger::noop(),
             file_system,
         )
     }

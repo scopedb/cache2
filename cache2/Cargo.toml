@@ -33,7 +33,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dependencies]
 asyncband = { workspace = true }
 hashcrew = { workspace = true }
-log = { workspace = true }
+logforth-core = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]

@@ -771,6 +771,7 @@ fn foreground_stage_fixture() -> (DataSuperblock, Arc<RegionStore>, AppendStagin
     let regions = RegionStore::from_recovery(
         PartitionedIndexStorage::anonymous(64).unwrap(),
         empty_region_metadata(data, 64, REGION_SHARDS).unwrap(),
+        Logger::noop(),
     )
     .unwrap();
     let managed_memory = data_path_memory();
@@ -846,6 +847,7 @@ fn completed_record_publication_does_not_enter_region_manager() {
     let regions = RegionStore::from_recovery(
         PartitionedIndexStorage::anonymous(64).unwrap(),
         empty_region_metadata(data, 64, REGION_SHARDS).unwrap(),
+        Logger::noop(),
     )
     .unwrap();
     let regions = Arc::new(regions);
@@ -879,6 +881,7 @@ fn completed_owned_span_publishes_index_without_a_steady_state_sync() {
     let regions = RegionStore::from_recovery(
         PartitionedIndexStorage::anonymous(index_slots).unwrap(),
         empty_region_metadata(data, index_slots, REGION_SHARDS).unwrap(),
+        Logger::noop(),
     )
     .unwrap();
     let managed_memory = data_path_memory();
@@ -1158,6 +1161,7 @@ fn read_availability_errors_do_not_latch_miss_only() {
     let regions = RegionStore::from_recovery(
         PartitionedIndexStorage::anonymous(64).unwrap(),
         empty_region_metadata(data, 64, REGION_SHARDS).unwrap(),
+        Logger::noop(),
     )
     .unwrap();
     let entry = IndexEntry {
@@ -1197,6 +1201,7 @@ fn same_hash_candidate_requires_full_key() {
     let regions = RegionStore::from_recovery(
         PartitionedIndexStorage::anonymous(64).unwrap(),
         empty_region_metadata(data, 64, REGION_SHARDS).unwrap(),
+        Logger::noop(),
     )
     .unwrap();
     let managed_memory = data_path_memory();
@@ -1343,6 +1348,7 @@ fn failed_span_write_never_publishes_and_latches_miss_only() {
     let regions = RegionStore::from_recovery(
         PartitionedIndexStorage::anonymous(64).unwrap(),
         empty_region_metadata(data, 64, REGION_SHARDS).unwrap(),
+        Logger::noop(),
     )
     .unwrap();
     let managed_memory = data_path_memory();
@@ -1402,6 +1408,7 @@ fn rotation_is_committed_without_a_metadata_io_boundary() {
     let regions = RegionStore::from_recovery(
         PartitionedIndexStorage::anonymous(64).unwrap(),
         empty_region_metadata(data, 64, REGION_SHARDS).unwrap(),
+        Logger::noop(),
     )
     .unwrap();
     regions
@@ -1476,13 +1483,15 @@ fn publish_custom_clean_image(
     data: DataSuperblock,
     metadata: RegionMetadata,
 ) {
-    let mut persistence = RegionPersistence::new(directory.paths.clone(), data, OsFileSystem);
+    let mut persistence =
+        RegionPersistence::new(directory.paths.clone(), data, OsFileSystem, Logger::noop());
     persistence.acquire_exclusive(IoMode::Buffered).unwrap();
     assert!(persistence.inspect_recovery(index_slots).unwrap().is_none());
     let regions = Arc::new(
         RegionStore::from_recovery(
             PartitionedIndexStorage::anonymous(index_slots).unwrap(),
             metadata,
+            Logger::noop(),
         )
         .unwrap(),
     );

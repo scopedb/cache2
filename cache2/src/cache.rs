@@ -33,6 +33,8 @@ use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+use logforth_core::Logger;
+use logforth_core::kv;
 use tokio::task::JoinError;
 
 use crate::LatencyMode;
@@ -108,6 +110,21 @@ impl Value {
     }
 }
 
+/// Runtime dependencies injected when opening a [`Cache`].
+///
+/// Start with [`Self::default`] and assign fields before opening a cache.
+/// When unset, [`Self::tokio_handle`] defaults to the current Tokio runtime
+/// at first poll and [`Self::logger`] defaults to a no-op
+/// [`Logger`](logforth_core::Logger).
+#[non_exhaustive]
+#[derive(Clone, Debug, Default)]
+pub struct CacheDependencies {
+    /// Explicit Tokio runtime handle for file setup, recovery, and async shutdown.
+    pub tokio_handle: Option<tokio::runtime::Handle>,
+    /// Logger receiving structured cache lifecycle, recovery, health, and reclaim events.
+    pub logger: Logger,
+}
+
 /// An open cache bound to one Tokio runtime.
 ///
 /// Prefer [`Self::close_fast`] or [`Self::close_warm`] for async shutdown.
@@ -126,6 +143,7 @@ pub struct Cache {
     path: PathBuf,
     logical_disk_peak_bytes: u64,
     tokio_handle: tokio::runtime::Handle,
+    logger: Logger,
 }
 
 impl fmt::Debug for Cache {
@@ -148,32 +166,37 @@ impl Cache {
     /// device support, runtime binding, or worker startup failures. Configuration
     /// has already been checked by [`CacheConfig::new`].
     pub async fn open(path: impl AsRef<Path>, config: CacheConfig) -> Result<Self, Error> {
-        let handle = tokio::runtime::Handle::try_current().map_err(|error| {
-            from_io(
-                ErrorOperation::Open,
-                io::Error::new(io::ErrorKind::InvalidInput, error.to_string()),
-            )
-        })?;
-        Self::open_with_handle(path, config, handle).await
+        Self::open_with_dependencies(path, config, CacheDependencies::default()).await
     }
 
-    /// Opens on an explicit Tokio runtime, including from a caller without an
-    /// active runtime. The selected runtime must have time enabled and outlive
-    /// the cache. Each open independently locks files and acquires resources.
+    /// Opens a cache with the supplied runtime dependencies.
+    /// An explicit Tokio handle lets callers open a cache without an active
+    /// runtime. The selected runtime must have time enabled and outlive the cache.
     ///
     /// # Errors
     ///
     /// Uses the same [`ErrorOperation::Open`] failures as [`Self::open`].
-    pub async fn open_with_handle(
+    pub async fn open_with_dependencies(
         path: impl AsRef<Path>,
         config: CacheConfig,
-        tokio_handle: tokio::runtime::Handle,
+        dependencies: CacheDependencies,
     ) -> Result<Self, Error> {
+        let tokio_handle = match dependencies.tokio_handle {
+            Some(handle) => handle,
+            None => tokio::runtime::Handle::try_current().map_err(|error| {
+                from_io(
+                    ErrorOperation::Open,
+                    io::Error::new(io::ErrorKind::InvalidInput, error.to_string()),
+                )
+            })?,
+        };
         let path = path.as_ref().to_path_buf();
         let cache_handle = tokio_handle.clone();
         let started = Instant::now();
         let result = tokio_handle
-            .spawn_blocking(move || Self::open_blocking(path, config, cache_handle, started))
+            .spawn_blocking(move || {
+                Self::open_blocking(path, config, cache_handle, dependencies.logger, started)
+            })
             .await
             .map_err(|error| {
                 from_io(
@@ -188,6 +211,7 @@ impl Cache {
         path: PathBuf,
         config: CacheConfig,
         tokio_handle: tokio::runtime::Handle,
+        logger: Logger,
         started: Instant,
     ) -> io::Result<Cache> {
         let index_slots = config.storage().index_slots();
@@ -196,33 +220,39 @@ impl Cache {
             .ok()
             .and_then(recovery_image_index_len)
             .unwrap_or(0);
-        let result = Self::open_blocking_inner(path.clone(), config, tokio_handle);
+        let result = Self::open_blocking_inner(path.clone(), config, tokio_handle, logger.clone());
         match &result {
             Ok(cache) => {
                 let startup = cache.startup_mode();
-                log::info!(
-                    target: "cache2::lifecycle",
-                    event = "cache_opened",
-                    path:% = path.display(),
-                    startup = startup_name(startup),
-                    index_backing = index_backing_name(startup),
-                    index_validation = index_validation_name(startup),
-                    index_copy_on_write = matches!(startup, StartupMode::Warm),
-                    capacity_bytes,
-                    index_slots,
-                    index_mapping_bytes = index_mapping_bytes(startup, index_bytes),
-                    elapsed_us = elapsed_micros(started.elapsed());
+                logforth_core::info!(
+                    logger,
+                    [
+                        "category" = "lifecycle",
+                        "event" = "cache_opened",
+                        "path" = kv::display(path.display()),
+                        "startup" = startup_name(startup),
+                        "index_backing" = index_backing_name(startup),
+                        "index_validation" = index_validation_name(startup),
+                        "index_copy_on_write" = matches!(startup, StartupMode::Warm),
+                        "capacity_bytes" = capacity_bytes,
+                        "index_slots" = index_slots,
+                        "index_mapping_bytes" = index_mapping_bytes(startup, index_bytes),
+                        "elapsed_us" = elapsed_micros(started.elapsed()),
+                    ],
                     "cache opened"
                 );
             }
-            Err(error) => log::error!(
-                target: "cache2::lifecycle",
-                event = "cache_open_failed",
-                path:% = path.display(),
-                capacity_bytes,
-                index_slots,
-                elapsed_us = elapsed_micros(started.elapsed()),
-                error:% = error;
+            Err(error) => logforth_core::error!(
+                logger,
+                [
+                    "category" = "lifecycle",
+                    "event" = "cache_open_failed",
+                    "path" = kv::display(path.display()),
+                    "capacity_bytes" = capacity_bytes,
+                    "index_slots" = index_slots,
+                    "elapsed_us" = elapsed_micros(started.elapsed()),
+                    "error" = kv::display(&error),
+                ],
                 "cache open failed"
             ),
         }
@@ -233,6 +263,7 @@ impl Cache {
         path: PathBuf,
         config: CacheConfig,
         tokio_handle: tokio::runtime::Handle,
+        logger: Logger,
     ) -> io::Result<Cache> {
         let format_data = DataSuperblock {
             generation: 1,
@@ -254,7 +285,7 @@ impl Cache {
             || stats.l2_latency != LatencyMode::Off;
         let mutation_recording =
             stats.request_counters || stats.mutation_latency != LatencyMode::Off;
-        let session = CacheSession::open(paths, format_data, config)?;
+        let session = CacheSession::open(paths, format_data, config, logger.clone())?;
         let startup = session.startup();
         let runtime = session.runtime()?.clone();
         Ok(Cache {
@@ -267,6 +298,7 @@ impl Cache {
             path,
             logical_disk_peak_bytes,
             tokio_handle,
+            logger,
         })
     }
     /// Reports whether this open started empty or mapped a clean recovery image.
@@ -515,6 +547,7 @@ impl Cache {
             self.runtime.start_close();
             let session = Arc::clone(&self.session);
             let path = self.path.clone();
+            let logger = self.logger.clone();
             let started = Instant::now();
             tokio_handle.spawn_blocking(move || {
                 let result = session
@@ -527,7 +560,7 @@ impl Cache {
                             session.close_fast()
                         }
                     });
-                log_cache_close(&path, mode, started.elapsed(), &result);
+                log_cache_close(&logger, &path, mode, started.elapsed(), &result);
                 result
             })
         });
@@ -597,23 +630,35 @@ fn elapsed_micros(elapsed: Duration) -> u64 {
     u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
 }
 
-fn log_cache_close(path: &Path, mode: &'static str, elapsed: Duration, result: &io::Result<()>) {
+fn log_cache_close(
+    logger: &Logger,
+    path: &Path,
+    mode: &'static str,
+    elapsed: Duration,
+    result: &io::Result<()>,
+) {
     match result {
-        Ok(()) => log::info!(
-            target: "cache2::lifecycle",
-            event = "cache_closed",
-            path:% = path.display(),
-            mode,
-            elapsed_us = elapsed_micros(elapsed);
+        Ok(()) => logforth_core::info!(
+            logger,
+            [
+                "category" = "lifecycle",
+                "event" = "cache_closed",
+                "path" = kv::display(path.display()),
+                "mode" = mode,
+                "elapsed_us" = elapsed_micros(elapsed),
+            ],
             "cache closed"
         ),
-        Err(error) => log::error!(
-            target: "cache2::lifecycle",
-            event = "cache_close_failed",
-            path:% = path.display(),
-            mode,
-            elapsed_us = elapsed_micros(elapsed),
-            error:% = error;
+        Err(error) => logforth_core::error!(
+            logger,
+            [
+                "category" = "lifecycle",
+                "event" = "cache_close_failed",
+                "path" = kv::display(path.display()),
+                "mode" = mode,
+                "elapsed_us" = elapsed_micros(elapsed),
+                "error" = kv::display(&error),
+            ],
             "cache close failed"
         ),
     }

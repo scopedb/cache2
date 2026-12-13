@@ -75,7 +75,7 @@ pub enum ErrorOperation {
     /// [`StorageOptions::build`](crate::StorageOptions::build).
     BuildStorage,
     /// [`Cache::open`](crate::Cache::open) or
-    /// [`Cache::open_with_handle`](crate::Cache::open_with_handle).
+    /// [`Cache::open_with_dependencies`](crate::Cache::open_with_dependencies).
     Open,
     /// [`Cache::put`](crate::Cache::put).
     Put,

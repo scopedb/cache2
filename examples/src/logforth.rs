@@ -17,17 +17,16 @@ use std::io;
 
 use cache2::Cache;
 use cache2::CacheConfig;
+use cache2::CacheDependencies;
 use cache2::RuntimeOptions;
 use cache2::StorageOptions;
+use logforth::append::Filtered;
 use logforth::append::Stderr;
-use logforth::bridge::log::LogBridge;
 use logforth::filter::rustlog::RustLogFilterBuilder;
-use logforth::layout::JsonLayout;
+use logforth::layout::json::JsonLayout;
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> io::Result<()> {
-    init_logforth();
-
     let path = env::args_os().nth(1).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -38,20 +37,15 @@ async fn main() -> io::Result<()> {
     storage_options.region_size_bytes = 4096;
     let storage = storage_options.build()?;
     let config = CacheConfig::new(storage, RuntimeOptions::default())?;
-    let cache = Cache::open(path, config).await?;
+    let filter = RustLogFilterBuilder::from_default_env()
+        .map_err(io::Error::other)?
+        .build();
+    let logger = logforth::builder()
+        .append(Filtered::new(Stderr::new().layout(JsonLayout::new())).filter(filter))
+        .build();
+    let mut dependencies = CacheDependencies::default();
+    dependencies.logger = logger;
+    let cache = Cache::open_with_dependencies(path, config, dependencies).await?;
     cache.close_warm().await?;
     Ok(())
-}
-
-fn init_logforth() {
-    let logger = logforth::core::builder()
-        .dispatch(|dispatch| {
-            dispatch
-                .filter(RustLogFilterBuilder::from_default_env().build())
-                .append(Stderr::default().with_layout(JsonLayout::default()))
-        })
-        .build();
-    log::set_boxed_logger(Box::new(LogBridge::new(logger)))
-        .expect("logforth must be installed before another global logger");
-    log::set_max_level(log::LevelFilter::Trace);
 }

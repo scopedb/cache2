@@ -24,6 +24,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use logforth_core::Logger;
+use logforth_core::kv;
+
 use crate::FillControlOptions;
 use crate::FillControlSnapshot;
 use crate::FillLimits;
@@ -83,6 +86,7 @@ struct Slot {
 }
 
 pub struct FillController {
+    logger: Logger,
     limits: FillLimits,
     enforcing: bool,
     max_byte_units: u64,
@@ -132,6 +136,7 @@ impl FillController {
         options: FillControlOptions,
         slots: usize,
         max_flush_bytes: u64,
+        logger: Logger,
     ) -> io::Result<Option<Arc<Self>>> {
         Self::allocation_bytes(options, slots)?;
         let (limits, enforcing) = match options {
@@ -161,6 +166,7 @@ impl FillController {
             bytes: AtomicU64::new(0),
         });
         Ok(Some(Arc::new(Self {
+            logger,
             limits,
             enforcing,
             max_byte_units,
@@ -231,8 +237,15 @@ impl FillController {
         let previous =
             decode_pressure(self.pressure.swap(encode_pressure(next), Ordering::Release));
         if previous != next && previous != FillPressure::Disabled {
-            log::info!(target: "cache2::health", event = "cache_fill_pressure_changed", pressure:? = next;
-                "cache fill admission pressure changed");
+            logforth_core::info!(
+                self.logger,
+                [
+                    "category" = "health",
+                    "event" = "cache_fill_pressure_changed",
+                    "pressure" = kv::debug(&next),
+                ],
+                "cache fill admission pressure changed"
+            );
         }
     }
 
@@ -515,6 +528,7 @@ mod tests {
             },
             4,
             4096,
+            Logger::noop(),
         )
         .unwrap()
         .unwrap()
@@ -625,6 +639,7 @@ mod tests {
             FillControlOptions::Adaptive(FillLimits::new(640, 10)),
             1,
             4096,
+            Logger::noop(),
         )
         .unwrap()
         .unwrap();
@@ -666,6 +681,7 @@ mod tests {
             FillControlOptions::Observe(FillLimits::new(640, 10)),
             1,
             4096,
+            Logger::noop(),
         )
         .unwrap()
         .unwrap();
@@ -790,6 +806,7 @@ mod tests {
             FillControlOptions::Adaptive(FillLimits::new(640, 10)),
             1,
             4096,
+            Logger::noop(),
         )
         .unwrap()
         .unwrap();
@@ -812,6 +829,7 @@ mod tests {
             FillControlOptions::Adaptive(FillLimits::new(64_000, 10_000)),
             1,
             4096,
+            Logger::noop(),
         )
         .unwrap()
         .unwrap();

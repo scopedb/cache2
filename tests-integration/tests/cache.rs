@@ -24,6 +24,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Barrier;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
@@ -33,6 +34,7 @@ use std::time::Instant;
 
 use cache2::Cache;
 use cache2::CacheConfig;
+use cache2::CacheDependencies;
 use cache2::CacheHealth;
 use cache2::CacheIoSnapshot;
 use cache2::CacheTier;
@@ -62,6 +64,12 @@ use cache2::RuntimeOptions;
 use cache2::StartupMode;
 use cache2::StorageLayout;
 use cache2::StorageOptions;
+use logforth_core::LoggerBuilder;
+use logforth_core::append::Testing;
+use logforth_core::context::Context;
+use logforth_core::error;
+use logforth_core::layout::Layout;
+use logforth_core::record::Record;
 
 static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
 
@@ -233,9 +241,11 @@ fn explicit_tokio_handle_works_from_a_runtime_without_time_enabled() {
     let config = CacheConfig::new(config.storage().clone(), options).unwrap();
     files.assert_absent();
 
+    let mut dependencies = CacheDependencies::default();
+    dependencies.tokio_handle = Some(cache_runtime.handle().clone());
     caller_runtime.block_on(async {
         let cache =
-            Cache::open_with_handle(&files.data, config.clone(), cache_runtime.handle().clone())
+            Cache::open_with_dependencies(&files.data, config.clone(), dependencies.clone())
                 .await
                 .unwrap();
         assert_eq!(
@@ -246,7 +256,7 @@ fn explicit_tokio_handle_works_from_a_runtime_without_time_enabled() {
         cache.drain().await.unwrap();
         cache.close_warm().await.unwrap();
 
-        let reopened = Cache::open_with_handle(&files.data, config, cache_runtime.handle().clone())
+        let reopened = Cache::open_with_dependencies(&files.data, config, dependencies)
             .await
             .unwrap();
         assert_eq!(reopened.startup_mode(), StartupMode::Warm);
@@ -256,6 +266,49 @@ fn explicit_tokio_handle_works_from_a_runtime_without_time_enabled() {
         drop(value);
         reopened.close_fast().await.unwrap();
     });
+}
+
+#[tokio::test]
+async fn injected_logger_receives_cache_lifecycle_events() {
+    #[derive(Debug, Default)]
+    struct LifecycleEvents(Mutex<Vec<(String, String)>>);
+
+    impl Layout for LifecycleEvents {
+        fn format(
+            &self,
+            record: &Record,
+            _: &dyn Context,
+            _: &mut Vec<u8>,
+        ) -> Result<(), error::Error> {
+            let fields = record.key_values();
+            if fields.get("category").and_then(|value| value.to_str()) == Some("lifecycle") {
+                self.0.lock().unwrap().push((
+                    fields.get("event").unwrap().to_string(),
+                    fields.get("path").unwrap().to_string(),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    let files = TestCache::new("injected-logger");
+    let events = Arc::new(LifecycleEvents::default());
+    let testing = Arc::new(Testing::new().layout(events.clone()));
+    let mut dependencies = CacheDependencies::default();
+    dependencies.logger = LoggerBuilder::new().append(testing.clone()).build();
+    let cache = Cache::open_with_dependencies(&files.data, test_config(1), dependencies)
+        .await
+        .unwrap();
+    cache.close_fast().await.unwrap();
+
+    let path = files.data.display().to_string();
+    assert_eq!(
+        *events.0.lock().unwrap(),
+        [
+            ("cache_opened".to_owned(), path.clone()),
+            ("cache_closed".to_owned(), path)
+        ]
+    );
 }
 
 #[tokio::test]

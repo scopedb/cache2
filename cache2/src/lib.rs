@@ -29,6 +29,7 @@ pub use self::error::ErrorOperation;
 
 mod cache;
 pub use self::cache::Cache;
+pub use self::cache::CacheDependencies;
 pub use self::cache::CacheTier;
 pub use self::cache::Value;
 

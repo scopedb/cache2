@@ -25,6 +25,9 @@ use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use logforth_core::Logger;
+use logforth_core::kv;
+
 use self::appender::submit_write;
 use self::index::ReclaimIndexAction;
 use self::index::RegionIndex;
@@ -103,12 +106,14 @@ const REGION_MISS_ONLY: u8 = 1;
 /// publish CLEAN from the partially trusted authority.
 #[derive(Clone)]
 pub struct RegionHealthLatch {
+    logger: Logger,
     state: Arc<AtomicU8>,
 }
 
 impl RegionHealthLatch {
-    fn healthy() -> Self {
+    fn healthy(logger: Logger) -> Self {
         Self {
+            logger,
             state: Arc::new(AtomicU8::new(REGION_HEALTHY)),
         }
     }
@@ -119,22 +124,28 @@ impl RegionHealthLatch {
 
     pub fn enter_miss_only(&self) {
         if self.transition_to_miss_only() {
-            log::warn!(
-                target: "cache2::health",
-                event = "cache_miss_only",
-                reason = "internal_failure";
+            logforth_core::warn!(
+                self.logger,
+                [
+                    "category" = "health",
+                    "event" = "cache_miss_only",
+                    "reason" = "internal_failure",
+                ],
                 "cache entered miss-only mode"
             );
         }
     }
 
-    fn enter_miss_only_with_error(&self, reason: &'static str, error: &impl fmt::Display) {
+    fn enter_miss_only_with_error(&self, reason: &'static str, error: &(impl fmt::Display + Sync)) {
         if self.transition_to_miss_only() {
-            log::warn!(
-                target: "cache2::health",
-                event = "cache_miss_only",
-                reason,
-                error:% = error;
+            logforth_core::warn!(
+                self.logger,
+                [
+                    "category" = "health",
+                    "event" = "cache_miss_only",
+                    "reason" = reason,
+                    "error" = kv::display(error),
+                ],
                 "cache entered miss-only mode"
             );
         }
@@ -318,6 +329,7 @@ impl RegionStore {
     pub fn from_recovery(
         index: PartitionedIndexStorage,
         metadata: RegionMetadata,
+        logger: Logger,
     ) -> io::Result<Self> {
         let physical_stats = index.partition_stats().map_err(index_storage_io_error)?;
         let slot_count = u64::try_from(index.slot_count()).map_err(|_| {
@@ -355,7 +367,7 @@ impl RegionStore {
         for region in manager.regions() {
             region_generations.push(AtomicU64::new(region.created_seqno));
         }
-        let health = RegionHealthLatch::healthy();
+        let health = RegionHealthLatch::healthy(logger);
         let index = RegionIndex::from_storage(index).map_err(index_storage_io_error)?;
         Ok(Self {
             index,
@@ -642,7 +654,11 @@ impl RegionStore {
         self.health.enter_miss_only();
     }
 
-    pub fn enter_miss_only_with_error(&self, reason: &'static str, error: &impl fmt::Display) {
+    pub fn enter_miss_only_with_error(
+        &self,
+        reason: &'static str,
+        error: &(impl fmt::Display + Sync),
+    ) {
         self.health.enter_miss_only_with_error(reason, error);
     }
 

@@ -32,7 +32,6 @@ libc = { workspace = true }
 
 [dev-dependencies]
 asyncband = { workspace = true }
-log = { workspace = true }
 logforth = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 

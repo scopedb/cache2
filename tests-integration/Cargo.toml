@@ -27,6 +27,7 @@ io-uring = ["cache2/io-uring"]
 [dev-dependencies]
 cache2 = { workspace = true }
 crc-fast = { workspace = true }
+logforth-core = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lib]

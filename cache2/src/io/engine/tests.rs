@@ -15,6 +15,8 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
+use logforth_core::Logger;
+
 use super::*;
 use crate::IoOutcome;
 use crate::IoRole;
@@ -1351,7 +1353,9 @@ fn adaptive_pressure_pauses_before_real_engine_timeout_and_resumes_after_io_comp
         } else {
             FillControlOptions::Observe(settings)
         };
-        let control = FillController::new(mode, 1, 4096).unwrap().unwrap();
+        let control = FillController::new(mode, 1, 4096, Logger::noop())
+            .unwrap()
+            .unwrap();
         let io_recovery = IoRecovery::new(None);
         let io = Arc::new(BlockingIo::default());
         let engine = IoEngine::for_test(io.clone(), 1).unwrap();

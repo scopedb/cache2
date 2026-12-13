@@ -37,6 +37,8 @@ use std::time::Instant;
 use asyncband::event::AutoResetEvent;
 use asyncband::semaphore::OwnedSemaphorePermit;
 use asyncband::semaphore::Semaphore;
+use logforth_core::Logger;
+use logforth_core::kv;
 
 use self::metrics::RuntimeMetrics;
 use crate::config::CacheConfig;
@@ -430,6 +432,7 @@ struct RuntimeWorkers {
 }
 
 struct RuntimeState {
+    logger: Logger,
     regions: Arc<RegionStore>,
     read_engines: Box<[Arc<IoEngine>]>,
     read_lane_cursor: AtomicUsize,
@@ -763,6 +766,7 @@ impl CacheRuntime {
         data: DataSuperblock,
         handles: DataFileHandles,
         config: CacheConfig,
+        logger: Logger,
     ) -> io::Result<Self> {
         // Recovery supplies independently validated metadata. It must still
         // match the configuration selected for this open.
@@ -791,6 +795,7 @@ impl CacheRuntime {
             config,
             Arc::clone(&metrics),
             Arc::clone(&operations),
+            logger,
         )?;
         let state = Arc::clone(&workers.state);
         Ok(Self {
@@ -1435,6 +1440,7 @@ fn start_workers(
     config: CacheConfig,
     metrics: Arc<RuntimeMetrics>,
     operations: Arc<MutationGate>,
+    logger: Logger,
 ) -> io::Result<RuntimeWorkers> {
     let shard_count = regions.shard_count();
     let options = config.runtime();
@@ -1533,6 +1539,7 @@ fn start_workers(
         options.fill_control,
         shard_count + reclaim_worker_count,
         data.geometry.region_size,
+        logger.clone(),
     )?;
     let state = Arc::new(RuntimeState {
         regions,
@@ -1543,7 +1550,8 @@ fn start_workers(
         reclaim_engines,
         reclaim_control: ReclaimControl::new(),
         reclaim_io_timeout: options.reclaim_io_timeout,
-        io_recovery: IoRecovery::new(options.io_recovery_timeout),
+        io_recovery: IoRecovery::with_logger(options.io_recovery_timeout, logger.clone()),
+        logger,
         fill_control,
         managed_memory,
         metrics,
@@ -1677,11 +1685,14 @@ fn append_worker(state: Arc<RuntimeState>, shard_id: usize) {
         .swap(LIFECYCLE_FAILED, Ordering::AcqRel)
         != LIFECYCLE_FAILED;
     if first_failure {
-        log::error!(
-            target: "cache2::health",
-            event = "cache_append_worker_failed",
-            shard_id,
-            error:% = error;
+        logforth_core::error!(
+            state.logger,
+            [
+                "category" = "health",
+                "event" = "cache_append_worker_failed",
+                "shard_id" = shard_id,
+                "error" = kv::display(&error),
+            ],
             "cache shard worker failed"
         );
     }
@@ -1754,11 +1765,14 @@ fn reclaim_worker(
         .store(LIFECYCLE_FAILED, Ordering::Release);
     state.regions.enter_miss_only();
     state.stop_fill_and_recovery();
-    log::error!(
-        target: "cache2::health",
-        event = "cache_reclaim_worker_failed",
-        worker_id,
-        error:% = error;
+    logforth_core::error!(
+        state.logger,
+        [
+            "category" = "health",
+            "event" = "cache_reclaim_worker_failed",
+            "worker_id" = worker_id,
+            "error" = kv::display(&error),
+        ],
         "cache Region reclaim worker failed"
     );
     for shard in &state.append_controls {
@@ -1887,20 +1901,23 @@ fn reclaim_worker_result(
             if state.activity_counters {
                 state.metrics.record_reclaim(stats);
             }
-            log::debug!(
-                target: "cache2::reclaim",
-                event = "cache_region_reclaimed",
-                worker_id,
-                region_id = receipt.region_id,
-                reinsert_shard,
-                preserve_hot,
-                bytes = stats.bytes_read,
-                records_scanned = stats.records_scanned,
-                records_removed = stats.records_removed,
-                reinsert_records = stats.reinsert_records,
-                reinsert_bytes = stats.reinsert_bytes,
-                reinsert_skipped = stats.reinsert_skipped,
-                reinsert_budget_skipped = stats.reinsert_budget_skipped;
+            logforth_core::debug!(
+                state.logger,
+                [
+                    "category" = "reclaim",
+                    "event" = "cache_region_reclaimed",
+                    "worker_id" = worker_id,
+                    "region_id" = receipt.region_id,
+                    "reinsert_shard" = reinsert_shard,
+                    "preserve_hot" = preserve_hot,
+                    "bytes" = stats.bytes_read,
+                    "records_scanned" = stats.records_scanned,
+                    "records_removed" = stats.records_removed,
+                    "reinsert_records" = stats.reinsert_records,
+                    "reinsert_bytes" = stats.reinsert_bytes,
+                    "reinsert_skipped" = stats.reinsert_skipped,
+                    "reinsert_budget_skipped" = stats.reinsert_budget_skipped,
+                ],
                 "cache Region reclaimed"
             );
             for shard in &state.append_controls {

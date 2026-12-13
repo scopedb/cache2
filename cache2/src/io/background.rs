@@ -21,6 +21,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use logforth_core::Logger;
+
 use crate::io::fill_control::FillController;
 use crate::io::fill_control::IoObservation;
 
@@ -29,14 +31,21 @@ const SLOW_IO_CHECK_CAP: Duration = Duration::from_millis(500);
 /// Shared timeout budget and admission fence for background I/O recovery.
 /// Restart recovery and terminal Region health are separate concerns.
 pub struct IoRecovery {
+    logger: Logger,
     timeout: Option<Duration>,
     pending: AtomicUsize,
     stopped: AtomicBool,
 }
 
 impl IoRecovery {
+    #[cfg(test)]
     pub const fn new(timeout: Option<Duration>) -> Self {
+        Self::with_logger(timeout, Logger::noop())
+    }
+
+    pub const fn with_logger(timeout: Option<Duration>, logger: Logger) -> Self {
         Self {
+            logger,
             timeout,
             pending: AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
@@ -149,8 +158,11 @@ impl<'a> BackgroundIoAttempt<'a> {
                 fill.set_recovering(true);
             }
             if self.io_recovery.pending.fetch_add(1, Ordering::AcqRel) == 0 {
-                log::warn!(target: "cache2::health", event = "cache_io_recovery_started";
-                "background I/O timed out; pausing cache fills while retaining owned requests");
+                logforth_core::warn!(
+                    self.io_recovery.logger,
+                    ["category" = "health", "event" = "cache_io_recovery_started",],
+                    "background I/O timed out; pausing cache fills while retaining owned requests"
+                );
             }
         }
         Some(deadline)
@@ -167,8 +179,14 @@ impl<'a> BackgroundIoAttempt<'a> {
                 fill.set_recovering(false);
             }
             if last {
-                log::info!(target: "cache2::health", event = "cache_io_recovery_completed";
-                "all timed-out background operations recovered and passed validation");
+                logforth_core::info!(
+                    self.io_recovery.logger,
+                    [
+                        "category" = "health",
+                        "event" = "cache_io_recovery_completed",
+                    ],
+                    "all timed-out background operations recovered and passed validation"
+                );
             }
         }
     }
@@ -187,6 +205,7 @@ mod tests {
             FillControlOptions::Adaptive(FillLimits::new(64_000, 100)),
             2,
             4096,
+            Logger::noop(),
         )
         .unwrap()
         .unwrap();

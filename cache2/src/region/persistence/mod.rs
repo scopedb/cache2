@@ -21,6 +21,9 @@ use std::io::{self};
 use std::path::Path;
 use std::path::PathBuf;
 
+use logforth_core::Logger;
+use logforth_core::kv;
+
 use crate::config::runtime::IoMode;
 use crate::io::file::DataFileHandles;
 use crate::io::file::PositionedIo;
@@ -118,6 +121,7 @@ where
     F: FileSystem,
 {
     paths: RegionPaths,
+    logger: Logger,
     /// Used when the data file is missing or empty. Existing
     /// files retain their on-disk identities but must match this geometry and
     /// storage-layout fingerprint.
@@ -134,9 +138,15 @@ where
 }
 
 impl<F: FileSystem> RegionPersistence<F> {
-    pub fn new(paths: RegionPaths, format_data: DataSuperblock, file_system: F) -> Self {
+    pub fn new(
+        paths: RegionPaths,
+        format_data: DataSuperblock,
+        file_system: F,
+        logger: Logger,
+    ) -> Self {
         Self {
             paths,
+            logger,
             format_data,
             file_system,
             data_file: None,
@@ -166,12 +176,15 @@ impl<F: FileSystem> RegionPersistence<F> {
     }
 
     fn log_cold_recovery(&self, reason: &'static str) {
-        log::info!(
-            target: "cache2::recovery",
-            event = "cache_recovery_cold",
-            path:% = self.paths.data.display(),
-            image_path:% = self.paths.image.display(),
-            reason;
+        logforth_core::info!(
+            self.logger,
+            [
+                "category" = "recovery",
+                "event" = "cache_recovery_cold",
+                "path" = kv::display(self.paths.data.display()),
+                "image_path" = kv::display(self.paths.image.display()),
+                "reason" = reason,
+            ],
             "cache recovery selected cold start"
         );
     }
@@ -181,32 +194,38 @@ impl<F: FileSystem> RegionPersistence<F> {
         reason: &'static str,
         index_slots: usize,
         index_mapping_bytes: u64,
-        error: &impl fmt::Display,
+        error: &(impl fmt::Display + Sync),
     ) {
-        log::warn!(
-            target: "cache2::recovery",
-            event = "cache_recovery_cold",
-            path:% = self.paths.data.display(),
-            image_path:% = self.paths.image.display(),
-            reason,
-            index_backing = "file_private_mmap",
-            index_slots,
-            index_mapping_bytes,
-            error:% = error;
+        logforth_core::warn!(
+            self.logger,
+            [
+                "category" = "recovery",
+                "event" = "cache_recovery_cold",
+                "path" = kv::display(self.paths.data.display()),
+                "image_path" = kv::display(self.paths.image.display()),
+                "reason" = reason,
+                "index_backing" = "file_private_mmap",
+                "index_slots" = index_slots,
+                "index_mapping_bytes" = index_mapping_bytes,
+                "error" = kv::display(error),
+            ],
             "warm index mapping failed; cache recovery selected cold start"
         );
     }
 
     fn log_append_shards_rebind_planned(&self, previous: u32, current: u32) {
-        log::info!(
-            target: "cache2::recovery",
-            event = "cache_append_shards_rebind_planned",
-            path:% = self.paths.data.display(),
-            previous_append_shards = previous,
-            append_shards = current,
-            reused_active_regions = previous.min(current),
-            activated_free_regions = current.saturating_sub(previous),
-            sealed_active_regions = previous.saturating_sub(current);
+        logforth_core::info!(
+            self.logger,
+            [
+                "category" = "recovery",
+                "event" = "cache_append_shards_rebind_planned",
+                "path" = kv::display(self.paths.data.display()),
+                "previous_append_shards" = previous,
+                "append_shards" = current,
+                "reused_active_regions" = previous.min(current),
+                "activated_free_regions" = current.saturating_sub(previous),
+                "sealed_active_regions" = previous.saturating_sub(current),
+            ],
             "warm recovery planned append shard rebind"
         );
     }
@@ -479,20 +498,23 @@ impl<F: FileSystem> RegionPersistence<F> {
                     .ok()
                     .and_then(recovery_image_index_len)
                     .unwrap_or(0);
-                log::error!(
-                    target: "cache2::recovery",
-                    event = "cache_index_backing_failed",
-                    path:% = self.paths.data.display(),
-                    index_backing = anonymous_index_backing_name(),
-                    index_slots,
-                    index_mapping_bytes,
-                    error:% = error;
+                logforth_core::error!(
+                    self.logger,
+                    [
+                        "category" = "recovery",
+                        "event" = "cache_index_backing_failed",
+                        "path" = kv::display(self.paths.data.display()),
+                        "index_backing" = anonymous_index_backing_name(),
+                        "index_slots" = index_slots,
+                        "index_mapping_bytes" = index_mapping_bytes,
+                        "error" = kv::display(&error),
+                    ],
                     "anonymous index backing could not be created"
                 );
                 return Err(index_storage_io_error(error));
             }
         };
-        RegionStore::from_recovery(index, metadata)
+        RegionStore::from_recovery(index, metadata, self.logger.clone())
     }
 
     /// `Ok(None)` rejects the complete image and selects a cold start.
@@ -566,7 +588,7 @@ impl<F: FileSystem> RegionPersistence<F> {
                 return Ok(None);
             }
         };
-        let regions = RegionStore::from_recovery(index, image.metadata)?;
+        let regions = RegionStore::from_recovery(index, image.metadata, self.logger.clone())?;
         Ok(Some(regions))
     }
 

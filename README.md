@@ -34,7 +34,7 @@ async fn run() -> Result<(), Error> {
 }
 ```
 
-`open` uses the current Tokio runtime. Use `Cache::open_with_handle(path, config, handle)` to bind C² to another runtime; it must have time enabled and outlive the cache.
+`open` uses the current Tokio runtime and a no-op logger. Use `Cache::open_with_dependencies(path, config, dependencies)` with `CacheDependencies` to bind C² to another runtime (which must have time enabled and outlive the cache) or inject a `logforth_core::Logger` for structured cache events.
 
 ## Semantics
 

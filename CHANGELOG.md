@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Breaking changes
+
+- Replace `Cache::open_with_handle(path, config, handle)` and global `log` crate output with `Cache::open_with_dependencies(path, config, dependencies)` and `CacheDependencies` (`tokio_handle` and `logger: logforth_core::Logger`, defaulting to the current Tokio runtime and a no-op logger); structured cache events now emit `category` (`lifecycle`, `recovery`, `health`, or `reclaim`) alongside `event`. Migrate callers from `open_with_handle` to `CacheDependencies` and inject a `logforth_core::Logger` when cache logs are desired.
+
 ### Improvements
 
 - Implement `Debug` for `Value`, `Eq` and `PartialEq` for `CacheConfig` and `RuntimeOptions`, `Copy` for `DetailedCacheSnapshot`, `Hash` for public configuration, health, tier, and statistics enums, and `Display` for `RequestOperation`, `RequestOutcome`, `IoRole`, and `IoOutcome`.

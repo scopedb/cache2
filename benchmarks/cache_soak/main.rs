@@ -45,6 +45,7 @@ use benchmarks::report::emit_cache_report;
 use benchmarks::report::should_sample;
 use cache2::Cache;
 use cache2::CacheConfig;
+use cache2::CacheDependencies;
 use cache2::CacheHealth;
 use cache2::DetailedCacheSnapshot;
 use cache2::IoEngineOptions;
@@ -53,10 +54,10 @@ use cache2::L1EvictionPolicy;
 use cache2::RuntimeOptions;
 use cache2::StartupMode;
 use cache2::StorageOptions;
+use logforth::append::Filtered;
 use logforth::append::Stderr;
-use logforth::bridge::log::LogBridge;
 use logforth::filter::rustlog::RustLogFilterBuilder;
-use logforth::layout::JsonLayout;
+use logforth::layout::json::JsonLayout;
 
 const MIB: usize = 1024 * 1024;
 const REGION_BYTES: usize = 32 * MIB;
@@ -335,7 +336,14 @@ fn main() -> io::Result<()> {
 }
 
 fn run_benchmark() -> io::Result<()> {
-    init_logforth()?;
+    let filter = RustLogFilterBuilder::from_default_env()
+        .map_err(io::Error::other)?
+        .build();
+    let logger = logforth::builder()
+        .append(Filtered::new(Stderr::new().layout(JsonLayout::new())).filter(filter))
+        .build();
+    let mut dependencies = CacheDependencies::default();
+    dependencies.logger = logger;
     let config = SoakConfig::from_env()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(config.readers.max(2))
@@ -346,7 +354,7 @@ fn run_benchmark() -> io::Result<()> {
     let storage = config.storage_options().build()?;
     let peak_disk_bytes = storage.peak_disk_bytes();
     let cache_config = CacheConfig::new(storage, config.runtime_options())?;
-    let mut cache = open_cache(&runtime, &files, &cache_config)?;
+    let mut cache = open_cache(&runtime, &files, &cache_config, &dependencies)?;
     report_process_memory("cold_open")?;
     let key_count =
         u64::try_from(config.key_count).map_err(|_| invalid("soak key count exceeds u64"))?;
@@ -361,7 +369,7 @@ fn run_benchmark() -> io::Result<()> {
         report_process_memory("prepare_close")?;
         drop(cache);
         report_process_memory("prepare_drop")?;
-        cache = open_cache(&runtime, &files, &cache_config)?;
+        cache = open_cache(&runtime, &files, &cache_config, &dependencies)?;
         report_process_memory("prepare_open")?;
         if cache.startup_mode() != StartupMode::Warm {
             return Err(io::Error::other(
@@ -580,7 +588,7 @@ fn run_benchmark() -> io::Result<()> {
         // replacement. Assignment alone keeps both alive during open_cache.
         drop(cache);
         report_process_memory("warm_drop")?;
-        cache = open_cache(&runtime, &files, &cache_config)?;
+        cache = open_cache(&runtime, &files, &cache_config, &dependencies)?;
         report_process_memory("warm_open")?;
         if cache.startup_mode() != StartupMode::Warm {
             return Err(io::Error::other(
@@ -636,26 +644,17 @@ fn run_benchmark() -> io::Result<()> {
     Ok(())
 }
 
-fn init_logforth() -> io::Result<()> {
-    let logger = logforth::core::builder()
-        .dispatch(|dispatch| {
-            dispatch
-                .filter(RustLogFilterBuilder::from_default_env().build())
-                .append(Stderr::default().with_layout(JsonLayout::default()))
-        })
-        .build();
-    log::set_boxed_logger(Box::new(LogBridge::new(logger)))
-        .map_err(|error| io::Error::other(error.to_string()))?;
-    log::set_max_level(log::LevelFilter::Trace);
-    Ok(())
-}
-
 fn open_cache(
     runtime: &tokio::runtime::Runtime,
     files: &BenchFiles,
     config: &CacheConfig,
+    dependencies: &CacheDependencies,
 ) -> io::Result<Cache> {
-    Ok(runtime.block_on(Cache::open(files.data(), config.clone()))?)
+    Ok(runtime.block_on(Cache::open_with_dependencies(
+        files.data(),
+        config.clone(),
+        dependencies.clone(),
+    ))?)
 }
 
 fn populate_for_warm_reopen(
