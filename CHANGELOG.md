@@ -10,6 +10,7 @@
 
 ### Bug fixes
 
+- Keep ordinary Adaptive flushes progressing when append shards retry at different times and byte and record credits accrue at different rates.
 - Keep relative cache paths bound to the directory selected at open so a later working-directory change cannot redirect a warm close to another cache's recovery image.
 
 ## v0.6.1 (2026-11-16)

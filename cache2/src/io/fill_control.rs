@@ -282,7 +282,7 @@ impl FillController {
                 byte_units: 0,
             });
         }
-        self.refill();
+        self.refill(self.elapsed_ns());
         let raw_byte_units = bytes.div_ceil(CREDIT_UNIT_BYTES).max(1);
         let raw_records = u64::from(records.max(1));
         let byte_oversized = raw_byte_units >= self.max_byte_units;
@@ -332,16 +332,20 @@ impl FillController {
         }
     }
 
-    fn refill(&self) {
-        let now = self.elapsed_ns();
+    fn refill(&self, now: u64) {
         let last = self.last_refill_ns.load(Ordering::Relaxed);
-        let Some(dt) = now.checked_sub(last).filter(|dt| *dt != 0) else {
+        if now <= last {
             return;
+        }
+        // Count complete units since the common origin. Advancing the timestamp
+        // for one budget must preserve fractional progress in the other.
+        let earned = |rate: u64, unit: u64| {
+            let total =
+                |ns: u64| u128::from(ns) * u128::from(rate) / (1_000_000_000 * u128::from(unit));
+            (total(now) - total(last)).min(u128::from(u32::MAX)) as u64
         };
-        let add_byte_units =
-            self.limits.max_bytes_per_second.saturating_mul(dt) / 1_000_000_000 / CREDIT_UNIT_BYTES;
-        let add_records =
-            u64::from(self.limits.max_records_per_second).saturating_mul(dt) / 1_000_000_000;
+        let add_byte_units = earned(self.limits.max_bytes_per_second, CREDIT_UNIT_BYTES);
+        let add_records = earned(u64::from(self.limits.max_records_per_second), 1);
         if add_byte_units == 0 && add_records == 0 {
             return;
         }
@@ -472,9 +476,7 @@ mod tests {
     }
 
     fn freeze_refill(control: &FillController) {
-        control
-            .last_refill_ns
-            .store(control.elapsed_ns(), Ordering::Relaxed);
+        control.last_refill_ns.store(u64::MAX, Ordering::Relaxed);
     }
 
     #[test]
@@ -557,7 +559,7 @@ mod tests {
     fn idle_time_does_not_inflate_credit() {
         let control = control(true);
         control.last_refill_ns.store(0, Ordering::Relaxed);
-        control.refill();
+        control.refill(u64::MAX);
         let credit = control.credit.load(Ordering::Relaxed);
         assert_eq!(packed_records(credit), control.max_records);
         assert_eq!(packed_byte_units(credit), control.max_byte_units);
@@ -728,28 +730,26 @@ mod tests {
     }
 
     #[test]
-    fn sub_tick_refills_do_not_burn_elapsed_time() {
-        let mut control = FillController::new(
-            FillControlOptions::Adaptive(FillLimits::new(640, 10)),
-            1,
-            4096,
-        )
-        .unwrap()
-        .unwrap();
-        freeze_refill(&control);
-        while control.try_acquire_flush_budget(64, 1, false).is_some() {}
-        let one_ms_ago = control.elapsed_ns().saturating_sub(1_000_000);
-        control.last_refill_ns.store(one_ms_ago, Ordering::Relaxed);
-        for _ in 0..32 {
-            control.refill();
+    fn staggered_shard_retries_preserve_both_flush_budgets() {
+        for limits in [
+            FillLimits::new(640, 10),
+            FillLimits::new(1_000_000, 10),
+            FillLimits::new(640, 1_000),
+        ] {
+            let control = FillController::new(FillControlOptions::Adaptive(limits), 2, 4096)
+                .unwrap()
+                .unwrap();
+            control.credit.store(0, Ordering::Relaxed);
+            // Two workers retry every 100 ms with a 50 ms offset.
+            for tick in 1..=10 {
+                control.refill(nanos(Duration::from_millis(tick * 100 - 50)));
+                let partial = control.credit.load(Ordering::Relaxed);
+                assert!(packed_records(partial) == 0 || packed_byte_units(partial) == 0);
+                control.refill(nanos(Duration::from_millis(tick * 100)));
+                let available = control.credit.swap(0, Ordering::Relaxed);
+                assert!(packed_records(available) > 0 && packed_byte_units(available) > 0);
+            }
         }
-        assert_eq!(control.last_refill_ns.load(Ordering::Relaxed), one_ms_ago);
-        control.origin = control
-            .origin
-            .checked_sub(Duration::from_millis(110))
-            .unwrap();
-        control.refill();
-        assert!(control.try_acquire_flush_budget(64, 1, false).is_some());
     }
 
     #[test]
