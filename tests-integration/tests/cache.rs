@@ -52,6 +52,7 @@ use cache2::ReadAdmission;
 use cache2::RequestLatencyScope;
 use cache2::RequestOperation;
 use cache2::RequestOutcome;
+use cache2::RuntimeOptions;
 use cache2::StartupMode;
 use cache2::StorageOptions;
 use cache2::Value;
@@ -374,6 +375,33 @@ async fn l2_only_put_survives_warm_recovery() {
     assert_eq!(value.as_ref(), expected);
     drop(value);
     reopened.close_fast().await.unwrap();
+}
+
+#[tokio::test]
+async fn expensive_misses_preserve_large_chunks_in_l1_when_the_shard_has_room() {
+    let files = TestCache::new("prefer-hits");
+    let mut runtime = RuntimeOptions::for_expensive_misses();
+    assert!(matches!(runtime.read_admission, ReadAdmission::Wait { .. }));
+    runtime.append_shards = 1;
+    runtime.l1_capacity_bytes = 8 * 1024 * 1024;
+    runtime.l1_shards = 1;
+    let config = CacheConfig::new(test_storage(), runtime).unwrap();
+    let chunk = vec![42; 256 * 1024];
+    let cache = Cache::open(&files.data, config.clone()).await.unwrap();
+    eventually_admitted(|| cache.put("chunk", &chunk));
+    assert_eq!(
+        cache.get("chunk").await.unwrap().unwrap().tier(),
+        CacheTier::L1
+    );
+    cache.close_warm().await.unwrap();
+
+    let cache = Cache::open(&files.data, config).await.unwrap();
+    let first = cache.get("chunk").await.unwrap().unwrap();
+    assert_eq!(first.tier(), CacheTier::L2);
+    let second = cache.get("chunk").await.unwrap().unwrap();
+    assert_eq!(second.tier(), CacheTier::L1);
+    assert_eq!(second.as_ref(), chunk);
+    cache.close_fast().await.unwrap();
 }
 
 #[tokio::test]

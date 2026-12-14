@@ -30,6 +30,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use crate::config::runtime::L1EvictionPolicy;
+use crate::config::runtime::RuntimeOptions;
 use crate::hashing::FixedPrehashedMap;
 use crate::hashing::route_hash;
 use crate::memory::eviction::DetachedPolicy;
@@ -47,10 +48,9 @@ mod reuse_tests;
 /// Charged retained-value ownership. Fixed entry, policy, and directory
 /// storage is planned and allocated separately during open.
 const MEMORY_ENTRY_OVERHEAD_BYTES: usize = 64;
-/// Keep large Region records out of shard-local L1 critical sections. The
-/// complete retained entry, including its key and fixed ownership charge, must
-/// fit this bound before foreground publication or L2 promotion takes the lock.
-const MAX_L1_ENTRY_BYTES: usize = 256 * 1024;
+/// Default limit on the key, value and ownership charge copied or retained
+/// during L1 publication and promotion.
+const DEFAULT_L1_ENTRY_LIMIT: usize = 256 * 1024;
 /// A sequence trailer uses the spare tail of the fixed entry-overhead charge
 /// so compact resident slots do not enlarge the hot Arc allocation.
 const MEMORY_VALUE_SEQNO_BYTES: usize = size_of::<u64>();
@@ -67,7 +67,7 @@ const MAX_EVICTIONS_PER_INSERT: usize = 16;
 const MAX_BUDGET_CAS_ATTEMPTS: usize = 8;
 /// Bridge a concurrent lookup's short critical section without waiting behind
 /// mutation work; exhausted attempts still fall through to L2 immediately.
-const MAX_L1_LOOKUP_LOCK_ATTEMPTS: usize = 4;
+const DEFAULT_L1_LOOKUP_ATTEMPTS: usize = 4;
 
 struct MemoryBudget {
     capacity_bytes: usize,
@@ -748,6 +748,8 @@ pub enum MemoryLookup {
 pub struct MemoryStore {
     shards: Box<[MemoryShardLock]>,
     metrics: MemoryMetrics,
+    max_entry_bytes: usize,
+    lookup_attempts: usize,
     entry_capacity: usize,
     metadata_bytes: usize,
 }
@@ -788,7 +790,25 @@ impl MemoryStore {
         })
     }
 
-    pub fn new(
+    pub fn for_runtime(options: &RuntimeOptions, entry_capacity: usize) -> io::Result<Self> {
+        let mut store = Self::new(
+            options.l1_capacity_bytes,
+            entry_capacity,
+            options.l1_shards,
+            options.l1_eviction_policy,
+            options.stats.activity_counters,
+        )?;
+        if options.prefer_hits {
+            // A larger copy holds one shard lock. Keep room for other keys
+            // and cap that work even when a shard has gigabytes available.
+            let shard_bytes = options.l1_capacity_bytes / options.l1_shards;
+            store.max_entry_bytes = (shard_bytes / 16).clamp(DEFAULT_L1_ENTRY_LIMIT, 1024 * 1024);
+            store.lookup_attempts = 2 * DEFAULT_L1_LOOKUP_ATTEMPTS;
+        }
+        Ok(store)
+    }
+
+    fn new(
         capacity_bytes: usize,
         entry_capacity: usize,
         shard_count: usize,
@@ -822,6 +842,8 @@ impl MemoryStore {
                 evictions: AtomicU64::new(0),
                 bypasses: AtomicU64::new(0),
             },
+            max_entry_bytes: DEFAULT_L1_ENTRY_LIMIT,
+            lookup_attempts: DEFAULT_L1_LOOKUP_ATTEMPTS,
             entry_capacity: actual_entry_capacity,
             metadata_bytes,
         })
@@ -883,7 +905,7 @@ impl MemoryStore {
         }) {
             return true;
         }
-        if charged_bytes > MAX_L1_ENTRY_BYTES {
+        if charged_bytes > self.max_entry_bytes {
             if let Some(index) = existing {
                 shard.remove_slot(index);
             }
@@ -930,7 +952,7 @@ impl MemoryStore {
         let mut shard = loop {
             match self.shards[shard_id].try_lock() {
                 Ok(shard) => break shard,
-                Err(TryLockError::WouldBlock) if attempts < MAX_L1_LOOKUP_LOCK_ATTEMPTS => {
+                Err(TryLockError::WouldBlock) if attempts < self.lookup_attempts => {
                     attempts += 1;
                     spin_loop();
                 }
@@ -969,7 +991,7 @@ impl MemoryStore {
             self.record_insert(MemoryInsertResult::bypassed(0));
             return None;
         };
-        if charged_bytes > MAX_L1_ENTRY_BYTES {
+        if charged_bytes > self.max_entry_bytes {
             self.record_insert(MemoryInsertResult::bypassed(0));
             return None;
         }
@@ -1206,16 +1228,16 @@ mod tests {
 
     #[test]
     fn entries_above_the_l1_limit_bypass_and_clean_an_older_exact_key() {
-        let store = store(2 * MAX_L1_ENTRY_BYTES, 1);
+        let store = store(2 * DEFAULT_L1_ENTRY_LIMIT, 1);
         assert!(store.publish(7, b"key", b"old", 1));
-        let oversized = vec![0xa5; MAX_L1_ENTRY_BYTES - MEMORY_ENTRY_OVERHEAD_BYTES - 3 + 1];
+        let oversized = vec![0xa5; DEFAULT_L1_ENTRY_LIMIT - MEMORY_ENTRY_OVERHEAD_BYTES - 3 + 1];
 
         assert!(!store.publish(7, b"key", &oversized, 2));
         assert_miss(&store, 7, b"key");
         assert_eq!(store.detailed_snapshot().unwrap().resident_entries, 0);
         assert_eq!(store.metrics_snapshot().bypasses, 1);
 
-        let boundary = vec![0xa5; MAX_L1_ENTRY_BYTES - MEMORY_ENTRY_OVERHEAD_BYTES - 4];
+        let boundary = vec![0xa5; DEFAULT_L1_ENTRY_LIMIT - MEMORY_ENTRY_OVERHEAD_BYTES - 4];
         assert!(store.publish(8, b"edge", &boundary, 3));
         assert!(matches!(
             store.lookup(8, b"edge"),
@@ -1225,11 +1247,11 @@ mod tests {
 
     #[test]
     fn l2_promotion_bypasses_above_the_l1_entry_limit() {
-        let store = store(2 * MAX_L1_ENTRY_BYTES, 1);
+        let store = store(2 * DEFAULT_L1_ENTRY_LIMIT, 1);
         let MemoryLookup::Miss(token) = store.lookup(9, b"key") else {
             panic!("empty memory tier must miss");
         };
-        let oversized = vec![0xa5; MAX_L1_ENTRY_BYTES - MEMORY_ENTRY_OVERHEAD_BYTES - 3 + 1];
+        let oversized = vec![0xa5; DEFAULT_L1_ENTRY_LIMIT - MEMORY_ENTRY_OVERHEAD_BYTES - 3 + 1];
 
         assert!(store.promote(token, 9, b"key", &oversized, 1).is_none());
         assert_miss(&store, 9, b"key");

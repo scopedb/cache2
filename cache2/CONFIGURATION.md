@@ -114,7 +114,7 @@ Every encoded key/value record must fit in one Region. Region size also scales s
 | Finer-grained FIFO eviction and reclaim                     | Larger write batches and fewer rotations                                           |
 | More rotations and Region metadata activity                 | Supports larger individual records                                                 |
 | More opportunities to separate hot and cold records         | Coarser reclaim units and more hot/cold mixing                                     |
-| Smaller absolute reinsertion allowance per reclaimed Region | Larger absolute reinsertion allowance, still roughly one eighth of reclaimed bytes |
+| Smaller absolute reinsertion allowance per reclaimed Region | Larger absolute reinsertion allowance within the selected reclaim budget           |
 
 For `A` append shards and `R`-byte Regions, append staging alone is `2 * A * R`. Changing from 24 MiB to 32 MiB with four append shards, for example, adds 64 MiB of fixed staging. Each reclaim worker adds another `R`-byte scan buffer, and the memory budget keeps one additional `R`-byte read allowance.
 
@@ -155,13 +155,13 @@ Use a power-of-two shard count for the cheapest routing path. Do not scale shard
 
 Increasing L1 capacity can be cheaper than increasing L2 read capacity because it reduces the peak concurrent L2 demand. It can also release transient read buffers sooner when promotion succeeds. Conversely, an oversized L1 or an oversized fixed index can leave too little managed-memory headroom for L2 reads. Index sizing also feeds the fixed L1 slot sizing: at the same L1 byte budget, a larger expected-entry count can allocate more L1 slot metadata up to the density bounds. Recheck `l1.metadata_bytes` after changing the index.
 
-Entries whose complete L1 charge exceeds 256 KiB bypass L1 regardless of the configured byte capacity. Large-object workloads must therefore plan their read concurrency from L2 behavior, not from the nominal L1 size.
+A complete entry charge includes the key, value and ownership overhead. The default limit is 256 KiB, so a 256 KiB payload alone exceeds it. With `prefer_hits`, divide the average shard capacity by 16 and clamp the result to 256 KiB through 1 MiB. For example, 256 MiB across 32 shards gives a 512 KiB limit. Larger copies can hold a shard lock longer. Entries must still fit the shard.
 
 Start with CLOCK when metadata and minimal hit-path work matter. Try S3-FIFO when the workload has a stable reused set mixed with scans or one-hit entries. Compare hit rate and bypasses at the same L1 byte budget.
 
 ### Read execution, waiting, and memory
 
-The read path first selects an index candidate, then admits one bounded read. Three resources can reject that read independently:
+Each L2 attempt selects an index candidate before requesting read capacity. Three resources can reject the read independently.
 
 1. read execution capacity;
 2. the optional wait queue;
@@ -237,7 +237,7 @@ Start with one worker. After increasing it, check all of these together:
 - device latency and read/write bandwidth;
 - final hot-set retention across repeated fresh-cache runs.
 
-`reinsert_budget_skipped` identifies the fixed per-Region byte budget. A zero budget-skip count with nonzero `reinsert_skipped` points instead to validation or staging pressure; adding reclaim concurrency is unlikely to repair that cause.
+The rewrite budget starts near one eighth of each reclaimed prefix. With `prefer_hits`, it rises to one quarter when the number of Free Regions is at least `max(2, ceil(append_shards / 2))`. Reclaim skips reinsertion when the Free queue is empty. Compare `reinsert_budget_skipped` with `reinsert_skipped`, SSD write volume, and source reads. More rewrites can compete with foreground fills.
 
 ### Managed-memory limit
 
@@ -313,9 +313,21 @@ For low overhead start with counters and, if needed, full L2 lookup and I/O late
 
 ### Hit-rate oriented
 
+Start with `RuntimeOptions::for_expensive_misses()` for a costly source. It enables `prefer_hits` and queues at most 16 readers for up to 2 ms each. The timeout covers admission. Handle `ErrorKind::Overloaded` when the wait or resource budget is exhausted.
+
+```rust
+use cache2::{ReadAdmission, RuntimeOptions};
+
+let mut runtime = RuntimeOptions::for_expensive_misses();
+// Keep the extra cache work but skip queueing when latency is tight.
+runtime.read_admission = ReadAdmission::Immediate;
+```
+
+`prefer_hits` allows additional attempts on busy L1 shards and L2 partitions, a single retry after Region reuse, larger entries in roomy L1 shards, deeper index placement and more hot-record rewrites when space permits. Repeated contention can still produce a miss. A second L2 read never queues. Measure source requests and bytes, application p99, cache CPU and SSD write volume before adopting this policy.
+
 - Spend index memory on `E = 4N` or, after measurement, `8N`.
 - Give L1 enough bytes for the reused working set and compare S3-FIFO against CLOCK under scan pollution.
-- Size read execution near peak concurrent L2 demand. Add a short wait only if its overload semantics and p99 are acceptable.
+- Size read execution near peak concurrent L2 demand. Tune the wait against end-to-end latency and source request rate.
 - Increase the managed-memory limit for both fixed index growth and concurrent read buffers.
 - Keep reclaim conservative; extra concurrency does not inherently preserve hot records.
 

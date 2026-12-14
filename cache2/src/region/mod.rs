@@ -15,6 +15,7 @@
 //! Steady-state Region authority and bounded request-path operations.
 
 use std::fmt;
+use std::hint::spin_loop;
 use std::io;
 use std::ops::Range;
 use std::sync::Arc;
@@ -53,6 +54,7 @@ use crate::region::manager::RegionManager;
 use crate::region::manager::RegionMutationError;
 use crate::region::manager::RegionReclaimReceipt;
 use crate::region::manager::RegionWriteSpan;
+use crate::region::manager::ReinsertBudget;
 use crate::region::reader::PendingRead;
 use crate::region::reader::ReadCandidate;
 use crate::region::reader::ReadCompletion;
@@ -426,6 +428,10 @@ impl RegionStore {
         self.index.snapshot().map_err(index_storage_io_error)
     }
 
+    pub fn set_prefer_hits(&mut self, enabled: bool) {
+        self.index.prefer_hits = enabled;
+    }
+
     pub fn set_index_activity_counters_enabled(&self, enabled: bool) {
         self.index.set_activity_counters_enabled(enabled);
     }
@@ -441,8 +447,8 @@ impl RegionStore {
         Ok(self.manager.lock()?.reclaim_needed())
     }
 
-    pub fn reclaim_can_reinsert(&self) -> io::Result<bool> {
-        Ok(self.manager.lock()?.reclaim_can_reinsert())
+    pub fn reinsert_budget(&self) -> io::Result<ReinsertBudget> {
+        Ok(self.manager.lock()?.reinsert_budget(self.index.prefer_hits))
     }
 
     pub fn reclaim_absolute(&self, receipt: RegionReclaimReceipt) -> io::Result<u64> {
@@ -459,7 +465,7 @@ impl RegionStore {
         &self,
         receipt: RegionReclaimReceipt,
         bytes: &[u8],
-        mut accepting_reinserts: bool,
+        budget: ReinsertBudget,
         mut try_reinsert: impl FnMut(RegionReinsertRecord<'_>) -> io::Result<bool>,
     ) -> io::Result<RegionReclaimStats> {
         if bytes.len() as u64 != receipt.used_offset {
@@ -474,7 +480,13 @@ impl RegionStore {
             ..RegionReclaimStats::default()
         };
         let alignment = u64::from(RECORD_ALIGNMENT);
-        let raw_budget = (receipt.used_offset / 8).saturating_sub(DIRECT_IO_ALIGNMENT as u64);
+        let mut accepting_reinserts = budget != ReinsertBudget::Disabled;
+        let divisor = if budget == ReinsertBudget::Expanded {
+            4
+        } else {
+            8
+        };
+        let raw_budget = (receipt.used_offset / divisor).saturating_sub(DIRECT_IO_ALIGNMENT as u64);
         let mut reinsert_budget = raw_budget - raw_budget % alignment;
         while offset < bytes.len() {
             let header_end = offset.checked_add(RECORD_HEADER_SIZE).ok_or_else(|| {
@@ -673,24 +685,40 @@ impl RegionStore {
         }
     }
 
-    /// Begins one physical read with a single bounded index lookup.
+    pub fn should_retry_read(&self, previous: ReadCandidate) -> bool {
+        self.index.prefer_hits
+            && self.health.is_healthy()
+            && self
+                .region_generations
+                .get(previous.entry.location.region_id() as usize)
+                .is_some_and(|generation| {
+                    generation.load(Ordering::Acquire) != previous.region_generation
+                })
+    }
+
+    /// Retries only transient contention, before allocating a read buffer.
     pub fn begin_point_read(&self, hash: u64) -> Option<ReadCandidate> {
         if !self.health.is_healthy() {
             return None;
         }
-        let entry = match self.index.lookup_raw(hash) {
-            Ok(Some(entry)) => entry,
-            Ok(None) => return None,
-            Err(
-                IndexStorageError::Closed
-                | IndexStorageError::PageBusy { .. }
-                | IndexStorageError::PartitionBusy { .. },
-            ) => {
-                return None;
-            }
-            Err(error) => {
-                enter_miss_only_for_index_error(&self.health, &error);
-                return None;
+        let mut retries = if self.index.prefer_hits { 3 } else { 0 };
+        let entry = loop {
+            match self.index.lookup_raw(hash) {
+                Ok(entry) => break entry?,
+                Err(
+                    IndexStorageError::PageBusy { .. } | IndexStorageError::PartitionBusy { .. },
+                ) => {
+                    if retries == 0 {
+                        return None;
+                    }
+                    retries -= 1;
+                    spin_loop();
+                }
+                Err(IndexStorageError::Closed) => return None,
+                Err(error) => {
+                    enter_miss_only_for_index_error(&self.health, &error);
+                    return None;
+                }
             }
         };
         let generation = self

@@ -100,6 +100,7 @@ struct SoakConfig {
     require_reinsert_coverage: bool,
     io_engine: IoEngineOptions,
     fill_control: FillControlOptions,
+    prefer_hits: bool,
     io_mode: IoMode,
     l1_eviction_policy: L1EvictionPolicy,
     directory: PathBuf,
@@ -200,6 +201,7 @@ impl SoakConfig {
             require_reinsert_coverage,
             io_engine,
             fill_control: fill_control_from_env("CACHE_SOAK")?,
+            prefer_hits: env_bool("CACHE_SOAK_PREFER_HITS", false)?,
             io_mode,
             l1_eviction_policy,
             directory,
@@ -217,6 +219,7 @@ impl SoakConfig {
         let mut options = RuntimeOptions::default();
         options.io_engine = self.io_engine;
         options.fill_control = self.fill_control;
+        options.prefer_hits = self.prefer_hits;
         options.io_mode = self.io_mode;
         options.append_shards = self.append_shards;
         options.l1_capacity_bytes = self.l1_capacity_bytes;
@@ -424,7 +427,10 @@ fn run_benchmark() -> io::Result<()> {
         config.rss_reopen_allowance_bytes,
         files.data().display(),
     );
-    println!("fill_control={:?}", config.fill_control);
+    println!(
+        "fill_control={:?} prefer_hits={}",
+        config.fill_control, config.prefer_hits
+    );
 
     let context = SoakContext {
         cache: &cache,

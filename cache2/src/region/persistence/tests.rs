@@ -38,6 +38,8 @@ use super::*;
 use crate::ErrorKind;
 use crate::ErrorOperation;
 use crate::IoEngineOptions;
+use crate::IoOutcome;
+use crate::IoRole;
 use crate::StatsOptions;
 use crate::cache::runtime::CacheRead;
 use crate::cache::session::CacheSession;
@@ -75,6 +77,7 @@ use crate::region::index::storage::IndexSlotState;
 use crate::region::index::storage::page_format::INDEX_IMAGE_SLOTS_PER_PAGE;
 use crate::region::manager::RegionManager;
 use crate::region::manager::RegionReclaimReceipt;
+use crate::region::manager::ReinsertBudget;
 use crate::region::reader::ReadCandidate;
 use crate::region::reader::ReadCompletion;
 use crate::region::reader::ReadDesc;
@@ -487,6 +490,75 @@ fn configured_read_wait_is_bounded_and_cancel_safe() {
     session.close_fast().unwrap();
 }
 
+#[tokio::test]
+async fn queued_read_can_follow_a_recycled_region_once() {
+    for prefer_hits in [false, true] {
+        let directory = TestDirectory::new("queued-reuse");
+        let data = test_data_superblock_with_regions(4);
+        let options = RuntimeOptions {
+            append_shards: 1,
+            prefer_hits,
+            l1_capacity_bytes: 0,
+            io_engine: IoEngineOptions::Posix(PosixIoOptions {
+                read_workers: 1,
+                ..PosixIoOptions::default()
+            }),
+            read_admission: ReadAdmission::Wait {
+                timeout: Duration::from_secs(5),
+                max_waiters: Some(1),
+            },
+            stats: StatsOptions {
+                activity_counters: true,
+                io_latency: true,
+                ..Default::default()
+            },
+            ..RuntimeOptions::default()
+        };
+        let mut session =
+            CacheSession::for_test_with_options(directory.paths.clone(), data, 64, options)
+                .unwrap();
+        let runtime = session.runtime().unwrap();
+        let key = b"recycled";
+        let fill = |version| {
+            let value = [version; 6000];
+            eventually_admitted(|| runtime.put_l2(key, &value));
+            runtime.drain().unwrap();
+        };
+        fill(0);
+        let held = runtime.reserve_read_slot_for_test();
+        let handle = Handle::current();
+        let mut waiting = Box::pin(runtime.get_async(key, &handle, None));
+        assert_pending(waiting.as_mut(), "read must capture its original candidate").await;
+
+        // Each record occupies a separate Region. Turn over the entire FIFO
+        // while the descriptor is queued so the first read sees reused bytes.
+        for version in 1..=6 {
+            fill(version);
+        }
+        drop(held);
+        let result = waiting.await.unwrap();
+        let snapshot = runtime.snapshot();
+        let reads = runtime
+            .stats_recorder()
+            .io_snapshot()
+            .into_iter()
+            .find(|row| row.role == IoRole::Read && row.outcome == IoOutcome::Completed)
+            .unwrap()
+            .latency
+            .count;
+        if prefer_hits {
+            assert_eq!(result.unwrap().value(), &[6; 6000]);
+            assert_eq!(reads, 2);
+        } else {
+            assert!(result.is_none());
+            assert_eq!(reads, 1);
+        }
+        assert_eq!(snapshot.l1_misses, 1);
+        assert_eq!(snapshot.l2_hits + snapshot.l2_misses, 1);
+        session.close_fast().unwrap();
+    }
+}
+
 #[test]
 fn queued_l2_read_does_not_pin_warm_close() {
     let directory = TestDirectory::new("region");
@@ -764,6 +836,21 @@ fn foreground_stage_fixture() -> (DataSuperblock, Arc<RegionStore>, AppendStagin
 }
 
 #[test]
+fn persistent_index_contention_is_a_bounded_miss_without_disabling_reads() {
+    let (_, mut regions, _staging) = foreground_stage_fixture();
+    Arc::get_mut(&mut regions).unwrap().set_prefer_hits(true);
+    let hash = 23;
+    let entry = IndexEntry {
+        location: PackedLocation::new(0, 0, 64).unwrap(),
+    };
+    regions.index.upsert(hash, entry).unwrap();
+    let held = regions.index.storage().write_hash_partition(hash).unwrap();
+    assert!(regions.begin_point_read(hash).is_none());
+    drop(held);
+    assert_eq!(regions.begin_point_read(hash).unwrap().entry, entry);
+}
+
+#[test]
 fn foreground_stage_bypasses_busy_manager_without_consuming_a_sequence() {
     let (data, regions, staging) = foreground_stage_fixture();
     let manager = regions.manager.state.lock().unwrap();
@@ -987,12 +1074,21 @@ fn reclaim_validates_payload_before_staging_and_counts_rewrites() {
         (64 * 1024, Some(key.len()), false, 0),
     ] {
         // Exercise each payload with an accepting, rejecting, and disabled sink.
-        for (accepting_reinserts, sink_accepts) in [(true, true), (true, false), (false, false)] {
+        for (budget, sink_accepts) in [
+            (ReinsertBudget::Standard, true),
+            (ReinsertBudget::Expanded, true),
+            (ReinsertBudget::Standard, false),
+            (ReinsertBudget::Disabled, false),
+        ] {
+            let accepting_reinserts = budget != ReinsertBudget::Disabled;
+            let expanded = budget == ReinsertBudget::Expanded;
+            let payload_eligible = payload_eligible || (expanded && corrupt_byte.is_none());
+            let budget_skips = if expanded { 0 } else { budget_skips };
             let reinserted = accepting_reinserts && sink_accepts && payload_eligible;
             let (data, regions, staging) = foreground_stage_fixture();
             let value = vec![0xa7; value_len];
             let cold_key = b"cold-reclaim";
-            let cold_value = vec![0x31; 192 * 1024];
+            let cold_value = vec![0x31; 224 * 1024];
             let cold_len =
                 required_record_bytes(cold_key.len(), cold_value.len()).unwrap() as usize;
             let rewrite_bytes = required_record_bytes(key.len(), value.len()).unwrap();
@@ -1047,7 +1143,7 @@ fn reclaim_validates_payload_before_staging_and_counts_rewrites() {
             }
             let mut offered = 0;
             let stats = regions
-                .scan_reclaim(receipt, &bytes, accepting_reinserts, |record| {
+                .scan_reclaim(receipt, &bytes, budget, |record| {
                     offered += 1;
                     assert!(
                         payload_eligible,

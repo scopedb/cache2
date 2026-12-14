@@ -78,7 +78,7 @@ The main controls are grouped below. See `benchmarks/cache/main.rs` for defaults
 | Capacity     | `CACHE_BENCH_CAPACITY_MIB`, `CACHE_BENCH_L1_CAPACITY_MIB`, `CACHE_BENCH_MANAGED_MEMORY_LIMIT_MIB`                                                                                                                                                                     |
 | Concurrency  | `CACHE_BENCH_CLIENTS`, `CACHE_BENCH_WRITE_CLIENTS`, `CACHE_BENCH_APPEND_SHARDS`, `CACHE_BENCH_POSIX_READ_WORKERS`, `CACHE_BENCH_READ_IO_WAIT_CAPACITY`, `CACHE_BENCH_READ_IO_WAIT_TIMEOUT_US`, `CACHE_BENCH_POSIX_WRITE_WORKERS`, `CACHE_BENCH_POSIX_RECLAIM_WORKERS` |
 | I/O path     | `CACHE_BENCH_IO_ENGINE`, `CACHE_BENCH_IO_MODE`, `CACHE_BENCH_DIR`                                                                                                                                                                                                     |
-| Cache policy | `CACHE_BENCH_L1_EVICTION=clock\                                                                                                                                                                                                                                       | s3-fifo`, `CACHE_BENCH_HOT_ENTRIES`, `CACHE_BENCH_HOT_READ_INTERVAL` |
+| Cache policy | `CACHE_BENCH_L1_EVICTION` (`clock` or `s3-fifo`), `CACHE_BENCH_HOT_ENTRIES`, `CACHE_BENCH_HOT_READ_INTERVAL`                                                                                                                                                          |
 | Batching     | `CACHE_BENCH_WRITE_FLUSH_THRESHOLD_BYTES` (defaults to the library threshold; the effective byte value is printed)                                                                                                                                                    |
 | Measurement  | `CACHE_BENCH_READ_LATENCY_SAMPLE_INTERVAL` (default 16; zero disables), `CACHE_BENCH_ACTIVITY_COUNTERS` (default false), `CACHE_BENCH_WRITE_ROUNDS` (default 0), `CACHE_BENCH_WRITE_WARMUP_ROUNDS` (default 2), `CACHE_BENCH_WRITE_ONLY` (default false)              |
 | Gates        | `CACHE_BENCH_MIN_PUT_OPS`, `CACHE_BENCH_MIN_RESIDENT_L1_OPS`, `CACHE_BENCH_MIN_L2_OPS`, `CACHE_BENCH_MAX_WARM_CLOSE_MS`                                                                                                                                               |
@@ -129,6 +129,7 @@ The default short run mixes reads, writes, deletes, Region rotation, reclaim, an
 
 Use `CACHE_SOAK_*` to select duration, sample interval, capacity, L1 and managed memory, key count, mixed value sizes, client counts, worker topology, I/O path, and output directory. Important qualification switches are:
 
+- `CACHE_SOAK_PREFER_HITS=true` to compare the additional cache work with immediate read admission held constant.
 - `CACHE_SOAK_WARM_REOPEN=true` to recover before measurement;
 - `CACHE_SOAK_WRITERS=0` with warm reopen to measure a pre-populated, read-only mixed-size data set;
 - `CACHE_SOAK_FINAL_WARM_VERIFY=true` to scan every key after recovery and validate every hit;
@@ -194,7 +195,7 @@ Exercise a production-load-factor index without storage I/O:
 cargo +1.98.0 x bench --locked --bench region_index_turnover
 ```
 
-Measure cold open, warm image publication, mmap recovery, and RSS at a chosen index scale:
+Measure cold open, warm image publication, warm recovery, and RSS at a chosen index scale.
 
 ```sh
 cargo +1.98.0 x bench --locked --bench recovery_scale

@@ -80,7 +80,7 @@
 //!
 //! | Task | API and behavior |
 //! | --- | --- |
-//! | Look up a value | [`Cache::get`] checks L1, then performs at most one validated L2 record read. |
+//! | Look up a value | [`Cache::get`] checks L1, then validates an L2 candidate. By default it reads at most one record. |
 //! | Fill both tiers | [`Cache::put`] attempts L1 admission and stages an L2 write. Success means bounded in-memory admission. |
 //! | Fill L2 directly | [`Cache::put_l2`] bypasses L1 admission. The L2 value becomes visible after its Region write publishes. |
 //! | Remove a mapping | [`Cache::delete`] removes the L2 mapping and cleans L1 on a best-effort basis. |
@@ -92,6 +92,11 @@
 //! into a miss; [`ReadAdmission::Wait`] can instead return explicit overload.
 //! See [`Error`] for the classification table, handling policy, and diagnostic
 //! fields.
+//!
+//! For a costly source, [`RuntimeOptions::for_expensive_misses`] enables
+//! [`RuntimeOptions::prefer_hits`] and a short wait for read capacity. A
+//! rejected candidate from a recycled Region can get one more read without
+//! queueing. Handle overload and measure source traffic and end-to-end latency.
 //!
 //! # Sizing and configuration
 //!

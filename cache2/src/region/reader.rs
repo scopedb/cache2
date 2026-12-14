@@ -17,8 +17,8 @@
 //! A packed record may start on a 32-byte boundary, while direct I/O requires
 //! a 4 KiB-aligned address, offset, and length. The index stores a size-class
 //! upper bound, so buffered I/O reads that bounded range and direct I/O expands
-//! it once to 4 KiB boundaries. Region generation and the exact record envelope
-//! are validated above without another lookup or read.
+//! it once to 4 KiB boundaries. Each completion owns its descriptor so the
+//! caller can validate the record against the selected Region generation.
 
 use std::io;
 use std::ops::Range;

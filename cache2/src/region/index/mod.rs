@@ -17,9 +17,8 @@
 //! Each key has four deterministic buckets in one canonical partition. A
 //! bucket stores only a 14-bit fingerprint, its two-bit displacement, and the
 //! packed Region/offset plus a record-size upper class. Full-key, exact-envelope,
-//! and checksum validation remain the authority after the single record read.
-//! There are no probe chains,
-//! tombstones, generation tables, retries, or request-time allocations.
+//! and checksum validation determine whether a candidate can be returned.
+//! Placement never changes the lookup width or allocates an overflow chain.
 
 use std::array;
 use std::io;
@@ -134,6 +133,7 @@ pub enum ReclaimIndexAction {
 pub struct RegionIndex {
     storage: PartitionedIndexStorage,
     heat: SlotHeat,
+    pub prefer_hits: bool,
     activity_counters_enabled: AtomicBool,
     relocations: AtomicU64,
     overflow_evictions: AtomicU64,
@@ -147,6 +147,7 @@ impl RegionIndex {
         Ok(Self {
             storage,
             heat,
+            prefer_hits: false,
             activity_counters_enabled: AtomicBool::new(false),
             relocations: AtomicU64::new(0),
             overflow_evictions: AtomicU64::new(0),
@@ -215,7 +216,7 @@ impl RegionIndex {
         Ok((None, probes))
     }
 
-    /// Installs a value with up to two bounded relocations and one bounded eviction.
+    /// Tries progressively longer relocation paths before evicting one candidate.
     pub fn upsert(&self, hash: u64, supplied: IndexEntry) -> Result<(), IndexStorageError> {
         let mut partition = self.storage.write_hash_partition(hash)?;
         let slot_count = partition.slot_count();
@@ -264,123 +265,26 @@ impl RegionIndex {
             return Ok(());
         }
 
-        // One hop recovers common candidate-set collisions without a cuckoo
-        // walk, retry loop, or unbounded mutation latency.
-        for source_displacement in 0..INDEX_CANDIDATES {
-            let source_slot = candidates[source_displacement];
-            if candidates[..source_displacement].contains(&source_slot) {
-                continue;
-            }
-            let source = observed[source_displacement];
-            let IndexSlotState::Value {
-                fingerprint: occupant_fingerprint,
-                displacement: occupant_displacement,
-                entry: occupant_entry,
-            } = source
-            else {
-                continue;
-            };
-            let occupant_displacement = usize::from(occupant_displacement);
-            let occupant_home = home_from_slot(source_slot, occupant_displacement, slot_count);
-            for target_displacement in 0..INDEX_CANDIDATES {
-                if target_displacement == occupant_displacement {
+        // Search in increasing path length so a one-hop move always wins.
+        // The write guard keeps every observation valid until the move commits.
+        let mut path = [0; 3];
+        let max_hops = if self.prefer_hits { 3 } else { 2 };
+        for hops in 1..=max_hops {
+            for (displacement, &slot) in candidates.iter().enumerate() {
+                if candidates[..displacement].contains(&slot) {
                     continue;
                 }
-                let target_slot = slot_from_home(occupant_home, target_displacement, slot_count);
-                if target_slot == source_slot
-                    || !matches!(partition.slot_state(target_slot)?, IndexSlotState::Empty)
-                {
-                    continue;
-                }
-                self.replace_slot(
-                    &mut partition,
-                    target_slot,
-                    IndexSlotState::Empty,
-                    value_state(occupant_fingerprint, target_displacement, occupant_entry),
-                )?;
-                self.replace_slot(
-                    &mut partition,
-                    source_slot,
-                    source,
-                    value_state(fingerprint, source_displacement, supplied),
-                )?;
-                if self.activity_counters_enabled.load(Ordering::Relaxed) {
-                    self.relocations.fetch_add(1, Ordering::Relaxed);
-                }
-                return Ok(());
-            }
-        }
-
-        // A second bounded hop recovers the remaining common collisions while
-        // leaving the four-probe lookup path unchanged. This path runs only
-        // after every direct candidate and one-hop alternate is occupied.
-        for source_displacement in 0..INDEX_CANDIDATES {
-            let source_slot = candidates[source_displacement];
-            if candidates[..source_displacement].contains(&source_slot) {
-                continue;
-            }
-            let source = observed[source_displacement];
-            let IndexSlotState::Value {
-                fingerprint: source_fingerprint,
-                displacement: source_current_displacement,
-                entry: source_entry,
-            } = source
-            else {
-                continue;
-            };
-            let source_current_displacement = usize::from(source_current_displacement);
-            let source_home = home_from_slot(source_slot, source_current_displacement, slot_count);
-            for middle_displacement in 0..INDEX_CANDIDATES {
-                if middle_displacement == source_current_displacement {
-                    continue;
-                }
-                let middle_slot = slot_from_home(source_home, middle_displacement, slot_count);
-                if middle_slot == source_slot {
-                    continue;
-                }
-                let middle = partition.slot_state(middle_slot)?;
-                let IndexSlotState::Value {
-                    fingerprint: middle_fingerprint,
-                    displacement: middle_current_displacement,
-                    entry: middle_entry,
-                } = middle
-                else {
-                    continue;
-                };
-                let middle_current_displacement = usize::from(middle_current_displacement);
-                let middle_home =
-                    home_from_slot(middle_slot, middle_current_displacement, slot_count);
-                for target_displacement in 0..INDEX_CANDIDATES {
-                    if target_displacement == middle_current_displacement {
-                        continue;
-                    }
-                    let target_slot = slot_from_home(middle_home, target_displacement, slot_count);
-                    if target_slot == source_slot
-                        || target_slot == middle_slot
-                        || !matches!(partition.slot_state(target_slot)?, IndexSlotState::Empty)
-                    {
-                        continue;
-                    }
+                path[0] = slot;
+                let source = observed[displacement];
+                if self.relocate(&mut partition, source, &mut path[..hops], 0)? {
                     self.replace_slot(
                         &mut partition,
-                        target_slot,
-                        IndexSlotState::Empty,
-                        value_state(middle_fingerprint, target_displacement, middle_entry),
-                    )?;
-                    self.replace_slot(
-                        &mut partition,
-                        middle_slot,
-                        middle,
-                        value_state(source_fingerprint, middle_displacement, source_entry),
-                    )?;
-                    self.replace_slot(
-                        &mut partition,
-                        source_slot,
+                        slot,
                         source,
-                        value_state(fingerprint, source_displacement, supplied),
+                        value_state(fingerprint, displacement, supplied),
                     )?;
                     if self.activity_counters_enabled.load(Ordering::Relaxed) {
-                        self.relocations.fetch_add(2, Ordering::Relaxed);
+                        self.relocations.fetch_add(hops as u64, Ordering::Relaxed);
                     }
                     return Ok(());
                 }
@@ -403,6 +307,52 @@ impl RegionIndex {
             self.overflow_evictions.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    /// Move occupants from the empty leaf back towards the insertion slot.
+    /// An unsuccessful search leaves the partition untouched.
+    fn relocate(
+        &self,
+        partition: &mut IndexPartitionWriteGuard<'_>,
+        source: IndexSlotState,
+        path: &mut [usize],
+        depth: usize,
+    ) -> Result<bool, IndexStorageError> {
+        let IndexSlotState::Value {
+            fingerprint,
+            displacement,
+            entry,
+        } = source
+        else {
+            return Ok(false);
+        };
+        let count = partition.slot_count();
+        let home = home_from_slot(path[depth], usize::from(displacement), count);
+        for alternate in 0..INDEX_CANDIDATES {
+            let target = slot_from_home(home, alternate, count);
+            if path[..=depth].contains(&target) {
+                continue;
+            }
+            let previous = partition.slot_state(target)?;
+            if depth + 1 == path.len() {
+                if !matches!(previous, IndexSlotState::Empty) {
+                    continue;
+                }
+            } else {
+                path[depth + 1] = target;
+                if !self.relocate(partition, previous, path, depth + 1)? {
+                    continue;
+                }
+            }
+            self.replace_slot(
+                partition,
+                target,
+                previous,
+                value_state(fingerprint, alternate, entry),
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub fn try_delete(&self, hash: u64) -> Result<bool, IndexStorageError> {
@@ -703,9 +653,16 @@ mod tests {
     }
 
     #[test]
-    fn full_candidate_window_uses_the_bounded_second_relocation_hop() {
+    fn bounded_relocation_preserves_every_live_mapping() {
+        for (prefer_hits, hops) in [(false, 2), (true, 3)] {
+            verify_relocation(prefer_hits, hops);
+        }
+    }
+
+    fn verify_relocation(prefer_hits: bool, hops: u64) {
         let trigger = {
-            let index = anonymous(128);
+            let mut index = anonymous(128);
+            index.prefer_hits = prefer_hits;
             index.set_activity_counters_enabled(true);
             (0..10_000_u64)
                 .find(|ordinal| {
@@ -714,12 +671,13 @@ mod tests {
                     let before = index.snapshot().unwrap();
                     index.upsert(hash, supplied).unwrap();
                     let after = index.snapshot().unwrap();
-                    after.relocations == before.relocations + 2
+                    after.relocations == before.relocations + hops
                 })
-                .expect("test hash stream never exercised a two-hop relocation")
+                .expect("test hash stream never exercised the requested relocation depth")
         };
 
-        let index = anonymous(128);
+        let mut index = anonymous(128);
+        index.prefer_hits = prefer_hits;
         index.set_activity_counters_enabled(true);
         let mut published = Vec::new();
         for ordinal in 0..trigger {
@@ -738,7 +696,7 @@ mod tests {
         index.upsert(hash, supplied).unwrap();
         let after = index.snapshot().unwrap();
 
-        assert_eq!(after.relocations, before.relocations + 2);
+        assert_eq!(after.relocations, before.relocations + hops);
         assert_eq!(after.overflow_evictions, before.overflow_evictions);
         assert_eq!(after.physical_value_slots, before.physical_value_slots + 1);
         assert_eq!(after.empty_slots + 1, before.empty_slots);

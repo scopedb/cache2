@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### New features
+
+- Use `RuntimeOptions::for_expensive_misses()` when fetching from the source is costly. It enables `prefer_hits` and a short L2 queue. Set `prefer_hits` independently to retain immediate read admission.
+
 ### Bug fixes
 
 - Release the L2 index when closing a cache. On Unix, retaining closed handles across reopens no longer pins old recovery images on disk.

@@ -48,7 +48,7 @@ const DEFAULT_POSIX_IO_WORKERS: usize = 4;
 const DEFAULT_IO_URING_MAX_IN_FLIGHT: usize = 64;
 const DEFAULT_RECLAIM_IO_CONCURRENCY: usize = 1;
 
-/// Worker topology for POSIX positioned I/O.
+/// Worker topology for positioned I/O on Unix and Windows.
 ///
 /// Every admitted request occupies one worker until its blocking system call
 /// completes, so worker counts are also the per-pool in-flight limits.
@@ -180,7 +180,7 @@ impl Default for IoUringOptions {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IoEngineOptions {
-    /// Worker-backed POSIX positioned I/O with explicit thread counts.
+    /// Worker-backed positioned I/O on Unix and Windows with explicit thread counts.
     Posix(PosixIoOptions),
     /// Experimental Linux `io_uring` engine with independent pool options.
     ///
@@ -419,6 +419,13 @@ pub struct RuntimeOptions {
     pub io_mode: IoMode,
     /// Admission policy after an L2 candidate has been selected.
     pub read_admission: ReadAdmission,
+    /// Spends additional bounded work to avoid expensive cache misses.
+    ///
+    /// Enables extra contention retries, a second read after Region reuse,
+    /// capacity-aware L1 admission, deeper index placement and more hot
+    /// reinsertion when free space permits. Defaults to false. Queueing is
+    /// controlled independently by [`Self::read_admission`].
+    pub prefer_hits: bool,
     /// Deadline for each background reclaim read, including I/O admission.
     ///
     /// Defaults to five seconds. Must be positive and representable as an
@@ -487,6 +494,7 @@ impl Default for RuntimeOptions {
             io_engine: IoEngineOptions::default(),
             io_mode: IoMode::Buffered,
             read_admission: ReadAdmission::Immediate,
+            prefer_hits: false,
             reclaim_io_timeout: Duration::from_secs(5),
             io_recovery_timeout: None,
             fill_control: FillControlOptions::Disabled,
@@ -617,6 +625,23 @@ impl CacheConfig {
 }
 
 impl RuntimeOptions {
+    /// Creates a configuration for costly reads from an authoritative source.
+    ///
+    /// Enables [`Self::prefer_hits`] and allows up to 16 readers to queue for
+    /// at most 2 ms for an L2 execution slot. Handle explicit overload as
+    /// described by [`ReadAdmission::Wait`]. Adjust these settings to match
+    /// the application's latency budget and storage concurrency.
+    pub fn for_expensive_misses() -> Self {
+        Self {
+            prefer_hits: true,
+            read_admission: ReadAdmission::Wait {
+                timeout: Duration::from_millis(2),
+                max_waiters: Some(16),
+            },
+            ..Self::default()
+        }
+    }
+
     fn resolve(&mut self) -> io::Result<()> {
         if matches!(self.io_engine, IoEngineOptions::IoUring(_))
             && let Some(reason) = io_uring_unavailability()
