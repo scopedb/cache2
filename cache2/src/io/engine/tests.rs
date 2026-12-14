@@ -452,6 +452,22 @@ async fn read_slot_waits_for_cancelled_request_to_release_physical_capacity() {
 }
 
 #[tokio::test]
+async fn expired_read_waiter_returns_a_ready_permit_without_reserving_a_slot() {
+    let file = TestFile::new("late-read");
+    let engine = IoEngine::for_test_with_read_wait(file.io(), 1).unwrap();
+    let held = engine.try_reserve_read().unwrap();
+    let waiter = engine.read_slot_waiter();
+    let deadline = Instant::now();
+    drop(held);
+
+    let result = waiter.reserve_until(deadline, &Handle::current()).await;
+    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::TimedOut));
+    assert_eq!(engine.in_flight(), 0);
+    drop(engine.try_reserve_read().unwrap());
+    engine.shutdown().unwrap();
+}
+
+#[tokio::test]
 async fn read_slot_wait_is_woken_by_engine_shutdown() {
     let file = TestFile::new("io-engine");
     let engine = Arc::new(IoEngine::for_test_with_read_wait(file.io(), 1).unwrap());
