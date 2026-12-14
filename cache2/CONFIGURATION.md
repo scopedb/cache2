@@ -155,7 +155,7 @@ Use a power-of-two shard count for the cheapest routing path. Do not scale shard
 
 Increasing L1 capacity can be cheaper than increasing L2 read capacity because it reduces the peak concurrent L2 demand. It can also release transient read buffers sooner when promotion succeeds. Conversely, an oversized L1 or an oversized fixed index can leave too little managed-memory headroom for L2 reads. Index sizing also feeds the fixed L1 slot sizing: at the same L1 byte budget, a larger expected-entry count can allocate more L1 slot metadata up to the density bounds. Recheck `l1.metadata_bytes` after changing the index.
 
-A complete entry charge includes the key, value and ownership overhead. The default limit is 256 KiB, so a 256 KiB payload alone exceeds it. With `prefer_hits`, divide the average shard capacity by 16 and clamp the result to 256 KiB through 1 MiB. For example, 256 MiB across 32 shards gives a 512 KiB limit. Larger copies can hold a shard lock longer. Entries must still fit the shard.
+A complete entry charge includes the key, value and ownership overhead. The default limit is 256 KiB, so a 256 KiB payload alone exceeds it. With `CachePolicy::HighHitRate`, divide the average shard capacity by 16 and clamp the result to 256 KiB through 1 MiB. For example, 256 MiB across 32 shards gives a 512 KiB limit. Larger copies can hold a shard lock longer. Entries must still fit the shard.
 
 Start with CLOCK when metadata and minimal hit-path work matter. Try S3-FIFO when the workload has a stable reused set mixed with scans or one-hit entries. Compare hit rate and bypasses at the same L1 byte budget.
 
@@ -237,7 +237,7 @@ Start with one worker. After increasing it, check all of these together:
 - device latency and read/write bandwidth;
 - final hot-set retention across repeated fresh-cache runs.
 
-The rewrite budget starts near one eighth of each reclaimed prefix. With `prefer_hits`, it rises to one quarter when the number of Free Regions is at least `max(2, ceil(append_shards / 2))`. Reclaim skips reinsertion when the Free queue is empty. Compare `reinsert_budget_skipped` with `reinsert_skipped`, SSD write volume, and source reads. More rewrites can compete with foreground fills.
+The rewrite budget starts near one eighth of each reclaimed prefix. With `CachePolicy::HighHitRate`, it rises to one quarter when the number of Free Regions is at least `max(2, ceil(append_shards / 2))`. Reclaim skips reinsertion when the Free queue is empty. Compare `reinsert_budget_skipped` with `reinsert_skipped`, SSD write volume, and source reads. More rewrites can compete with foreground fills.
 
 ### Managed-memory limit
 
@@ -313,17 +313,18 @@ For low overhead start with counters and, if needed, full L2 lookup and I/O late
 
 ### Hit-rate oriented
 
-Start with `RuntimeOptions::for_expensive_misses()` for a costly source. It enables `prefer_hits` and queues at most 16 readers for up to 2 ms each. The timeout covers admission. Handle `ErrorKind::Overloaded` when the wait or resource budget is exhausted.
+When a source read is costly, start with `RuntimeOptions::high_hit_rate()`. It selects `CachePolicy::HighHitRate` and lets up to 16 readers wait up to 2 ms each for an L2 execution slot. The timeout covers admission. Handle `ErrorKind::Overloaded` when the wait or resource budget is exhausted.
+
+By default, `RuntimeOptions::cache_policy` is `CachePolicy::LowLatency` and `RuntimeOptions::read_admission` is `ReadAdmission::Immediate`. To change the policy and keep immediate admission, set only the policy field.
 
 ```rust
-use cache2::{ReadAdmission, RuntimeOptions};
+use cache2::{CachePolicy, RuntimeOptions};
 
-let mut runtime = RuntimeOptions::for_expensive_misses();
-// Keep the extra cache work but skip queueing when latency is tight.
-runtime.read_admission = ReadAdmission::Immediate;
+let mut runtime = RuntimeOptions::default();
+runtime.cache_policy = CachePolicy::HighHitRate;
 ```
 
-`prefer_hits` allows additional attempts on busy L1 shards and L2 partitions, a single retry after Region reuse, larger entries in roomy L1 shards, deeper index placement and more hot-record rewrites when space permits. Repeated contention can still produce a miss. A second L2 read never queues. Measure source requests and bytes, application p99, cache CPU and SSD write volume before adopting this policy.
+`CachePolicy::HighHitRate` allows additional attempts on busy L1 shards and L2 partitions, a single retry after Region reuse, larger entries in roomy L1 shards, deeper index placement and more hot-record rewrites when space permits. Repeated contention can still produce a miss. A second L2 read never queues. Measure source requests and bytes, application p99, cache CPU and SSD write volume before adopting this policy.
 
 - Spend index memory on `E = 4N` or, after measurement, `8N`.
 - Give L1 enough bytes for the reused working set and compare S3-FIFO against CLOCK under scan pollution.

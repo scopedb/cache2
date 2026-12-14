@@ -43,6 +43,7 @@ use crate::IoRole;
 use crate::StatsOptions;
 use crate::cache::runtime::CacheRead;
 use crate::cache::session::CacheSession;
+use crate::config::runtime::CachePolicy;
 use crate::config::runtime::MAX_WRITE_FLUSH_THRESHOLD_BYTES;
 use crate::config::runtime::PosixIoOptions;
 use crate::config::runtime::ReadAdmission;
@@ -492,12 +493,12 @@ fn configured_read_wait_is_bounded_and_cancel_safe() {
 
 #[tokio::test]
 async fn queued_read_can_follow_a_recycled_region_once() {
-    for prefer_hits in [false, true] {
+    for cache_policy in [CachePolicy::LowLatency, CachePolicy::HighHitRate] {
         let directory = TestDirectory::new("queued-reuse");
         let data = test_data_superblock_with_regions(4);
         let options = RuntimeOptions {
             append_shards: 1,
-            prefer_hits,
+            cache_policy,
             l1_capacity_bytes: 0,
             io_engine: IoEngineOptions::Posix(PosixIoOptions {
                 read_workers: 1,
@@ -546,7 +547,7 @@ async fn queued_read_can_follow_a_recycled_region_once() {
             .unwrap()
             .latency
             .count;
-        if prefer_hits {
+        if cache_policy == CachePolicy::HighHitRate {
             assert_eq!(result.unwrap().value(), &[6; 6000]);
             assert_eq!(reads, 2);
         } else {
@@ -838,7 +839,9 @@ fn foreground_stage_fixture() -> (DataSuperblock, Arc<RegionStore>, AppendStagin
 #[test]
 fn persistent_index_contention_is_a_bounded_miss_without_disabling_reads() {
     let (_, mut regions, _staging) = foreground_stage_fixture();
-    Arc::get_mut(&mut regions).unwrap().set_prefer_hits(true);
+    Arc::get_mut(&mut regions)
+        .unwrap()
+        .set_cache_policy(CachePolicy::HighHitRate);
     let hash = 23;
     let entry = IndexEntry {
         location: PackedLocation::new(0, 0, 64).unwrap(),

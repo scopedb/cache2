@@ -35,6 +35,7 @@ use benchmarks::config::env_usize_list;
 use benchmarks::config::fill_control_from_env;
 use benchmarks::config::invalid;
 use benchmarks::config::io_engine_from_env;
+use benchmarks::config::parse_cache_policy;
 use benchmarks::config::parse_io_mode;
 use benchmarks::config::parse_l1_eviction_policy;
 use benchmarks::config::reclaim_max_in_flight;
@@ -51,6 +52,7 @@ use benchmarks::report::should_sample;
 use cache2::Cache;
 use cache2::CacheConfig;
 use cache2::CacheHealth;
+use cache2::CachePolicy;
 use cache2::DetailedCacheSnapshot;
 use cache2::ErrorKind;
 use cache2::FillControlOptions;
@@ -100,7 +102,7 @@ struct SoakConfig {
     require_reinsert_coverage: bool,
     io_engine: IoEngineOptions,
     fill_control: FillControlOptions,
-    prefer_hits: bool,
+    cache_policy: CachePolicy,
     io_mode: IoMode,
     l1_eviction_policy: L1EvictionPolicy,
     directory: PathBuf,
@@ -201,7 +203,7 @@ impl SoakConfig {
             require_reinsert_coverage,
             io_engine,
             fill_control: fill_control_from_env("CACHE_SOAK")?,
-            prefer_hits: env_bool("CACHE_SOAK_PREFER_HITS", false)?,
+            cache_policy: parse_cache_policy("CACHE_SOAK_POLICY")?,
             io_mode,
             l1_eviction_policy,
             directory,
@@ -219,7 +221,7 @@ impl SoakConfig {
         let mut options = RuntimeOptions::default();
         options.io_engine = self.io_engine;
         options.fill_control = self.fill_control;
-        options.prefer_hits = self.prefer_hits;
+        options.cache_policy = self.cache_policy;
         options.io_mode = self.io_mode;
         options.append_shards = self.append_shards;
         options.l1_capacity_bytes = self.l1_capacity_bytes;
@@ -428,8 +430,8 @@ fn run_benchmark() -> io::Result<()> {
         files.data().display(),
     );
     println!(
-        "fill_control={:?} prefer_hits={}",
-        config.fill_control, config.prefer_hits
+        "fill_control={:?} cache_policy={:?}",
+        config.fill_control, config.cache_policy
     );
 
     let context = SoakContext {

@@ -2284,6 +2284,7 @@ mod tests {
     use crate::config::runtime::ReadAdmission;
     use crate::fixtures::TestDirectory;
     use crate::fixtures::TestFile;
+    use crate::fixtures::eventually_admitted;
     use crate::fixtures::test_data_superblock;
     use crate::io::engine::IoEngine;
     use crate::io::file::DIRECT_IO_ALIGNMENT;
@@ -2398,6 +2399,59 @@ mod tests {
         let store =
             CacheSession::for_test_with_options(directory.paths.clone(), data, 8, options).unwrap();
         (store, directory)
+    }
+
+    #[tokio::test]
+    async fn recycled_region_retry_cannot_queue_for_a_second_read_slot() {
+        let (mut store, _directory) = runtime_store(
+            8192,
+            RuntimeOptions {
+                append_shards: 1,
+                l1_capacity_bytes: 0,
+                io_engine: IoEngineOptions::Posix(PosixIoOptions {
+                    read_workers: 1,
+                    ..PosixIoOptions::default()
+                }),
+                read_admission: ReadAdmission::Wait {
+                    timeout: Duration::from_secs(5),
+                    max_waiters: Some(1),
+                },
+                stats: StatsOptions {
+                    activity_counters: true,
+                    ..Default::default()
+                },
+                ..RuntimeOptions::high_hit_rate()
+            },
+        );
+        let runtime = store.runtime().unwrap();
+        let key = b"recycled";
+        let fill = |version| {
+            eventually_admitted(|| runtime.put_l2(key, &[version; 6000]));
+            runtime.drain().unwrap();
+        };
+        fill(0);
+        let held = runtime.reserve_read_slot_for_test();
+        let PreparedGet::Waiting(waiting) = runtime.prepare_get(key, None).unwrap() else {
+            panic!("the first read must queue for the only slot");
+        };
+        drop(held);
+        let reserved = waiting.reserve_async(&Handle::current()).await.unwrap();
+
+        // Reuse the candidate's Region before submitting the reserved read.
+        for version in 1..=6 {
+            fill(version);
+        }
+        let completed = runtime
+            .submit_reserved_get(reserved)
+            .unwrap()
+            .unwrap()
+            .wait();
+        let held = runtime.reserve_read_slot_for_test();
+        let result = runtime.finish_or_retry(completed, key, false);
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+        assert_eq!(runtime.snapshot().l2_read_overloads, 1);
+        drop(held);
+        store.close_fast().unwrap();
     }
 
     #[test]

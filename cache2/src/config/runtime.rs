@@ -335,6 +335,20 @@ pub enum IoMode {
     Direct,
 }
 
+/// Trade-off between request latency and cache hit rate.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum CachePolicy {
+    /// Minimize lookup work and perform at most one L2 record read per get.
+    #[default]
+    LowLatency,
+    /// Allow extra contention retries and one more read after Region reuse.
+    ///
+    /// Also admits larger entries in roomy L1 shards, searches one more
+    /// index relocation hop and rewrites more hot records when space permits.
+    HighHitRate,
+}
+
 /// Eviction policy for the process-local L1 tier.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -419,13 +433,10 @@ pub struct RuntimeOptions {
     pub io_mode: IoMode,
     /// Admission policy after an L2 candidate has been selected.
     pub read_admission: ReadAdmission,
-    /// Spends additional bounded work to avoid expensive cache misses.
+    /// Cache work budget. Defaults to [`CachePolicy::LowLatency`].
     ///
-    /// Enables extra contention retries, a second read after Region reuse,
-    /// capacity-aware L1 admission, deeper index placement and more hot
-    /// reinsertion when free space permits. Defaults to false. Queueing is
-    /// controlled independently by [`Self::read_admission`].
-    pub prefer_hits: bool,
+    /// [`Self::read_admission`] controls L2 queueing independently.
+    pub cache_policy: CachePolicy,
     /// Deadline for each background reclaim read, including I/O admission.
     ///
     /// Defaults to five seconds. Must be positive and representable as an
@@ -494,7 +505,7 @@ impl Default for RuntimeOptions {
             io_engine: IoEngineOptions::default(),
             io_mode: IoMode::Buffered,
             read_admission: ReadAdmission::Immediate,
-            prefer_hits: false,
+            cache_policy: CachePolicy::LowLatency,
             reclaim_io_timeout: Duration::from_secs(5),
             io_recovery_timeout: None,
             fill_control: FillControlOptions::Disabled,
@@ -625,15 +636,14 @@ impl CacheConfig {
 }
 
 impl RuntimeOptions {
-    /// Creates a configuration for costly reads from an authoritative source.
+    /// Combines [`CachePolicy::HighHitRate`] with a short L2 read queue.
     ///
-    /// Enables [`Self::prefer_hits`] and allows up to 16 readers to queue for
-    /// at most 2 ms for an L2 execution slot. Handle explicit overload as
-    /// described by [`ReadAdmission::Wait`]. Adjust these settings to match
-    /// the application's latency budget and storage concurrency.
-    pub fn for_expensive_misses() -> Self {
+    /// Up to 16 readers can wait for an execution slot for up to 2 ms each.
+    /// See [`ReadAdmission::Wait`] for overload handling. To keep immediate
+    /// admission, set [`Self::cache_policy`] on the default options instead.
+    pub fn high_hit_rate() -> Self {
         Self {
-            prefer_hits: true,
+            cache_policy: CachePolicy::HighHitRate,
             read_admission: ReadAdmission::Wait {
                 timeout: Duration::from_millis(2),
                 max_waiters: Some(16),

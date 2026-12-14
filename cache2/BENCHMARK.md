@@ -129,7 +129,7 @@ The default short run mixes reads, writes, deletes, Region rotation, reclaim, an
 
 Use `CACHE_SOAK_*` to select duration, sample interval, capacity, L1 and managed memory, key count, mixed value sizes, client counts, worker topology, I/O path, and output directory. Important qualification switches are:
 
-- `CACHE_SOAK_PREFER_HITS=true` to compare the additional cache work with immediate read admission held constant.
+- `CACHE_SOAK_POLICY=high-hit-rate` to compare the extra cache work against the default `low-latency` policy. Both runs use immediate read admission.
 - `CACHE_SOAK_WARM_REOPEN=true` to recover before measurement;
 - `CACHE_SOAK_WRITERS=0` with warm reopen to measure a pre-populated, read-only mixed-size data set;
 - `CACHE_SOAK_FINAL_WARM_VERIFY=true` to scan every key after recovery and validate every hit;

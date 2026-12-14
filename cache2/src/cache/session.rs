@@ -90,7 +90,7 @@ impl<F: FileSystem> CacheSession<F> {
 
         let opened = (|| {
             let (mut regions, startup) = persistence.open_regions(index_slots, append_shards)?;
-            regions.set_prefer_hits(config.runtime().prefer_hits);
+            regions.set_cache_policy(config.runtime().cache_policy);
             persistence.publish_running()?;
             let runtime = CacheRuntime::start(
                 Arc::new(regions),

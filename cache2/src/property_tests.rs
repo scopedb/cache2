@@ -21,6 +21,7 @@ use quickcheck::Gen;
 use quickcheck::QuickCheck;
 
 use crate::checksum::crc32c;
+use crate::config::runtime::CachePolicy;
 use crate::fixtures::splitmix64;
 use crate::hashing::FixedPrehashedMap;
 use crate::region::index::ReclaimIndexAction;
@@ -206,7 +207,11 @@ fn exercise_region_index_operations(input: &[u8]) {
     let slot_count = 8_usize << usize::from(shape & 3);
     let storage = PartitionedIndexStorage::anonymous(slot_count).unwrap();
     let mut index = RegionIndex::from_storage(storage).unwrap();
-    index.prefer_hits = shape & 4 != 0;
+    index.cache_policy = if shape & 4 != 0 {
+        CachePolicy::HighHitRate
+    } else {
+        CachePolicy::LowLatency
+    };
     index.set_activity_counters_enabled(true);
 
     for chunk in input

@@ -351,7 +351,7 @@ impl Cache {
     /// Looks up a value in L1 and then L2.
     ///
     /// By default, L2 performs at most one record read. With
-    /// [`RuntimeOptions::prefer_hits`](crate::RuntimeOptions::prefer_hits), a
+    /// [`CachePolicy::HighHitRate`](crate::CachePolicy::HighHitRate), a
     /// rejected candidate from a recycled Region can trigger one more read
     /// without queueing. Every candidate must pass validation.
     ///

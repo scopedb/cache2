@@ -29,6 +29,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use crate::config::runtime::CachePolicy;
 use crate::config::runtime::L1EvictionPolicy;
 use crate::config::runtime::RuntimeOptions;
 use crate::hashing::FixedPrehashedMap;
@@ -798,7 +799,7 @@ impl MemoryStore {
             options.l1_eviction_policy,
             options.stats.activity_counters,
         )?;
-        if options.prefer_hits {
+        if options.cache_policy == CachePolicy::HighHitRate {
             // A larger copy holds one shard lock. Keep room for other keys
             // and cap that work even when a shard has gigabytes available.
             let shard_bytes = options.l1_capacity_bytes / options.l1_shards;

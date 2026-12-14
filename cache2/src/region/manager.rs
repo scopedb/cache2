@@ -21,6 +21,7 @@
 
 use std::collections::VecDeque;
 
+use crate::config::runtime::CachePolicy;
 use crate::io::file::DIRECT_IO_ALIGNMENT;
 use crate::region::record::RECORD_ALIGNMENT;
 use crate::region::recovery::PersistentId;
@@ -364,12 +365,12 @@ impl RegionManager {
                 < self.active_regions.len().max(1)
     }
 
-    /// Leave the last spare for foreground rotation. Larger shard counts
-    /// also need at least half their normal reserve before expanding rewrites.
-    pub fn reinsert_budget(&self, prefer_hits: bool) -> ReinsertBudget {
+    /// Expands hot rewrites only when at least two spare Regions and half
+    /// the normal reserve are available for foreground rotation.
+    pub fn reinsert_budget(&self, policy: CachePolicy) -> ReinsertBudget {
         if self.free_regions.is_empty() {
             ReinsertBudget::Disabled
-        } else if prefer_hits
+        } else if policy == CachePolicy::HighHitRate
             && self.free_regions.len() >= self.active_regions.len().div_ceil(2).max(2)
         {
             ReinsertBudget::Expanded
@@ -1671,7 +1672,10 @@ mod tests {
     #[test]
     fn reclaim_always_selects_the_fifo_head() {
         let mut manager = RegionManager::from_metadata(sample_without_free_regions()).unwrap();
-        assert_eq!(manager.reinsert_budget(true), ReinsertBudget::Disabled);
+        assert_eq!(
+            manager.reinsert_budget(CachePolicy::HighHitRate),
+            ReinsertBudget::Disabled
+        );
         let reclaim = manager.begin_reclaim().unwrap().unwrap();
         assert_eq!(reclaim.region_id, 4);
         assert_eq!(
@@ -1683,13 +1687,22 @@ mod tests {
     #[test]
     fn reclaim_cuts_back_hot_rewrites_on_the_last_free_region() {
         let mut manager = RegionManager::from_metadata(sample()).unwrap();
-        assert_eq!(manager.reinsert_budget(true), ReinsertBudget::Expanded);
+        assert_eq!(
+            manager.reinsert_budget(CachePolicy::HighHitRate),
+            ReinsertBudget::Expanded
+        );
         manager.request_rotation_for_test(0).unwrap();
         manager.rotate_shard(0).unwrap();
 
         assert_eq!(manager.free_regions().len(), 1);
-        assert_eq!(manager.reinsert_budget(false), ReinsertBudget::Standard);
-        assert_eq!(manager.reinsert_budget(true), ReinsertBudget::Standard);
+        assert_eq!(
+            manager.reinsert_budget(CachePolicy::LowLatency),
+            ReinsertBudget::Standard
+        );
+        assert_eq!(
+            manager.reinsert_budget(CachePolicy::HighHitRate),
+            ReinsertBudget::Standard
+        );
         assert!(manager.begin_reclaim().unwrap().is_some());
     }
 

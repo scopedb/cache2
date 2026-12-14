@@ -93,8 +93,8 @@
 //! See [`Error`] for the classification table, handling policy, and diagnostic
 //! fields.
 //!
-//! For a costly source, [`RuntimeOptions::for_expensive_misses`] enables
-//! [`RuntimeOptions::prefer_hits`] and a short wait for read capacity. A
+//! For a costly source, [`RuntimeOptions::high_hit_rate`] enables
+//! [`CachePolicy::HighHitRate`] and a short wait for read capacity. A
 //! rejected candidate from a recycled Region can get one more read without
 //! queueing. Handle overload and measure source traffic and end-to-end latency.
 //!
@@ -170,6 +170,7 @@ pub use self::cache::Value;
 mod config;
 pub use self::config::CacheConfig;
 pub use self::config::StorageLayout;
+pub use self::config::runtime::CachePolicy;
 pub use self::config::runtime::FillControlOptions;
 pub use self::config::runtime::FillLimits;
 pub use self::config::runtime::IoEngineOptions;

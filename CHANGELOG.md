@@ -4,7 +4,7 @@
 
 ### New features
 
-- Use `RuntimeOptions::for_expensive_misses()` when fetching from the source is costly. It enables `prefer_hits` and a short L2 queue. Set `prefer_hits` independently to retain immediate read admission.
+- Use `RuntimeOptions::high_hit_rate()` to trade additional cache work and a short L2 admission wait for fewer source reads. Set `RuntimeOptions::cache_policy` to `CachePolicy::HighHitRate` independently to keep immediate admission.
 
 ### Bug fixes
 

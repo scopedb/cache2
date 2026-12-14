@@ -27,6 +27,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use crate::checksum::crc32c;
+use crate::config::runtime::CachePolicy;
 use crate::hashing::route_hash;
 use crate::io::background::BackgroundIoAttempt;
 use crate::io::engine::IoBuffer;
@@ -428,8 +429,8 @@ impl RegionStore {
         self.index.snapshot().map_err(index_storage_io_error)
     }
 
-    pub fn set_prefer_hits(&mut self, enabled: bool) {
-        self.index.prefer_hits = enabled;
+    pub fn set_cache_policy(&mut self, policy: CachePolicy) {
+        self.index.cache_policy = policy;
     }
 
     pub fn set_index_activity_counters_enabled(&self, enabled: bool) {
@@ -448,7 +449,10 @@ impl RegionStore {
     }
 
     pub fn reinsert_budget(&self) -> io::Result<ReinsertBudget> {
-        Ok(self.manager.lock()?.reinsert_budget(self.index.prefer_hits))
+        Ok(self
+            .manager
+            .lock()?
+            .reinsert_budget(self.index.cache_policy))
     }
 
     pub fn reclaim_absolute(&self, receipt: RegionReclaimReceipt) -> io::Result<u64> {
@@ -686,7 +690,7 @@ impl RegionStore {
     }
 
     pub fn should_retry_read(&self, previous: ReadCandidate) -> bool {
-        self.index.prefer_hits
+        self.index.cache_policy == CachePolicy::HighHitRate
             && self.health.is_healthy()
             && self
                 .region_generations
@@ -701,7 +705,11 @@ impl RegionStore {
         if !self.health.is_healthy() {
             return None;
         }
-        let mut retries = if self.index.prefer_hits { 3 } else { 0 };
+        let mut retries = if self.index.cache_policy == CachePolicy::HighHitRate {
+            3
+        } else {
+            0
+        };
         let entry = loop {
             match self.index.lookup_raw(hash) {
                 Ok(entry) => break entry?,

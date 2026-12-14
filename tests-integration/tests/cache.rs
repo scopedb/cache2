@@ -38,6 +38,7 @@ use cache2::Cache;
 use cache2::CacheConfig;
 use cache2::CacheHealth;
 use cache2::CacheIoSnapshot;
+use cache2::CachePolicy;
 use cache2::CacheTier;
 use cache2::Error;
 use cache2::ErrorKind;
@@ -378,16 +379,16 @@ async fn l2_only_put_survives_warm_recovery() {
 }
 
 #[tokio::test]
-async fn expensive_misses_preserve_large_chunks_in_l1_when_the_shard_has_room() {
-    let files = TestCache::new("prefer-hits");
-    let mut runtime = RuntimeOptions::for_expensive_misses();
+async fn high_hit_rate_admits_and_promotes_large_chunks_in_roomy_l1_shards() {
+    let files = TestCache::new("high-hit-rate");
+    let mut runtime = RuntimeOptions::high_hit_rate();
     assert!(matches!(runtime.read_admission, ReadAdmission::Wait { .. }));
     runtime.append_shards = 1;
     runtime.l1_capacity_bytes = 8 * 1024 * 1024;
     runtime.l1_shards = 1;
-    let config = CacheConfig::new(test_storage(), runtime).unwrap();
+    let config = CacheConfig::new(test_storage(), runtime.clone()).unwrap();
     let chunk = vec![42; 256 * 1024];
-    let cache = Cache::open(&files.data, config.clone()).await.unwrap();
+    let cache = Cache::open(&files.data, config).await.unwrap();
     eventually_admitted(|| cache.put("chunk", &chunk));
     assert_eq!(
         cache.get("chunk").await.unwrap().unwrap().tier(),
@@ -395,13 +396,21 @@ async fn expensive_misses_preserve_large_chunks_in_l1_when_the_shard_has_room() 
     );
     cache.close_warm().await.unwrap();
 
-    let cache = Cache::open(&files.data, config).await.unwrap();
-    let first = cache.get("chunk").await.unwrap().unwrap();
-    assert_eq!(first.tier(), CacheTier::L2);
-    let second = cache.get("chunk").await.unwrap().unwrap();
-    assert_eq!(second.tier(), CacheTier::L1);
-    assert_eq!(second.as_ref(), chunk);
-    cache.close_fast().await.unwrap();
+    runtime.read_admission = ReadAdmission::Immediate;
+    for (policy, expected) in [
+        (RuntimeOptions::default().cache_policy, CacheTier::L2),
+        (CachePolicy::HighHitRate, CacheTier::L1),
+    ] {
+        runtime.cache_policy = policy;
+        let config = CacheConfig::new(test_storage(), runtime.clone()).unwrap();
+        let cache = Cache::open(&files.data, config).await.unwrap();
+        let first = cache.get("chunk").await.unwrap().unwrap();
+        assert_eq!(first.tier(), CacheTier::L2);
+        let second = cache.get("chunk").await.unwrap().unwrap();
+        assert_eq!(second.tier(), expected);
+        assert_eq!(second.as_ref(), chunk);
+        cache.close_warm().await.unwrap();
+    }
 }
 
 #[tokio::test]

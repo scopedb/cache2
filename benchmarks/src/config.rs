@@ -19,6 +19,7 @@ use std::io;
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use cache2::CachePolicy;
 use cache2::FillControlOptions;
 use cache2::FillLimits;
 use cache2::IoEngineOptions;
@@ -194,6 +195,15 @@ pub fn parse_io_mode(name: &str) -> io::Result<IoMode> {
         "buffered" => Ok(IoMode::Buffered),
         "direct" => Ok(IoMode::Direct),
         value => Err(invalid(format!("unsupported I/O mode: {value}"))),
+    }
+}
+
+/// Reads a cache policy setting (`low-latency` or `high-hit-rate`, default `low-latency`).
+pub fn parse_cache_policy(name: &str) -> io::Result<CachePolicy> {
+    match setting::<String>(name)?.as_deref().unwrap_or("low-latency") {
+        "low-latency" => Ok(CachePolicy::LowLatency),
+        "high-hit-rate" => Ok(CachePolicy::HighHitRate),
+        value => Err(invalid(format!("unsupported cache policy: {value}"))),
     }
 }
 

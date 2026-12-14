@@ -26,6 +26,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use crate::config::runtime::CachePolicy;
 use crate::hashing::route_hash;
 use crate::region::index::packed::INDEX_CANDIDATES;
 use crate::region::index::packed::IndexEntry;
@@ -100,6 +101,18 @@ impl SlotHeat {
         }
     }
 
+    fn copy_to_cleared_slot(&self, source: usize, target: usize) {
+        // The partition write guard protects both slots. Atomic bit updates
+        // preserve neighboring partitions that share a bitmap word.
+        let source_mask = 1_u64 << (source % REFERENCE_WORD_BITS);
+        let target_mask = 1_u64 << (target % REFERENCE_WORD_BITS);
+        for bits in [&self.seen, &self.hot] {
+            if bits[source / REFERENCE_WORD_BITS].load(Ordering::Relaxed) & source_mask != 0 {
+                bits[target / REFERENCE_WORD_BITS].fetch_or(target_mask, Ordering::Relaxed);
+            }
+        }
+    }
+
     fn take_hot(&self, slot: usize) -> bool {
         let word = slot / REFERENCE_WORD_BITS;
         let mask = 1_u64 << (slot % REFERENCE_WORD_BITS);
@@ -133,7 +146,7 @@ pub enum ReclaimIndexAction {
 pub struct RegionIndex {
     storage: PartitionedIndexStorage,
     heat: SlotHeat,
-    pub prefer_hits: bool,
+    pub cache_policy: CachePolicy,
     activity_counters_enabled: AtomicBool,
     relocations: AtomicU64,
     overflow_evictions: AtomicU64,
@@ -147,7 +160,7 @@ impl RegionIndex {
         Ok(Self {
             storage,
             heat,
-            prefer_hits: false,
+            cache_policy: CachePolicy::default(),
             activity_counters_enabled: AtomicBool::new(false),
             relocations: AtomicU64::new(0),
             overflow_evictions: AtomicU64::new(0),
@@ -268,7 +281,10 @@ impl RegionIndex {
         // Search in increasing path length so a one-hop move always wins.
         // The write guard keeps every observation valid until the move commits.
         let mut path = [0; 3];
-        let max_hops = if self.prefer_hits { 3 } else { 2 };
+        let max_hops = match self.cache_policy {
+            CachePolicy::LowLatency => 2,
+            CachePolicy::HighHitRate => 3,
+        };
         for hops in 1..=max_hops {
             for (displacement, &slot) in candidates.iter().enumerate() {
                 if candidates[..displacement].contains(&slot) {
@@ -309,7 +325,7 @@ impl RegionIndex {
         Ok(())
     }
 
-    /// Move occupants from the empty leaf back towards the insertion slot.
+    /// Moves occupants from the empty leaf back towards the insertion slot.
     /// An unsuccessful search leaves the partition untouched.
     fn relocate(
         &self,
@@ -350,6 +366,13 @@ impl RegionIndex {
                 previous,
                 value_state(fingerprint, alternate, entry),
             )?;
+            if self.cache_policy == CachePolicy::HighHitRate {
+                // The next replacement on the way back clears the source.
+                self.heat.copy_to_cleared_slot(
+                    partition.global_slot(path[depth])?,
+                    partition.global_slot(target)?,
+                );
+            }
             return Ok(true);
         }
         Ok(false)
@@ -654,15 +677,15 @@ mod tests {
 
     #[test]
     fn bounded_relocation_preserves_every_live_mapping() {
-        for (prefer_hits, hops) in [(false, 2), (true, 3)] {
-            verify_relocation(prefer_hits, hops);
-        }
+        verify_relocation(CachePolicy::LowLatency, 2, false);
+        verify_relocation(CachePolicy::HighHitRate, 3, false);
+        verify_relocation(CachePolicy::HighHitRate, 3, true);
     }
 
-    fn verify_relocation(prefer_hits: bool, hops: u64) {
+    fn verify_relocation(policy: CachePolicy, hops: u64, hot_before: bool) {
         let trigger = {
             let mut index = anonymous(128);
-            index.prefer_hits = prefer_hits;
+            index.cache_policy = policy;
             index.set_activity_counters_enabled(true);
             (0..10_000_u64)
                 .find(|ordinal| {
@@ -677,7 +700,7 @@ mod tests {
         };
 
         let mut index = anonymous(128);
-        index.prefer_hits = prefer_hits;
+        index.cache_policy = policy;
         index.set_activity_counters_enabled(true);
         let mut published = Vec::new();
         for ordinal in 0..trigger {
@@ -690,6 +713,11 @@ mod tests {
             .into_iter()
             .filter(|(hash, supplied)| index.lookup_raw(*hash).unwrap() == Some(*supplied))
             .collect();
+        if hot_before {
+            for &(hash, supplied) in &live_before {
+                assert_eq!(index.lookup_raw(hash).unwrap(), Some(supplied));
+            }
+        }
         let hash = hash_key(7, &trigger.to_le_bytes());
         let supplied = entry(1, (trigger as u32) * 32);
         let before = index.snapshot().unwrap();
@@ -701,8 +729,22 @@ mod tests {
         assert_eq!(after.physical_value_slots, before.physical_value_slots + 1);
         assert_eq!(after.empty_slots + 1, before.empty_slots);
         assert_eq!(index.lookup_raw(hash).unwrap(), Some(supplied));
+        assert_eq!(
+            index.prepare_reclaim(hash, supplied.location).unwrap(),
+            ReclaimIndexAction::Removed,
+            "a new mapping must not inherit the displaced entry's heat"
+        );
         for (hash, supplied) in live_before {
-            assert_eq!(index.lookup_raw(hash).unwrap(), Some(supplied));
+            if !hot_before {
+                assert_eq!(index.lookup_raw(hash).unwrap(), Some(supplied));
+            }
+            if policy == CachePolicy::HighHitRate {
+                assert_eq!(
+                    index.prepare_reclaim(hash, supplied.location).unwrap(),
+                    ReclaimIndexAction::Reinsert,
+                    "relocation must preserve both first and repeated accesses"
+                );
+            }
         }
     }
 

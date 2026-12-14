@@ -30,7 +30,7 @@ fn cache_value(cache: &Cache, key: &[u8], value: &[u8]) -> Result<(), Error> {
 }
 ```
 
-With immediate read admission, read-pool or buffer pressure returns `Ok(None)`. With waiting enabled, queue saturation, buffer pressure and deadline expiry return `ErrorKind::Overloaded`. The [expensive-miss preset](CONFIGURATION.md#hit-rate-oriented) enables waiting. Its optional second read after Region reuse requires immediate capacity and can also return overload. Bound application retries against the full request deadline.
+With immediate read admission, read-pool or buffer pressure returns `Ok(None)`. With waiting enabled, queue saturation, buffer pressure and deadline expiry return `ErrorKind::Overloaded`. The [`RuntimeOptions::high_hit_rate()` preset](CONFIGURATION.md#hit-rate-oriented) enables waiting. Its optional second read after Region reuse requires immediate capacity and can also return overload. Bound application retries against the full request deadline.
 
 With `FillControlOptions::Adaptive`, new fills also return `ErrorKind::Overloaded` during controller pauses or paced-flush back-pressure; inspect `CacheSnapshot::fill_control` to distinguish controller pauses from staging pressure. Pre-timeout pauses leave `CacheHealth::Running` unchanged and do not affect reads or deletes.
 
