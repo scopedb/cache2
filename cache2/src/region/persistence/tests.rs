@@ -1815,32 +1815,32 @@ fn runtime_file_failure_after_running_releases_ownership_and_reopens_cold() {
 }
 
 #[test]
-fn final_clean_sync_failure_reopens_as_safe_clean_or_empty() {
-    let directory = TestDirectory::new("region");
-    let index_slots = 8;
-    let data = test_data_superblock();
-    let (file_system, faults, _) = FaultFileSystem::new();
-    let mut session = CacheSession::for_test_with_file_system(
-        directory.paths.clone(),
-        data,
-        index_slots,
-        file_system,
-    )
-    .unwrap();
-    faults.arm(
-        FaultEvent::Sync(SyncPoint::CleanState),
-        1,
-        FaultAction::Error(5),
-    );
-    assert!(session.close_warm().is_err());
+fn failed_clean_publication_discards_the_image_but_unlock_failure_preserves_it() {
+    for (event, expected) in [
+        (FaultEvent::Sync(SyncPoint::CleanState), StartupMode::Cold),
+        (FaultEvent::Unlock, StartupMode::Warm),
+    ] {
+        let directory = TestDirectory::new("region");
+        let data = test_data_superblock();
+        let (file_system, faults, _) = FaultFileSystem::new();
+        let mut session =
+            CacheSession::for_test_with_file_system(directory.paths.clone(), data, 8, file_system)
+                .unwrap();
+        let runtime = session.runtime().unwrap();
+        eventually_admitted(|| runtime.put_l2(b"key", b"value"));
+        runtime.drain().unwrap();
+        faults.arm(event, 1, FaultAction::Error(5));
+        assert_eq!(session.close_warm().unwrap_err().raw_os_error(), Some(5));
 
-    let mut reopened = CacheSession::for_test(directory.paths.clone(), data, index_slots).unwrap();
-    assert!(matches!(
-        reopened.startup(),
-        StartupMode::Warm | StartupMode::Cold
-    ));
-    assert_eq!(reopened.regions().unwrap().lookup_snapshot(0), None);
-    reopened.close_fast().unwrap();
+        let mut reopened = CacheSession::for_test(directory.paths.clone(), data, 8).unwrap();
+        assert_eq!(reopened.startup(), expected);
+        let value = reopened.get_value(b"key").unwrap();
+        match expected {
+            StartupMode::Cold => assert!(value.is_none()),
+            StartupMode::Warm => assert_eq!(value.unwrap().value(), b"value"),
+        }
+        reopened.close_fast().unwrap();
+    }
 }
 
 #[test]

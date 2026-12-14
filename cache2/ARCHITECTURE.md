@@ -214,13 +214,16 @@ The public handle shares request execution through `CacheRuntime`, while `CacheS
 
 `drain` covers only the completion part of step 1. It neither syncs Region data nor writes an image or `CLEAN` state.
 
-The ordering makes crash outcomes unambiguous:
+If writing or syncing CLEAN fails, the session attempts to remove the installed image and sync the directory under the same locks. The original publication error takes precedence. A failed cleanup or an error releasing ownership after publication can still leave a valid image.
+
+Restart behavior depends on the last state visible on disk.
 
 | Interruption point                           | Next open                                                                  |
 | -------------------------------------------- | -------------------------------------------------------------------------- |
 | During normal operation, drop, or fast close | `RUNNING` remains authoritative; start cold.                               |
 | Before the temporary image is installed      | Ignore/remove the temporary image; start cold.                             |
-| After image rename but before `CLEAN` sync   | The image is not named by state and is ignored; start cold.                |
+| After image rename, before writing `CLEAN`   | The image is not named by state and is ignored. Start cold.                |
+| During the `CLEAN` write or sync             | Recover only if a complete valid state and its matching image survive.     |
 | After matching `CLEAN` sync                  | Warm recovery is eligible, subject to full identity and validation checks. |
 
 There is no in-place repair or Region scan after rejected recovery. Cache data is disposable, so cold fallback is safer and keeps startup work bounded.

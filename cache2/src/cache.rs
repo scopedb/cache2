@@ -490,8 +490,9 @@ impl Cache {
     ///
     /// Returns [`ErrorKind::Unavailable`](crate::ErrorKind::Unavailable) if close already started,
     /// or a structured runtime, worker, filesystem, or device failure with
-    /// [`ErrorOperation::CloseWarm`](ErrorOperation::CloseWarm). A failed warm close does
-    /// not publish a recoverable image.
+    /// [`ErrorOperation::CloseWarm`]. If final publication fails, the cache
+    /// attempts to discard the image. A cleanup or unlock failure can leave a
+    /// usable image. Check [`Self::startup_mode`] on the next open.
     pub fn close_warm(&self) -> impl Future<Output = Result<(), Error>> + Send + 'static {
         self.close(true)
     }
