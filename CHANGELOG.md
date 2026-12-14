@@ -2,9 +2,11 @@
 
 ## Unreleased
 
+## v0.6.2 (2026-12-14)
+
 ### New features
 
-- Add 64-bit Windows support using native Win32 positioned file I/O, advisory exclusive file locking, physical file preallocation, reparse-point rejection, and heap-backed cold and warm index recovery.
+- Add 64-bit Windows support using native Win32 positioned overlapped file I/O, advisory exclusive file locking, physical file preallocation, reparse-point rejection, and heap-backed cold and warm index recovery.
 
 ## v0.6.1 (2026-11-16)
 
