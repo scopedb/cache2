@@ -15,14 +15,16 @@ Choose the shutdown operation according to whether the next open should reuse ca
 | Operation    | Completion and restart behavior                                                                                                   |
 | ------------ | --------------------------------------------------------------------------------------------------------------------------------- |
 | `drain`      | Waits for accepted Region writes and L2 index publication; keeps the cache open and does not publish a recovery image.            |
-| `close_warm` | Fences accepted persistent work and publishes a clean recovery image for the next open. A failed close publishes no usable image. |
+| `close_warm` | Fences accepted persistent work and publishes a clean recovery image for the next open.                                           |
 | `close_fast` | Fences accepted persistent work and makes the next open start empty.                                                              |
 | Drop         | Performs a synchronous fast close and can block the dropping thread.                                                              |
 | Unclean exit | The next open starts empty. Mutations do not provide crash durability.                                                            |
 
-Prefer explicit async close and await its result before shutting down the Tokio runtime. Both close methods work through `Arc<Cache>` without `Arc::try_unwrap`. The first close call immediately makes every shared handle inert: gets miss, and mutations and snapshots return unavailable. Shutdown continues even if its returned future is dropped. Retained handles and returned values may keep bounded in-memory resources allocated until they are dropped.
+Prefer explicit async close and await its result before shutting down the Tokio runtime. Both close methods work through `Arc<Cache>` without `Arc::try_unwrap`. The first close call immediately makes every shared handle inert. Gets miss, and mutations and snapshots return unavailable. Shutdown continues even if its returned future is dropped. Retained handles and returned values may keep bounded in-memory resources allocated until they are dropped. Both close methods release the index backing so old handles no longer keep replaced recovery images on disk.
 
 Warm recovery validates the saved image and may safely fall back to an empty cache. Changing the persistent layout prevents reuse. Changing append-shard count rebinds recovered Active Regions; growth uses Free Regions and falls back to cold when there are too few. Inspect `Cache::startup_mode()` after opening instead of assuming that a previous warm close guarantees reuse.
+
+If the final CLEAN write or sync fails, the cache attempts to remove the new image before releasing its file locks and reports the original error. Failed cleanup or an unlock error after successful publication can still leave a usable image. Check `startup_mode()` even after a close error.
 
 The on-disk format is versioned. During 0.x, deployments should expect cold starts across releases. Keep the authoritative data path ready to absorb a cold cache.
 

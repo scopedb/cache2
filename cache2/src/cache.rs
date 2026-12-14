@@ -21,6 +21,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::ops::Deref;
+use std::path;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process;
@@ -155,7 +156,8 @@ impl Cache {
     /// Opens a configured cache using the current Tokio runtime at first poll.
     ///
     /// The runtime must have time enabled and outlive the cache. File setup and
-    /// recovery run on its blocking pool.
+    /// recovery run on its blocking pool. Relative paths are resolved at first
+    /// poll and stay bound to that directory until close.
     ///
     /// # Errors
     ///
@@ -176,7 +178,8 @@ impl Cache {
     ///
     /// Usable from callers without an active runtime. The selected runtime must
     /// have time enabled and outlive the cache. Each open independently locks
-    /// files and acquires resources.
+    /// files and acquires resources. Relative paths are resolved at first poll
+    /// and stay bound to that directory until close.
     ///
     /// # Errors
     ///
@@ -186,7 +189,7 @@ impl Cache {
         config: CacheConfig,
         tokio_handle: Handle,
     ) -> Result<Self, Error> {
-        let path = path.as_ref().to_path_buf();
+        let path = path::absolute(path).map_err(|error| from_io(ErrorOperation::Open, error))?;
         let cache_handle = tokio_handle.clone();
         let started = Instant::now();
         let result = tokio_handle
@@ -300,8 +303,8 @@ impl Cache {
     /// Returns [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for an oversized key or
     /// record and [`ErrorKind::Overloaded`](crate::ErrorKind::Overloaded) when bounded mutation
     /// admission is busy. Returns [`ErrorKind::Unavailable`](crate::ErrorKind::Unavailable) after
-    /// close starts. Runtime and device failures use their corresponding structured
-    /// classifications.
+    /// close starts or a background worker fails. Runtime and device failures use their
+    /// corresponding structured classifications.
     pub fn put(&self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<u64, Error> {
         self.mutate(ErrorOperation::Put, RequestOperation::Put, || {
             self.runtime.put(key.as_ref(), value.as_ref())
@@ -320,7 +323,8 @@ impl Cache {
     ///
     /// Uses the same input, overload, runtime, and device classifications as
     /// [`Self::put`], including [`ErrorKind::Unavailable`](crate::ErrorKind::Unavailable)
-    /// after close starts, with [`ErrorOperation::PutL2`] as its context.
+    /// after close starts or a background worker fails, with [`ErrorOperation::PutL2`] as its
+    /// context.
     pub fn put_l2(&self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<u64, Error> {
         self.mutate(ErrorOperation::PutL2, RequestOperation::PutL2, || {
             self.runtime.put_l2(key.as_ref(), value.as_ref())
@@ -336,8 +340,8 @@ impl Cache {
     ///
     /// Returns [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for an oversized key and
     /// [`ErrorKind::Overloaded`](crate::ErrorKind::Overloaded) when bounded mutation admission is
-    /// busy. Returns [`ErrorKind::Unavailable`](crate::ErrorKind::Unavailable) after close starts.
-    /// Runtime and device failures remain explicit.
+    /// busy. Returns [`ErrorKind::Unavailable`](crate::ErrorKind::Unavailable) after close starts
+    /// or a background worker fails. Runtime and device failures remain explicit.
     pub fn delete(&self, key: impl AsRef<[u8]>) -> Result<u64, Error> {
         self.mutate(ErrorOperation::Delete, RequestOperation::Delete, || {
             self.runtime.delete(key.as_ref())
@@ -486,8 +490,9 @@ impl Cache {
     ///
     /// Returns [`ErrorKind::Unavailable`](crate::ErrorKind::Unavailable) if close already started,
     /// or a structured runtime, worker, filesystem, or device failure with
-    /// [`ErrorOperation::CloseWarm`](ErrorOperation::CloseWarm). A failed warm close does
-    /// not publish a recoverable image.
+    /// [`ErrorOperation::CloseWarm`]. If final publication fails, the cache
+    /// attempts to discard the image. A cleanup or unlock failure can leave a
+    /// usable image. Check [`Self::startup_mode`] on the next open.
     pub fn close_warm(&self) -> impl Future<Output = Result<(), Error>> + Send + 'static {
         self.close(true)
     }

@@ -388,6 +388,10 @@ impl RegionStore {
         Ok(FrozenRegionStore { regions, metadata })
     }
 
+    pub fn release_index_backing(&self) {
+        self.index.storage().release_backing();
+    }
+
     pub const fn shard_count(&self) -> usize {
         self.append_gates.len()
     }
@@ -677,7 +681,11 @@ impl RegionStore {
         let entry = match self.index.lookup_raw(hash) {
             Ok(Some(entry)) => entry,
             Ok(None) => return None,
-            Err(IndexStorageError::PageBusy { .. } | IndexStorageError::PartitionBusy { .. }) => {
+            Err(
+                IndexStorageError::Closed
+                | IndexStorageError::PageBusy { .. }
+                | IndexStorageError::PartitionBusy { .. },
+            ) => {
                 return None;
             }
             Err(error) => {

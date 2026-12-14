@@ -919,16 +919,19 @@ impl ReadSlotAdmission {
     ) -> io::Result<OwnedSemaphorePermit> {
         self.ensure_open()?;
         let acquire = Arc::clone(&self.slots).acquire_owned(1);
-        {
+        let expired = || io::Error::new(io::ErrorKind::TimedOut, "L2 read wait deadline expired");
+        let permit = {
             let _entered = tokio_handle.enter();
             tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), acquire)
         }
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "L2 read wait deadline expired"))
-        .and_then(|permit| {
-            self.ensure_open()?;
-            Ok(permit)
-        })
+        .map_err(|_| expired())?;
+        self.ensure_open()?;
+        // A delayed poll can see both the permit and the timer ready.
+        if Instant::now() >= deadline {
+            return Err(expired());
+        }
+        Ok(permit)
     }
 
     fn close(&self) {

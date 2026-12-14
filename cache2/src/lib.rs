@@ -121,7 +121,8 @@
 //! thread. Both close methods work through shared handles. The first close
 //! call immediately stops admission through every handle, and awaiting it
 //! waits for shutdown to finish. Retained handles and [`Value`] objects can
-//! keep memory allocated until they are dropped.
+//! keep memory allocated until they are dropped. Close releases the index
+//! backing even when those handles survive.
 //!
 //! # Monitoring
 //!

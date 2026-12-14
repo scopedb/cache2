@@ -739,8 +739,26 @@ impl<F: FileSystem> RegionPersistence<F> {
         }
         let state = &self.files()?.state;
         prepared.health.require_healthy()?;
-        write_state_page(state, &prepared.state.page, prepared.state.offset())?;
-        state.sync(SyncPoint::CleanState, SyncMode::Data)?;
+        let published = write_state_page(state, &prepared.state.page, prepared.state.offset())
+            .and_then(|()| state.sync(SyncPoint::CleanState, SyncMode::Data));
+        if let Err(error) = published {
+            // The CLEAN page may already be visible. While we still own both
+            // locks, invalidate its image without masking the publication error.
+            if let Err(cleanup) = self
+                .file_system
+                .remove_file(&self.paths.image)
+                .and_then(|()| self.file_system.sync_parent(&self.paths.image))
+            {
+                log::warn!(
+                    target: "cache2::recovery",
+                    event = "cache_image_cleanup_failed",
+                    image_path:% = self.paths.image.display(),
+                    error:% = cleanup;
+                    "could not confirm removal of the recovery image after CLEAN failed"
+                );
+            }
+            return Err(error);
+        }
         self.current_state = Some(SelectedState {
             slot: prepared.state.slot,
             record: prepared.state.record,

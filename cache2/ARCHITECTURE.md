@@ -202,7 +202,9 @@ On Unix (`Linux` and `macOS`), the index image is mapped writable and private (`
 
 ### Warm close publication
 
-The public handle shares request execution through `CacheRuntime`, while `CacheSession` owns the open/close lifecycle. `close_warm(&self)` therefore works while other `Arc<Cache>` handles remain alive. One acquire-load rejects calls after close starts. L1 hits and all reads pay no operation-gate read-modify-write. A permanent mutation fence and the write engines provide the quiescence required by recovery. Read I/O owns no persistent state and cannot pin the snapshot. Calls admitted before close are in flight and may finish; queued but unsubmitted L2 work also cannot pin close. Retained public handles keep only bounded in-memory runtime resources alive until drop.
+The public handle shares request execution through `CacheRuntime`, while `CacheSession` owns the open/close lifecycle. `close_warm(&self)` therefore works while other `Arc<Cache>` handles remain alive. One acquire-load rejects calls after close starts. L1 hits and all reads pay no operation-gate read-modify-write. A permanent mutation fence and the write engines provide the quiescence required by recovery. Read I/O owns no persistent state and cannot pin the snapshot. Calls admitted before close are in flight and may finish. Queued but unsubmitted L2 work also cannot pin close.
+
+After shutdown and any snapshot work, the session releases each partition's share of the index backing under its existing write lock before releasing file ownership. A lookup reaching a closed partition returns a miss. A queued or submitted read owns its descriptor without holding the partition lock. Retained public handles can keep bounded runtime memory alive but cannot pin an old recovery image after close.
 
 `close_warm` establishes one recoverable snapshot in this order:
 
@@ -214,13 +216,16 @@ The public handle shares request execution through `CacheRuntime`, while `CacheS
 
 `drain` covers only the completion part of step 1. It neither syncs Region data nor writes an image or `CLEAN` state.
 
-The ordering makes crash outcomes unambiguous:
+If writing or syncing CLEAN fails, the session attempts to remove the installed image and sync the directory under the same locks. The original publication error takes precedence. A failed cleanup or an error releasing ownership after publication can still leave a valid image.
+
+Restart behavior depends on the last state visible on disk.
 
 | Interruption point                           | Next open                                                                  |
 | -------------------------------------------- | -------------------------------------------------------------------------- |
 | During normal operation, drop, or fast close | `RUNNING` remains authoritative; start cold.                               |
 | Before the temporary image is installed      | Ignore/remove the temporary image; start cold.                             |
-| After image rename but before `CLEAN` sync   | The image is not named by state and is ignored; start cold.                |
+| After image rename, before writing `CLEAN`   | The image is not named by state and is ignored. Start cold.                |
+| During the `CLEAN` write or sync             | Recover only if a complete valid state and its matching image survive.     |
 | After matching `CLEAN` sync                  | Warm recovery is eligible, subject to full identity and validation checks. |
 
 There is no in-place repair or Region scan after rejected recovery. Cache data is disposable, so cold fallback is safer and keeps startup work bounded.

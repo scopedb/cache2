@@ -155,8 +155,8 @@ impl<F: FileSystem> CacheSession<F> {
         let Some(runtime) = self.runtime.take() else {
             return Ok(());
         };
+        let regions = Arc::clone(runtime.regions());
         let result = (|| {
-            let regions = Arc::clone(runtime.regions());
             let stopped = runtime.shutdown();
             drop(runtime);
             match stopped {
@@ -177,12 +177,13 @@ impl<F: FileSystem> CacheSession<F> {
                 }
             }
             if warm {
-                let frozen = regions.freeze()?;
+                let frozen = Arc::clone(&regions).freeze()?;
                 let prepared = self.persistence.persist_frozen(&frozen)?;
                 self.persistence.publish_clean(prepared)?;
             }
             Ok(())
         })();
+        regions.release_index_backing();
         let unlock = self.persistence.release_exclusive();
         result.and(unlock)
     }
