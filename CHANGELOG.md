@@ -10,6 +10,7 @@
 
 ### Bug fixes
 
+- Release the L2 index when closing a cache. On Unix, retaining closed handles across reopens no longer pins old recovery images on disk.
 - Attempt to discard the recovery image if the final `close_warm` state write or sync fails. A cleanup or unlock error can still leave a usable image, so check `startup_mode()` on reopen.
 - Report `ErrorKind::Unavailable` for mutations after a background worker fails, even when Adaptive or timeout recovery would otherwise report temporary overload.
 - Return `ErrorKind::Overloaded` when a queued L2 read resumes after its admission deadline, even if a slot has since become available.

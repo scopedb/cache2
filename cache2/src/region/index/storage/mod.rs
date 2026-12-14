@@ -475,6 +475,7 @@ impl fmt::Display for CorruptPageReason {
 
 #[derive(Debug)]
 pub enum IndexStorageError {
+    Closed,
     Io(io::Error),
     InvalidArgument(&'static str),
     InvalidSlot(IndexSlotSemanticError),
@@ -510,6 +511,7 @@ pub enum IndexStorageError {
 impl fmt::Display for IndexStorageError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Closed => formatter.write_str("index storage is closed"),
             Self::Io(error) => write!(formatter, "index storage I/O failed: {error}"),
             Self::InvalidArgument(message) => formatter.write_str(message),
             Self::InvalidSlot(reason) => write!(formatter, "invalid index slot: {reason}"),
@@ -548,7 +550,8 @@ impl error::Error for IndexStorageError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::Io(error) => Some(error),
-            Self::InvalidArgument(_)
+            Self::Closed
+            | Self::InvalidArgument(_)
             | Self::InvalidSlot(_)
             | Self::SizeOverflow
             | Self::SlotOutOfBounds { .. }
@@ -582,32 +585,33 @@ pub struct WarmImageStats {
 /// each source page only when a slot on that page is first read or mutated.
 /// Callers must freeze mutations while [`PartitionedIndexStorage::write_warm_image`] runs.
 struct IndexStorage {
-    core: Arc<IndexStorageCore>,
+    core: Option<Arc<IndexStorageCore>>,
     range: IndexPartitionRange,
     physical_stats: IndexPhysicalStats,
 }
 
 impl IndexStorage {
+    fn core(&self) -> Result<&IndexStorageCore, IndexStorageError> {
+        self.core.as_deref().ok_or(IndexStorageError::Closed)
+    }
+
     const fn physical_stats(&self) -> IndexPhysicalStats {
         self.physical_stats
     }
 
     fn state_at(&self, slot: usize) -> Result<IndexSlotState, IndexStorageError> {
         let global_slot = self.global_slot(slot)?;
-        let (page, offset) = self.core.slot_address(global_slot)?;
-        self.core.ensure_page_valid(page)?;
-        let state = self
-            .core
-            .decode_at(offset)
-            .runtime_state()
-            .map_err(|reason| {
-                self.core.reject_image();
-                IndexStorageError::CorruptSlot {
-                    slot_index: global_slot,
-                    reason,
-                }
-            })?;
-        self.core.ensure_image_usable(page)?;
+        let core = self.core()?;
+        let (page, offset) = core.slot_address(global_slot)?;
+        core.ensure_page_valid(page)?;
+        let state = core.decode_at(offset).runtime_state().map_err(|reason| {
+            core.reject_image();
+            IndexStorageError::CorruptSlot {
+                slot_index: global_slot,
+                reason,
+            }
+        })?;
+        core.ensure_image_usable(page)?;
         Ok(state)
     }
 
@@ -626,7 +630,7 @@ impl IndexStorage {
             .physical_stats
             .updated(previous_present, value.is_value(), self.range.slot_count)
             .ok_or(IndexStorageError::InvalidPhysicalStats)?;
-        self.core.write_slot(global_slot, value)?;
+        self.core()?.write_slot(global_slot, value)?;
         self.physical_stats = next_stats;
         Ok(())
     }
@@ -648,19 +652,20 @@ impl IndexStorage {
                 "warm index image binding must be non-zero",
             ));
         }
-        self.core.ensure_image_usable(self.range.first_page)?;
+        let core = self.core()?;
+        core.ensure_image_usable(self.range.first_page)?;
         let mut output = [0_u8; INDEX_IMAGE_PAGE_SIZE];
         let mut emitted = IndexPhysicalStats::default();
         for local_page in 0..self.range.page_count {
             let page = self.range.first_page + local_page;
-            self.core.ensure_page_valid(page)?;
+            core.ensure_page_valid(page)?;
             output.fill(0);
             let first_slot = page * INDEX_IMAGE_SLOTS_PER_PAGE;
-            let valid_slots = self.core.valid_slots_in_page(page);
+            let valid_slots = core.valid_slots_in_page(page);
             encode_page_header(&mut output, page, first_slot, valid_slots, binding);
 
             for slot_in_page in 0..valid_slots {
-                let value = self.core.decode_at(slot_offset(page, slot_in_page));
+                let value = core.decode_at(slot_offset(page, slot_in_page));
                 value
                     .runtime_state()
                     .map_err(IndexStorageError::InvalidSlot)?;
@@ -1131,6 +1136,16 @@ impl PartitionedIndexStorage {
         &self.ranges
     }
 
+    /// Releases the shared image after worker shutdown and any snapshot write.
+    /// Each lock covers only index access. Queued and submitted reads already
+    /// own their descriptors and do not hold a partition guard across I/O.
+    pub fn release_backing(&self) {
+        for partition in &self.partitions {
+            let mut storage = partition.write().unwrap_or_else(|error| error.into_inner());
+            storage.core = None;
+        }
+    }
+
     pub fn try_read_hash_partition(
         &self,
         hash: u64,
@@ -1181,7 +1196,9 @@ impl PartitionedIndexStorage {
     pub fn read_slot(&self, slot: usize) -> Result<IndexSlot, IndexStorageError> {
         let (partition_id, local_slot) = self.partition_for_slot(slot)?;
         let partition = read_partition(&self.partitions[partition_id], partition_id)?;
-        partition.core.read_slot(partition.global_slot(local_slot)?)
+        partition
+            .core()?
+            .read_slot(partition.global_slot(local_slot)?)
     }
 
     #[cfg(test)]
@@ -1192,12 +1209,12 @@ impl PartitionedIndexStorage {
         value
             .runtime_state()
             .map_err(IndexStorageError::InvalidSlot)?;
-        let old = partition.core.read_slot(global_slot)?;
+        let old = partition.core()?.read_slot(global_slot)?;
         let next_stats = partition
             .physical_stats
             .updated(old.is_value(), value.is_value(), partition.range.slot_count)
             .ok_or(IndexStorageError::InvalidPhysicalStats)?;
-        partition.core.write_slot(global_slot, value)?;
+        partition.core()?.write_slot(global_slot, value)?;
         partition.physical_stats = next_stats;
         Ok(())
     }
@@ -1205,7 +1222,7 @@ impl PartitionedIndexStorage {
     #[cfg(test)]
     fn page_validation_state(&self, page: usize) -> Result<PageValidationState, IndexStorageError> {
         read_partition(&self.partitions[0], 0)?
-            .core
+            .core()?
             .page_validation_state(page)
     }
 
@@ -1260,7 +1277,7 @@ impl PartitionedIndexStorage {
                 .map(|stats| stats[index])
                 .unwrap_or_default();
             partitions.push(RwLock::new(IndexStorage {
-                core: Arc::clone(&core),
+                core: Some(Arc::clone(&core)),
                 range,
                 physical_stats,
             }));
@@ -1468,9 +1485,13 @@ mod tests {
     use std::io::SeekFrom;
 
     use super::*;
+    use crate::cache::session::CacheSession;
     use crate::codec::put_u64;
+    use crate::fixtures::TestDirectory;
     use crate::fixtures::TestFile;
     use crate::fixtures::assert_golden;
+    use crate::fixtures::test_data_superblock;
+    use crate::snapshot::StartupMode;
 
     const fn binding(generation: u64) -> IndexImageBinding {
         IndexImageBinding {
@@ -1510,6 +1531,35 @@ mod tests {
             .write_slot(PARTITIONED_SLOT_COUNT - 1, values[2])
             .unwrap();
         (storage, values)
+    }
+
+    #[test]
+    fn closed_runtime_handles_do_not_pin_recovered_index_images() {
+        let directory = TestDirectory::new("retained-index");
+        let data = test_data_superblock(512 * 1024, 5);
+        let open = || {
+            CacheSession::for_test(directory.paths.clone(), data, PARTITIONED_SLOT_COUNT).unwrap()
+        };
+        open().close_warm().unwrap();
+
+        for warm in [true, false] {
+            let mut session = open();
+            assert_eq!(session.startup(), StartupMode::Warm);
+            let retained = session.runtime().unwrap().clone();
+            let storage = retained.regions().index.storage();
+            let backing = {
+                let first = storage.partitions[0].read().unwrap();
+                Arc::downgrade(first.core.as_ref().unwrap())
+            };
+            if warm {
+                session.close_warm().unwrap();
+            } else {
+                session.close_fast().unwrap();
+            }
+            assert!(backing.upgrade().is_none());
+            assert!(retained.regions().begin_point_read(0).is_none());
+            assert!(retained.regions().is_healthy());
+        }
     }
 
     #[test]

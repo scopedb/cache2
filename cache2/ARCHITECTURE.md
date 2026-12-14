@@ -202,7 +202,9 @@ On Unix (`Linux` and `macOS`), the index image is mapped writable and private (`
 
 ### Warm close publication
 
-The public handle shares request execution through `CacheRuntime`, while `CacheSession` owns the open/close lifecycle. `close_warm(&self)` therefore works while other `Arc<Cache>` handles remain alive. One acquire-load rejects calls after close starts. L1 hits and all reads pay no operation-gate read-modify-write. A permanent mutation fence and the write engines provide the quiescence required by recovery. Read I/O owns no persistent state and cannot pin the snapshot. Calls admitted before close are in flight and may finish; queued but unsubmitted L2 work also cannot pin close. Retained public handles keep only bounded in-memory runtime resources alive until drop.
+The public handle shares request execution through `CacheRuntime`, while `CacheSession` owns the open/close lifecycle. `close_warm(&self)` therefore works while other `Arc<Cache>` handles remain alive. One acquire-load rejects calls after close starts. L1 hits and all reads pay no operation-gate read-modify-write. A permanent mutation fence and the write engines provide the quiescence required by recovery. Read I/O owns no persistent state and cannot pin the snapshot. Calls admitted before close are in flight and may finish. Queued but unsubmitted L2 work also cannot pin close.
+
+After shutdown and any snapshot work, the session releases each partition's share of the index backing under its existing write lock before releasing file ownership. A lookup reaching a closed partition returns a miss. A queued or submitted read owns its descriptor without holding the partition lock. Retained public handles can keep bounded runtime memory alive but cannot pin an old recovery image after close.
 
 `close_warm` establishes one recoverable snapshot in this order:
 
