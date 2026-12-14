@@ -518,6 +518,18 @@ impl RuntimeState {
         try_reserve_read_lane(&self.read_engines, route, &self.read_lane_cursor)
     }
 
+    fn ensure_workers_running(&self) -> io::Result<()> {
+        // Terminal failure also stops Adaptive and can leave the recovery
+        // fence raised. Neither condition can be cleared by retrying a write.
+        if self.metrics.lifecycle.load(Ordering::Acquire) == LIFECYCLE_FAILED {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "cache background worker failed",
+            ));
+        }
+        Ok(())
+    }
+
     fn reject_write(&self) -> io::Error {
         if self.activity_counters {
             self.metrics.record_write_rejection();
@@ -807,6 +819,7 @@ impl CacheRuntime {
             ));
         }
         let state = &self.state;
+        state.ensure_workers_running()?;
         if state.io_recovery.is_recovering() {
             return Err(state.reject_write());
         }
@@ -877,6 +890,7 @@ impl CacheRuntime {
     pub fn delete(&self, key: &[u8]) -> io::Result<u64> {
         validate_key(key)?;
         let state = &self.state;
+        state.ensure_workers_running()?;
         let hash = hash_key(self.data.hash_seed, key);
         let activity = state
             .activity_counters

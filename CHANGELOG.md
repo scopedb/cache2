@@ -10,6 +10,7 @@
 
 ### Bug fixes
 
+- Report `ErrorKind::Unavailable` for mutations after a background worker fails, even when Adaptive or timeout recovery would otherwise report temporary overload.
 - Return `ErrorKind::Overloaded` when a queued L2 read resumes after its admission deadline, even if a slot has since become available.
 - Keep ordinary Adaptive flushes progressing when append shards retry at different times and byte and record credits accrue at different rates.
 - Keep relative cache paths bound to the directory selected at open so a later working-directory change cannot redirect a warm close to another cache's recovery image.

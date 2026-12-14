@@ -267,6 +267,47 @@ fn recovery_rejects_fills_preserves_reads_and_waits_for_all_workers() {
 }
 
 #[test]
+fn worker_failure_takes_precedence_over_fill_pressure() {
+    let limits = FillLimits::new(1_048_576, 1000);
+    for fill_control in [
+        FillControlOptions::Disabled,
+        FillControlOptions::Observe(limits),
+        FillControlOptions::Adaptive(limits),
+    ] {
+        let directory = TestDirectory::new("failed-worker");
+        let config = RuntimeOptions {
+            fill_control,
+            append_shards: 1,
+            l1_capacity_bytes: 0,
+            ..RuntimeOptions::default()
+        };
+        let mut session = CacheSession::for_test_with_options(
+            directory.paths.clone(),
+            test_data_superblock(4096, 4),
+            8,
+            config,
+        )
+        .unwrap();
+        let runtime = session.runtime().unwrap();
+        for engine in &runtime.state.write_engines {
+            engine.shutdown().unwrap();
+        }
+        runtime.put_l2(b"first", b"value").unwrap();
+        assert!(runtime.drain().is_err());
+        assert_eq!(runtime.snapshot().health, CacheHealth::Failed);
+        for result in [
+            runtime.put(b"key", b"value"),
+            runtime.put_l2(b"key", b"value"),
+            runtime.delete(b"key"),
+        ] {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        }
+        assert_eq!(runtime.snapshot().fill_control.rejections, 0);
+        assert!(session.close_fast().is_err());
+    }
+}
+
+#[test]
 fn adaptive_pressure_preserves_reads_and_deletes_and_resumes_fills() {
     let directory = TestDirectory::new("fill-admission");
     let data = test_data_superblock(4096, 4);

@@ -303,8 +303,8 @@ impl Cache {
     /// Returns [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for an oversized key or
     /// record and [`ErrorKind::Overloaded`](crate::ErrorKind::Overloaded) when bounded mutation
     /// admission is busy. Returns [`ErrorKind::Unavailable`](crate::ErrorKind::Unavailable) after
-    /// close starts. Runtime and device failures use their corresponding structured
-    /// classifications.
+    /// close starts or a background worker fails. Runtime and device failures use their
+    /// corresponding structured classifications.
     pub fn put(&self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<u64, Error> {
         self.mutate(ErrorOperation::Put, RequestOperation::Put, || {
             self.runtime.put(key.as_ref(), value.as_ref())
@@ -323,7 +323,8 @@ impl Cache {
     ///
     /// Uses the same input, overload, runtime, and device classifications as
     /// [`Self::put`], including [`ErrorKind::Unavailable`](crate::ErrorKind::Unavailable)
-    /// after close starts, with [`ErrorOperation::PutL2`] as its context.
+    /// after close starts or a background worker fails, with [`ErrorOperation::PutL2`] as its
+    /// context.
     pub fn put_l2(&self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<u64, Error> {
         self.mutate(ErrorOperation::PutL2, RequestOperation::PutL2, || {
             self.runtime.put_l2(key.as_ref(), value.as_ref())
@@ -339,8 +340,8 @@ impl Cache {
     ///
     /// Returns [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for an oversized key and
     /// [`ErrorKind::Overloaded`](crate::ErrorKind::Overloaded) when bounded mutation admission is
-    /// busy. Returns [`ErrorKind::Unavailable`](crate::ErrorKind::Unavailable) after close starts.
-    /// Runtime and device failures remain explicit.
+    /// busy. Returns [`ErrorKind::Unavailable`](crate::ErrorKind::Unavailable) after close starts
+    /// or a background worker fails. Runtime and device failures remain explicit.
     pub fn delete(&self, key: impl AsRef<[u8]>) -> Result<u64, Error> {
         self.mutate(ErrorOperation::Delete, RequestOperation::Delete, || {
             self.runtime.delete(key.as_ref())

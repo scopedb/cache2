@@ -105,4 +105,6 @@ async fn flush_cache(cache: Cache) -> std::io::Result<()> {
 
 ## Transient background timeouts
 
+Once a background worker fails and health becomes `CacheHealth::Failed`, subsequent valid mutations return `ErrorKind::Unavailable` even if fill control or recovery is still paused. Replace the failed cache instance.
+
 A background write or reclaim timeout enters `CacheHealth::Recovering` instead of failing the cache immediately: new fills return `ErrorKind::Overloaded` while reads and deletes continue, and fills resume after the timed-out background operations finish. `RuntimeOptions::io_recovery_timeout` defaults to `None` (wait until completion or close); set `Some(duration)` to limit the additional recovery wait, or `Some(Duration::ZERO)` to cancel immediately. Finite-budget exhaustion, actual I/O errors, and invalid completions remain terminal failures.
