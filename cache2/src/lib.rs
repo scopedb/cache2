@@ -145,6 +145,13 @@
 //! Configure it through [`IoUringOptions`]. On Windows, cold and warm index
 //! storage are heap-backed.
 
+#[macro_use]
+mod macros;
+
+cfg_unsupported_os! {
+    compile_error!("cache2 supports Unix and Windows targets");
+}
+
 #[cfg(feature = "benchmarking")]
 #[doc(hidden)]
 pub mod benchmarking;

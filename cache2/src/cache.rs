@@ -49,6 +49,8 @@ use crate::config::storage::KEY_HASH_SEED;
 use crate::error::Error;
 use crate::error::ErrorOperation;
 use crate::error::from_io;
+use crate::region::index::storage::ANONYMOUS_INDEX_BACKING_NAME;
+use crate::region::index::storage::WARM_INDEX_BACKING_NAME;
 use crate::region::persistence::RegionPaths;
 use crate::region::recovery::DataSuperblock;
 use crate::region::recovery::PersistentId;
@@ -580,30 +582,8 @@ fn startup_name(startup: StartupMode) -> &'static str {
 
 fn index_backing_name(startup: StartupMode) -> &'static str {
     match startup {
-        StartupMode::Cold => anonymous_index_backing_name(),
-        StartupMode::Warm => warm_index_backing_name(),
-    }
-}
-
-const fn anonymous_index_backing_name() -> &'static str {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        "anonymous_mmap"
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        "heap"
-    }
-}
-
-const fn warm_index_backing_name() -> &'static str {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        "file_private_mmap"
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        "heap"
+        StartupMode::Cold => ANONYMOUS_INDEX_BACKING_NAME,
+        StartupMode::Warm => WARM_INDEX_BACKING_NAME,
     }
 }
 

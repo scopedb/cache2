@@ -26,8 +26,6 @@ use std::fmt;
 use std::fs::File;
 use std::io;
 use std::io::Write;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::os::fd::AsRawFd;
 #[cfg(test)]
 use std::panic;
 #[cfg(test)]
@@ -44,8 +42,6 @@ use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 
 use crate::codec::put_u32;
-#[cfg(target_os = "windows")]
-use crate::io::file::read_exact_file_at;
 use crate::region::index::packed::INDEX_CANDIDATES;
 use crate::region::index::packed::IndexEntry;
 use crate::region::index::packed::MAX_INDEX_PARTITIONS;
@@ -53,6 +49,7 @@ use crate::region::index::packed::PackedLocation;
 use crate::region::index::packed::PackedLocationError;
 use crate::region::index::packed::index_partition_for;
 use crate::region::index::packed::record_size_class_upper_bound;
+use crate::region::index::storage::backing::Backing;
 use crate::region::index::storage::page_format::INDEX_IMAGE_PAGE_HEADER_SIZE;
 use crate::region::index::storage::page_format::INDEX_IMAGE_PAGE_SIZE;
 use crate::region::index::storage::page_format::INDEX_IMAGE_SLOT_SIZE;
@@ -64,6 +61,19 @@ use crate::region::index::storage::page_format::validate_page_header;
 use crate::region::record::RECORD_ALIGNMENT;
 
 pub mod page_format;
+
+cfg_mmap_index! {
+    #[path = "mmap.rs"]
+    mod backing;
+}
+
+cfg_heap_index! {
+    #[path = "heap.rs"]
+    mod backing;
+}
+
+pub const ANONYMOUS_INDEX_BACKING_NAME: &str = backing::ANONYMOUS_BACKING_NAME;
+pub const WARM_INDEX_BACKING_NAME: &str = backing::WARM_BACKING_NAME;
 
 /// Upper bound for one underlying warm-image write.
 ///
@@ -1281,7 +1291,7 @@ impl PartitionedIndexStorage {
     }
 }
 
-fn try_vec<T>(capacity: usize, label: &str) -> Result<Vec<T>, IndexStorageError> {
+pub fn try_vec<T>(capacity: usize, label: &str) -> Result<Vec<T>, IndexStorageError> {
     let mut vec = Vec::new();
     vec.try_reserve_exact(capacity).map_err(|_| {
         IndexStorageError::Io(io::Error::new(
@@ -1434,115 +1444,6 @@ fn allocate_page_states(
     }
     Ok(states.into_boxed_slice())
 }
-
-enum Backing {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    Mapping(Mapping),
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    Heap(Box<[u8]>),
-}
-
-impl Backing {
-    fn anonymous(length: usize) -> Result<Self, IndexStorageError> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            Ok(Self::Mapping(Mapping::anonymous(length)?))
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            let mut bytes = try_vec(length, "anonymous index image")?;
-            bytes.resize(length, 0);
-            Ok(Self::Heap(bytes.into_boxed_slice()))
-        }
-    }
-
-    fn map_file_private(file: &File, length: usize) -> Result<Self, IndexStorageError> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            Ok(Self::Mapping(Mapping::file_private(file, length)?))
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let mut bytes = try_vec(length, "warm index image")?;
-            bytes.resize(length, 0);
-            read_exact_file_at(file, &mut bytes, 0)?;
-            Ok(Self::Heap(bytes.into_boxed_slice()))
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-        {
-            let _ = (file, length);
-            Err(IndexStorageError::Io(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "writable MAP_PRIVATE index recovery is only supported on Linux and macOS",
-            )))
-        }
-    }
-
-    fn as_mut_ptr(&mut self) -> *mut u8 {
-        match self {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Self::Mapping(mapping) => mapping.pointer,
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            Self::Heap(bytes) => bytes.as_mut_ptr(),
-        }
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-struct Mapping {
-    pointer: *mut u8,
-    length: usize,
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-impl Mapping {
-    fn anonymous(length: usize) -> io::Result<Self> {
-        let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
-        Self::map(length, flags, -1)
-    }
-
-    fn file_private(file: &File, length: usize) -> io::Result<Self> {
-        Self::map(length, libc::MAP_PRIVATE, file.as_raw_fd())
-    }
-
-    fn map(length: usize, flags: i32, fd: i32) -> io::Result<Self> {
-        // SAFETY: the requested range is non-zero and bounded by `isize::MAX`.
-        // Anonymous mappings ignore descriptor; file mappings use offset zero
-        // after the caller verifies the file range.
-        let mapped = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                length,
-                libc::PROT_READ | libc::PROT_WRITE,
-                flags,
-                fd,
-                0,
-            )
-        };
-        if mapped == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self {
-            pointer: mapped.cast(),
-            length,
-        })
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-impl Drop for Mapping {
-    fn drop(&mut self) {
-        // SAFETY: this is the exact live range returned by `mmap`, owned by
-        // this object and released once here.
-        let result = unsafe { libc::munmap(self.pointer.cast(), self.length) };
-        debug_assert_eq!(result, 0, "index image munmap failed");
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-unsafe impl Send for Mapping {}
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-unsafe impl Sync for Mapping {}
 
 #[cfg(test)]
 mod tests {

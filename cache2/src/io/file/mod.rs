@@ -21,20 +21,6 @@
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io;
-#[cfg(windows)]
-use std::mem;
-#[cfg(unix)]
-use std::os::fd::AsRawFd;
-#[cfg(unix)]
-use std::os::unix::fs::FileExt;
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
-#[cfg(windows)]
-use std::os::windows::fs::OpenOptionsExt;
-#[cfg(windows)]
-use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::slice;
 use std::sync::Arc;
@@ -42,56 +28,21 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-#[cfg(windows)]
-use windows_sys::Win32::Foundation::ERROR_HANDLE_EOF;
-#[cfg(windows)]
-use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
-#[cfg(windows)]
-use windows_sys::Win32::Foundation::ERROR_NOT_LOCKED;
-#[cfg(windows)]
-use windows_sys::Win32::Foundation::HANDLE;
-#[cfg(windows)]
-use windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
-#[cfg(windows)]
-use windows_sys::Win32::Storage::FileSystem::FILE_ALLOCATION_INFO;
-#[cfg(windows)]
-use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
-#[cfg(windows)]
-use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-#[cfg(windows)]
-use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-#[cfg(windows)]
-use windows_sys::Win32::Storage::FileSystem::FileAllocationInfo;
-#[cfg(windows)]
-use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
-#[cfg(windows)]
-use windows_sys::Win32::Storage::FileSystem::LOCKFILE_EXCLUSIVE_LOCK;
-#[cfg(windows)]
-use windows_sys::Win32::Storage::FileSystem::LOCKFILE_FAIL_IMMEDIATELY;
-#[cfg(windows)]
-use windows_sys::Win32::Storage::FileSystem::LockFileEx;
-#[cfg(windows)]
-use windows_sys::Win32::Storage::FileSystem::ReadFile;
-#[cfg(windows)]
-use windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle;
-#[cfg(windows)]
-use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
-#[cfg(windows)]
-use windows_sys::Win32::Storage::FileSystem::WriteFile;
-#[cfg(windows)]
-use windows_sys::Win32::System::IO::OVERLAPPED;
-
 use crate::config::runtime::IoMode;
 use crate::snapshot::CacheIoPathSnapshot;
 
+cfg_unix! {
+    #[path = "unix.rs"]
+    mod platform;
+}
+
+cfg_windows! {
+    #[path = "windows.rs"]
+    mod platform;
+}
+
 pub const DIRECT_IO_ALIGNMENT: usize = 4096;
 pub const MAX_INTERRUPTED_RETRIES: usize = 4;
-#[cfg(unix)]
-const SAFE_CACHE_OPEN_FLAGS: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK;
-// Sentinel byte past any practical NTFS extent so the exclusive lock behaves
-// like advisory flock without blocking independent file inspection or test reads.
-#[cfg(windows)]
-const WINDOWS_LOCK_SENTINEL_OFFSET: u64 = i64::MAX as u64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FileIoPath {
@@ -217,9 +168,10 @@ impl FileIoStatsHandle {
 }
 
 /// Engine-owned descriptors for one cache file. `buffered` is duplicated from
-/// the descriptor that owns flock, so retaining this set also retains the
-/// cache lock if an issued write or flush cannot be fenced. `direct`, when present,
-/// is a separate O_DIRECT open used only for aligned runtime data requests.
+/// the descriptor that owns the exclusive cache lock, so retaining this set
+/// also retains the cache lock if an issued write or flush cannot be fenced.
+/// `direct`, when present, is a separate `O_DIRECT` open used only for aligned
+/// runtime data requests.
 pub struct DataFileHandles {
     buffered: File,
     direct: Option<File>,
@@ -273,7 +225,6 @@ impl DataFileHandles {
         })
     }
 
-    #[cfg(any(unix, windows))]
     pub fn file_for(&self, path: FileIoPath) -> &File {
         match path {
             FileIoPath::Buffered => &self.buffered,
@@ -354,7 +305,7 @@ pub trait PositionedIo: Send + Sync {
 /// Recovery reads through [`PositionedIo`], synchronizes through this interface,
 /// and clones the same validated descriptor for an immutable private mapping. File identity is
 /// intentionally descriptor-based so callers never need to reopen a path between validation and
-/// `mmap`.
+/// recovery image loading.
 pub trait StorageFile: PositionedIo {
     fn len(&self) -> io::Result<u64>;
     fn set_len(&self, len: u64) -> io::Result<()>;
@@ -387,10 +338,16 @@ pub struct FileIdentity {
     inode: u64,
 }
 
+impl FileIdentity {
+    const fn new(device: u64, inode: u64) -> Self {
+        Self { device, inode }
+    }
+}
+
 pub struct CacheFile {
-    /// Buffered control descriptor and flock owner.
+    /// Buffered control descriptor and exclusive lock owner.
     file: File,
-    /// Separate Linux O_DIRECT descriptor for aligned runtime data I/O.
+    /// Separate Linux `O_DIRECT` descriptor for aligned runtime data I/O.
     direct: Option<File>,
 }
 
@@ -403,7 +360,7 @@ impl CacheFile {
     /// Atomically creates a new buffered control file without following a
     /// symbolic link or opening an existing recovery-image target.
     pub fn create_new_buffered(path: &Path) -> io::Result<Self> {
-        let file = open_regular(
+        let file = platform::open_regular(
             OpenOptions::new().read(true).write(true).create_new(true),
             path,
         )?;
@@ -411,7 +368,7 @@ impl CacheFile {
     }
 
     pub fn open_with_mode(path: &Path, mode: IoMode, create: bool) -> io::Result<Self> {
-        let file = open_regular(
+        let file = platform::open_regular(
             OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -423,221 +380,14 @@ impl CacheFile {
             return Ok(Self { file, direct: None });
         }
 
-        #[cfg(target_os = "linux")]
-        {
-            let direct = open_direct(path, &file)?;
-            Ok(Self {
-                file,
-                direct: Some(direct),
-            })
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "O_DIRECT is supported only on Linux",
-            ))
-        }
+        let direct = platform::open_direct(path, &file)?;
+        Ok(Self {
+            file,
+            direct: Some(direct),
+        })
     }
 }
 
-#[cfg(unix)]
-fn open_regular(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
-    let file = options.custom_flags(SAFE_CACHE_OPEN_FLAGS).open(path)?;
-    if !file.metadata()?.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "cache path must be a regular file",
-        ));
-    }
-    Ok(file)
-}
-
-#[cfg(windows)]
-fn open_regular(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
-    let file = options
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    let info = file_information(&file)?;
-    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "cache path must not be a symbolic link or reparse point",
-        ));
-    }
-    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
-        || !file.metadata()?.file_type().is_file()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "cache path must be a regular file",
-        ));
-    }
-    Ok(file)
-}
-
-#[cfg(unix)]
-fn file_identity(file: &File) -> io::Result<FileIdentity> {
-    let metadata = file.metadata()?;
-    Ok(FileIdentity {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-    })
-}
-
-#[cfg(windows)]
-fn file_information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
-    let mut info = mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
-    // SAFETY: `file` owns a valid Windows handle for the duration of this call
-    // and `info` points to writable storage for `BY_HANDLE_FILE_INFORMATION`.
-    let ok =
-        unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, info.as_mut_ptr()) };
-    if ok == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        // SAFETY: `GetFileInformationByHandle` initialized `info` on success.
-        Ok(unsafe { info.assume_init() })
-    }
-}
-
-#[cfg(windows)]
-fn file_identity(file: &File) -> io::Result<FileIdentity> {
-    let info = file_information(file)?;
-    Ok(FileIdentity {
-        device: u64::from(info.dwVolumeSerialNumber),
-        inode: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-    })
-}
-
-#[cfg(windows)]
-fn windows_overlapped(offset: u64) -> OVERLAPPED {
-    let mut overlapped = OVERLAPPED::default();
-    overlapped.Anonymous.Anonymous.Offset = offset as u32;
-    overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
-    overlapped
-}
-
-#[cfg(windows)]
-fn preallocate_windows(file: &File, len: i64) -> io::Result<()> {
-    let info = FILE_ALLOCATION_INFO {
-        AllocationSize: len,
-    };
-    let size = u32::try_from(mem::size_of::<FILE_ALLOCATION_INFO>()).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "allocation info struct size exceeds u32",
-        )
-    })?;
-    // SAFETY: `file` owns a valid regular-file handle and `info` remains live
-    // for the duration of the call with exact byte size `size`.
-    let ok = unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle() as HANDLE,
-            FileAllocationInfo,
-            (&raw const info).cast(),
-            size,
-        )
-    };
-    if ok == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(unix)]
-fn lock_file_exclusive(file: &File) -> io::Result<()> {
-    // SAFETY: `file` owns a valid descriptor for the duration of this call.
-    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[cfg(windows)]
-fn lock_file_exclusive(file: &File) -> io::Result<()> {
-    let mut overlapped = windows_overlapped(WINDOWS_LOCK_SENTINEL_OFFSET);
-    // SAFETY: `file` owns a valid handle and `overlapped` remains live for the
-    // non-blocking `LockFileEx` call.
-    let ok = unsafe {
-        LockFileEx(
-            file.as_raw_handle() as HANDLE,
-            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-            0,
-            1,
-            0,
-            &raw mut overlapped,
-        )
-    };
-    if ok != 0 {
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) {
-        Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "cache file is already locked",
-        ))
-    } else {
-        Err(error)
-    }
-}
-
-#[cfg(unix)]
-fn unlock_file(file: &File) -> io::Result<()> {
-    // SAFETY: `file` owns a valid descriptor for the duration of this call.
-    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[cfg(windows)]
-fn unlock_file(file: &File) -> io::Result<()> {
-    let mut overlapped = windows_overlapped(WINDOWS_LOCK_SENTINEL_OFFSET);
-    // SAFETY: `file` owns a valid handle and `overlapped` remains live for the
-    // synchronous `UnlockFileEx` call.
-    let ok = unsafe { UnlockFileEx(file.as_raw_handle() as HANDLE, 0, 1, 0, &raw mut overlapped) };
-    if ok != 0 {
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(ERROR_NOT_LOCKED as i32) {
-        Ok(())
-    } else {
-        Err(error)
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn preallocate_macos(file: &File, len: i64) -> io::Result<()> {
-    let mut store = libc::fstore_t {
-        fst_flags: libc::F_ALLOCATEALL,
-        fst_posmode: libc::F_PEOFPOSMODE,
-        fst_offset: 0,
-        fst_length: len,
-        fst_bytesalloc: 0,
-    };
-    // SAFETY: `file` owns a valid regular-file descriptor and `store` remains
-    // live and writable for the duration of the call. F_ALLOCATEALL requires
-    // the complete request to be allocated atomically.
-    let allocated = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut store) };
-    if allocated == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    if store.fst_bytesalloc < len {
-        return Err(io::Error::other(
-            "macOS physical preallocation completed with a short extent",
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(any(unix, windows))]
 impl StorageFile for CacheFile {
     fn try_clone_data_handles(&self) -> io::Result<DataFileHandles> {
         let buffered = self.file.try_clone()?;
@@ -654,69 +404,7 @@ impl StorageFile for CacheFile {
     }
 
     fn preallocate(&self, len: u64) -> io::Result<()> {
-        if len == 0 {
-            return self.file.set_len(0);
-        }
-        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-        let linux_len = i64::try_from(len).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "preallocation length exceeds Linux off_t",
-            )
-        })?;
-        #[cfg(target_os = "macos")]
-        let macos_len = i64::try_from(len).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "preallocation length exceeds macOS off_t",
-            )
-        })?;
-        #[cfg(target_os = "windows")]
-        let windows_len = i64::try_from(len).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "preallocation length exceeds Windows file length",
-            )
-        })?;
-        #[cfg(target_os = "macos")]
-        {
-            self.file.set_len(0)?;
-            preallocate_macos(&self.file, macos_len)?;
-            self.file.set_len(len)
-        }
-        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-        {
-            // Preserve set_len's exact truncate/extend behavior before
-            // allocating physical blocks for the final extent.
-            self.file.set_len(len)?;
-            retry_interrupted(|| {
-                // SAFETY: `file` owns a valid regular-file descriptor and
-                // both offsets are representable non-negative off_t values.
-                let error = unsafe { libc::posix_fallocate(self.file.as_raw_fd(), 0, linux_len) };
-                if error == 0 {
-                    Ok(())
-                } else {
-                    Err(io::Error::from_raw_os_error(error))
-                }
-            })
-        }
-        #[cfg(target_os = "windows")]
-        {
-            self.file.set_len(0)?;
-            preallocate_windows(&self.file, windows_len)?;
-            self.file.set_len(len)
-        }
-        #[cfg(not(any(
-            all(target_os = "linux", target_pointer_width = "64"),
-            target_os = "macos",
-            target_os = "windows"
-        )))]
-        {
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "physical cache-file preallocation is unsupported on this platform",
-            ))
-        }
+        platform::preallocate(&self.file, len)
     }
 
     fn sync(&self, _point: SyncPoint, mode: SyncMode) -> io::Result<()> {
@@ -727,11 +415,11 @@ impl StorageFile for CacheFile {
     }
 
     fn try_lock_exclusive(&self) -> io::Result<()> {
-        lock_file_exclusive(&self.file)
+        platform::lock_file_exclusive(&self.file)
     }
 
     fn unlock(&self) -> io::Result<()> {
-        unlock_file(&self.file)
+        platform::unlock_file(&self.file)
     }
 
     fn try_clone_mapping_file(&self) -> io::Result<File> {
@@ -739,26 +427,24 @@ impl StorageFile for CacheFile {
     }
 
     fn identity(&self) -> io::Result<FileIdentity> {
-        file_identity(&self.file)
+        platform::file_identity(&self.file)
     }
 }
 
-#[cfg(any(unix, windows))]
 impl PositionedIo for CacheFile {
     fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
-        read_file_at(&self.file, buffer, offset)
+        platform::read_file_at(&self.file, buffer, offset)
     }
 
     fn write_at(&self, _point: WritePoint, buffer: &[u8], offset: u64) -> io::Result<usize> {
-        write_file_at(&self.file, buffer, offset)
+        platform::write_file_at(&self.file, buffer, offset)
     }
 }
 
-#[cfg(any(unix, windows))]
 impl PositionedIo for DataFileHandles {
     fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
         let path = self.select_path(buffer.as_ptr(), buffer.len(), offset, true);
-        let result = read_file_at(self.file_for(path), buffer, offset);
+        let result = platform::read_file_at(self.file_for(path), buffer, offset);
         if let Ok(bytes) = result
             && bytes != 0
         {
@@ -776,7 +462,8 @@ impl PositionedIo for DataFileHandles {
         let path = self.select_path(buffer.cast_const(), length, offset, true);
         // SAFETY: the caller supplies a writable destination for `length`
         // bytes; the selected descriptor is held by `self` for this call.
-        let result = unsafe { read_file_at_uninit(self.file_for(path), buffer, length, offset) };
+        let result =
+            unsafe { platform::read_file_at_uninit(self.file_for(path), buffer, length, offset) };
         if let Ok(bytes) = result
             && bytes != 0
         {
@@ -792,7 +479,7 @@ impl PositionedIo for DataFileHandles {
             offset,
             point == WritePoint::Record,
         );
-        let result = write_file_at(self.file_for(path), buffer, offset);
+        let result = platform::write_file_at(self.file_for(path), buffer, offset);
         if let Ok(bytes) = result
             && bytes != 0
         {
@@ -802,21 +489,8 @@ impl PositionedIo for DataFileHandles {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn open_direct(path: &Path, buffered: &File) -> io::Result<File> {
-    // OpenOptions supplies the access mode and O_CLOEXEC. libc supplies the
-    // architecture-correct Linux O_DIRECT value.
-    let direct = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_DIRECT)
-        .open(path)?;
-    if file_identity(buffered)? != file_identity(&direct)? {
-        return Err(io::Error::other(
-            "cache path changed while opening its O_DIRECT descriptor",
-        ));
-    }
-    Ok(direct)
+pub fn sync_parent_dir(directory: &Path) -> io::Result<()> {
+    platform::sync_parent_dir(directory)
 }
 
 pub fn read_exact_at(io: &dyn PositionedIo, buffer: &mut [u8], offset: u64) -> io::Result<()> {
@@ -904,49 +578,7 @@ pub fn read_exact_at_uninit_with_progress(
     )
 }
 
-#[cfg(unix)]
-fn read_file_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
-    file.read_at(buffer, offset)
-}
-
-#[cfg(windows)]
-fn read_file_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
-    // SAFETY: `buffer` is valid for writes of `buffer.len()` bytes.
-    unsafe { read_file_at_uninit(file, buffer.as_mut_ptr(), buffer.len(), offset) }
-}
-
-#[cfg(unix)]
-fn write_file_at(file: &File, buffer: &[u8], offset: u64) -> io::Result<usize> {
-    file.write_at(buffer, offset)
-}
-
-#[cfg(windows)]
-fn write_file_at(file: &File, buffer: &[u8], offset: u64) -> io::Result<usize> {
-    if buffer.is_empty() {
-        return Ok(0);
-    }
-    let count = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
-    let mut written = 0_u32;
-    let mut overlapped = windows_overlapped(offset);
-    // SAFETY: `file` owns a valid handle, `buffer` is readable for `count`
-    // bytes, and `written` and `overlapped` remain live for the call.
-    let ok = unsafe {
-        WriteFile(
-            file.as_raw_handle() as HANDLE,
-            buffer.as_ptr(),
-            count,
-            &raw mut written,
-            &raw mut overlapped,
-        )
-    };
-    if ok == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(written as usize)
-    }
-}
-
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(not(any(target_os = "linux", target_os = "macos")), test))]
 pub fn read_exact_file_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> {
     transfer_exact(
         buffer.len(),
@@ -954,7 +586,7 @@ pub fn read_exact_file_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Re
         io::ErrorKind::UnexpectedEof,
         "short positioned read",
         "positioned read exceeds the supplied buffer",
-        |transferred, _, cursor| read_file_at(file, &mut buffer[transferred..], cursor),
+        |transferred, _, cursor| platform::read_file_at(file, &mut buffer[transferred..], cursor),
     )
     .0
 }
@@ -967,67 +599,9 @@ pub fn write_all_file_at(file: &File, buffer: &[u8], offset: u64) -> io::Result<
         io::ErrorKind::WriteZero,
         "short positioned write",
         "positioned write exceeds the supplied buffer",
-        |transferred, _, cursor| write_file_at(file, &buffer[transferred..], cursor),
+        |transferred, _, cursor| platform::write_file_at(file, &buffer[transferred..], cursor),
     )
     .0
-}
-
-#[cfg(unix)]
-unsafe fn read_file_at_uninit(
-    file: &File,
-    buffer: *mut u8,
-    length: usize,
-    offset: u64,
-) -> io::Result<usize> {
-    if length == 0 {
-        return Ok(0);
-    }
-    let offset = libc::off_t::try_from(offset)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "read offset exceeds off_t"))?;
-    // SAFETY: the caller guarantees that `buffer` is writable for `length`
-    // bytes, and `file` owns a valid descriptor for the duration of the call.
-    let result = unsafe { libc::pread(file.as_raw_fd(), buffer.cast(), length, offset) };
-    if result < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(result as usize)
-    }
-}
-
-#[cfg(windows)]
-unsafe fn read_file_at_uninit(
-    file: &File,
-    buffer: *mut u8,
-    length: usize,
-    offset: u64,
-) -> io::Result<usize> {
-    if length == 0 {
-        return Ok(0);
-    }
-    let count = u32::try_from(length).unwrap_or(u32::MAX);
-    let mut read = 0_u32;
-    let mut overlapped = windows_overlapped(offset);
-    // SAFETY: the caller guarantees that `buffer` is writable for `length`
-    // bytes (`>= count`), `file` owns a valid handle, and `read` and
-    // `overlapped` remain live for the duration of the call.
-    let ok = unsafe {
-        ReadFile(
-            file.as_raw_handle() as HANDLE,
-            buffer,
-            count,
-            &raw mut read,
-            &raw mut overlapped,
-        )
-    };
-    if ok != 0 {
-        return Ok(read as usize);
-    }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) {
-        Ok(0)
-    } else {
-        Err(error)
-    }
 }
 
 pub fn write_all_at(
@@ -1072,12 +646,8 @@ pub fn retry_interrupted<T>(mut operation: impl FnMut() -> io::Result<T>) -> io:
 
 #[cfg(test)]
 pub mod testing {
-    #[cfg(unix)]
-    use std::process;
     use std::sync::Arc;
     use std::sync::Mutex;
-    #[cfg(unix)]
-    use std::thread;
 
     use super::*;
 
@@ -1251,7 +821,6 @@ pub mod testing {
         }
     }
 
-    #[cfg(any(unix, windows))]
     impl StorageFile for FaultFile {
         fn try_clone_data_handles(&self) -> io::Result<DataFileHandles> {
             self.inject(FaultEvent::CloneDataHandles, || {
@@ -1288,24 +857,17 @@ pub mod testing {
         }
     }
 
-    #[cfg(unix)]
-    fn kill_after<T>(result: io::Result<T>) -> io::Result<T> {
-        match result {
-            Ok(_) => kill_process(),
-            Err(error) => Err(error),
-        }
-    }
-
-    #[cfg(unix)]
-    pub fn kill_process() -> ! {
-        // SAFETY: both functions have no pointer arguments; SIGKILL cannot
-        // run user code in the target process.
-        if unsafe { libc::kill(libc::getpid(), libc::SIGKILL) } == 0 {
-            loop {
-                thread::park();
+    cfg_unix! {
+        fn kill_after<T>(result: io::Result<T>) -> io::Result<T> {
+            match result {
+                Ok(_) => kill_process(),
+                Err(error) => Err(error),
             }
         }
-        process::abort()
+
+        pub fn kill_process() -> ! {
+            platform::kill_process()
+        }
     }
 }
 
@@ -1313,10 +875,6 @@ pub mod testing {
 mod tests {
     use std::fs;
     use std::mem::MaybeUninit;
-    #[cfg(unix)]
-    use std::os::unix::fs::symlink;
-    #[cfg(windows)]
-    use std::os::windows::fs::symlink_file;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
@@ -1492,7 +1050,7 @@ mod tests {
         let record = AlignedBytes([0x5a; 2 * DIRECT_IO_ALIGNMENT]);
 
         assert_eq!(
-            io.write_at(WritePoint::Record, &record.0[..DIRECT_IO_ALIGNMENT], 0,)
+            io.write_at(WritePoint::Record, &record.0[..DIRECT_IO_ALIGNMENT], 0)
                 .unwrap(),
             DIRECT_IO_ALIGNMENT
         );
@@ -1535,34 +1093,20 @@ mod tests {
         );
     }
 
-    #[cfg(any(
-        target_os = "macos",
-        all(target_os = "linux", target_pointer_width = "64"),
-        target_os = "windows"
-    ))]
     #[test]
-    fn preallocate_sets_the_exact_file_extent() {
+    fn preallocate_matches_platform_extent_contract() {
         let file = TestFile::new("preallocate");
         let io = CacheFile::open(file.path()).unwrap();
         let len = 2 * DIRECT_IO_ALIGNMENT as u64;
-        io.preallocate(len).unwrap();
-        assert_eq!(io.len().unwrap(), len);
-        #[cfg(target_os = "macos")]
-        assert!(io.file.metadata().unwrap().blocks() * 512 >= len);
-    }
-
-    #[cfg(not(any(
-        target_os = "macos",
-        all(target_os = "linux", target_pointer_width = "64"),
-        target_os = "windows"
-    )))]
-    #[test]
-    fn unsupported_physical_preallocation_fails_closed() {
-        let file = TestFile::new("preallocate-unsupported");
-        let io = CacheFile::open(file.path()).unwrap();
-        let error = io.preallocate(DIRECT_IO_ALIGNMENT as u64).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-        assert_eq!(io.len().unwrap(), 0);
+        if platform::SUPPORTS_PHYSICAL_PREALLOCATE {
+            io.preallocate(len).unwrap();
+            assert_eq!(io.len().unwrap(), len);
+            platform::assert_physical_allocation(&io.file, len);
+        } else {
+            let error = io.preallocate(len).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert_eq!(io.len().unwrap(), 0);
+        }
     }
 
     #[test]
@@ -1647,16 +1191,8 @@ mod tests {
         let target = TestFile::new("symlink-target");
         let link = TestFile::new("symlink-link");
         drop(target.open());
-        #[cfg(unix)]
-        symlink(target.path(), link.path()).unwrap();
-        #[cfg(windows)]
-        if let Err(error) = symlink_file(target.path(), link.path()) {
-            // Unprivileged Windows environments without Developer Mode return
-            // ERROR_PRIVILEGE_NOT_HELD (1314) when creating file symlinks.
-            if error.raw_os_error() == Some(1314) {
-                return;
-            }
-            panic!("failed to create test symbolic link: {error}");
+        if !platform::create_test_symlink(target.path(), link.path()).unwrap() {
+            return;
         }
 
         assert!(CacheFile::open(link.path()).is_err());

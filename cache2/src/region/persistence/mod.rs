@@ -40,8 +40,10 @@ use crate::region::RegionStore;
 use crate::region::empty_partition_metadata;
 use crate::region::guarded_index_result;
 use crate::region::index::packed::MAX_INDEX_PARTITIONS;
+use crate::region::index::storage::ANONYMOUS_INDEX_BACKING_NAME;
 use crate::region::index::storage::IndexImageBinding;
 use crate::region::index::storage::PartitionedIndexStorage;
+use crate::region::index::storage::WARM_INDEX_BACKING_NAME;
 use crate::region::index::storage::canonical_index_partition_ranges;
 use crate::region::index_storage_io_error;
 use crate::region::metadata_partition_stats;
@@ -197,7 +199,7 @@ impl<F: FileSystem> RegionPersistence<F> {
             path:% = self.paths.data.display(),
             image_path:% = self.paths.image.display(),
             reason,
-            index_backing = warm_index_backing_name(),
+            index_backing = WARM_INDEX_BACKING_NAME,
             index_slots,
             index_mapping_bytes,
             error:% = error;
@@ -503,7 +505,7 @@ impl<F: FileSystem> RegionPersistence<F> {
                     target: "cache2::recovery",
                     event = "cache_index_backing_failed",
                     path:% = self.paths.data.display(),
-                    index_backing = anonymous_index_backing_name(),
+                    index_backing = ANONYMOUS_INDEX_BACKING_NAME,
                     index_slots,
                     index_mapping_bytes,
                     error:% = error;
@@ -978,28 +980,6 @@ fn recovery_temporary_path(image: &Path) -> PathBuf {
     let mut path = image.as_os_str().to_os_string();
     path.push(".next");
     PathBuf::from(path)
-}
-
-const fn anonymous_index_backing_name() -> &'static str {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        "anonymous_mmap"
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        "heap"
-    }
-}
-
-const fn warm_index_backing_name() -> &'static str {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        "file_private_mmap"
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        "heap"
-    }
 }
 
 struct PositionedIoWriter<'a, B: PositionedIo + ?Sized> {
