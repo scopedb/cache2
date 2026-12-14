@@ -292,7 +292,7 @@ fn worker_failure_takes_precedence_over_fill_pressure() {
         for engine in &runtime.state.write_engines {
             engine.shutdown().unwrap();
         }
-        runtime.put_l2(b"first", b"value").unwrap();
+        eventually_admitted(|| runtime.put_l2(b"first", b"value"));
         assert!(runtime.drain().is_err());
         assert_eq!(runtime.snapshot().health, CacheHealth::Failed);
         for result in [

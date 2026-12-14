@@ -2,12 +2,6 @@
 
 ## Unreleased
 
-## v0.6.2 (2026-12-14)
-
-### New features
-
-- Add 64-bit Windows support using native Win32 positioned overlapped file I/O, advisory exclusive file locking, physical file preallocation, reparse-point rejection, and heap-backed cold and warm index recovery.
-
 ### Bug fixes
 
 - Release the L2 index when closing a cache. On Unix, retaining closed handles across reopens no longer pins old recovery images on disk.
@@ -16,6 +10,12 @@
 - Return `ErrorKind::Overloaded` when a queued L2 read resumes after its admission deadline, even if a slot has since become available.
 - Keep ordinary Adaptive flushes progressing when append shards retry at different times and byte and record credits accrue at different rates.
 - Keep relative cache paths bound to the directory selected at open so a later working-directory change cannot redirect a warm close to another cache's recovery image.
+
+## v0.6.2 (2026-12-14)
+
+### New features
+
+- Add 64-bit Windows support using native Win32 positioned overlapped file I/O, advisory exclusive file locking, physical file preallocation, reparse-point rejection, and heap-backed cold and warm index recovery.
 
 ## v0.6.1 (2026-11-16)
 
