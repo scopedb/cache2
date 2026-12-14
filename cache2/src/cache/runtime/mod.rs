@@ -576,7 +576,7 @@ fn try_reserve_read_lane(
     let primary = route_hash(route, lane_count);
     match reserve(primary) {
         Ok(reservation) => Ok(reservation),
-        Err(error) if lane_count == 1 || !is_read_pressure(error.kind()) => Err(error),
+        Err(error) if lane_count == 1 || !is_read_pressure(&error) => Err(error),
         Err(primary_error) => {
             // Keep the uncontended route stable, but rotate the one bounded
             // fallback so a hot route can use every physical lane over time.
@@ -584,7 +584,7 @@ fn try_reserve_read_lane(
             let alternate = (primary + offset) % lane_count;
             match reserve(alternate) {
                 Ok(reservation) => Ok(reservation),
-                Err(error) if !is_read_pressure(error.kind()) => Err(error),
+                Err(error) if !is_read_pressure(&error) => Err(error),
                 Err(_) => Err(primary_error),
             }
         }
@@ -936,7 +936,7 @@ impl CacheRuntime {
         if !self.state.activity_counters {
             return;
         }
-        if is_read_pressure(error.kind()) {
+        if is_read_pressure(error) {
             self.state.metrics.record_read_overload();
         } else {
             RuntimeMetrics::increment(&self.state.metrics.io_failures);
@@ -1072,7 +1072,7 @@ impl CacheRuntime {
                     })?;
                 return Ok(PreparedGet::Waiting(waiting));
             }
-            Err(error) if is_read_pressure(error.kind()) => {
+            Err(error) if is_read_pressure(&error) => {
                 if let Some(activity) = activity {
                     RuntimeMetrics::increment(&activity.l2_misses);
                     RuntimeMetrics::increment(&activity.l2_read_busy_misses);
@@ -1129,7 +1129,7 @@ impl CacheRuntime {
                 }
                 Ok(PreparedGet::Complete(None))
             }
-            Err(error) if is_read_pressure(error.kind()) => {
+            Err(error) if is_read_pressure(&error) => {
                 if !state.read_wait_timeout.is_zero() {
                     if state.activity_counters {
                         state.metrics.record_read_overload();
@@ -1197,7 +1197,7 @@ impl CacheRuntime {
                 }
                 Ok(None)
             }
-            Err(error) if is_read_pressure(error.kind()) => {
+            Err(error) if is_read_pressure(&error) => {
                 if !state.read_wait_timeout.is_zero() {
                     self.record_read_wait_error(&error);
                     return Err(error);

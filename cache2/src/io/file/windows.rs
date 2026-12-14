@@ -33,6 +33,7 @@ use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::Foundation::ERROR_HANDLE_EOF;
 use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
 use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+use windows_sys::Win32::Foundation::ERROR_NOT_ENOUGH_QUOTA;
 use windows_sys::Win32::Foundation::ERROR_NOT_LOCKED;
 #[cfg(test)]
 use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
@@ -275,6 +276,33 @@ fn file_standard_info(file: &File) -> io::Result<FILE_STANDARD_INFO> {
     }
 }
 
+pub fn verify_preallocated(file: &File, len: u64) -> io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let windows_len = i64::try_from(len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "preallocation length exceeds Windows file length",
+        )
+    })?;
+    let attributes = file_information(file)?.dwFileAttributes;
+    if (attributes & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE)) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "compressed or sparse Windows files cannot guarantee physical preallocation",
+        ));
+    }
+    let allocated = file_standard_info(file)?.AllocationSize;
+    if allocated < windows_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Windows physical preallocation is missing required extent",
+        ));
+    }
+    Ok(())
+}
+
 pub fn preallocate(file: &File, len: u64) -> io::Result<()> {
     if len == 0 {
         return file.set_len(0);
@@ -316,13 +344,7 @@ pub fn preallocate(file: &File, len: u64) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     file.set_len(len)?;
-    let allocated = file_standard_info(file)?.AllocationSize;
-    if allocated < windows_len {
-        return Err(io::Error::other(
-            "Windows physical preallocation completed with a short extent",
-        ));
-    }
-    Ok(())
+    verify_preallocated(file, len)
 }
 
 pub fn lock_file_exclusive(file: &File) -> io::Result<()> {
@@ -370,6 +392,11 @@ pub fn is_lock_contention(error: &io::Error) -> bool {
         error.raw_os_error(),
         Some(code) if code == ERROR_LOCK_VIOLATION as i32 || code == ERROR_SHARING_VIOLATION as i32
     )
+}
+
+pub fn is_read_resource_exhaustion(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::OutOfMemory
+        || error.raw_os_error() == Some(ERROR_NOT_ENOUGH_QUOTA as i32)
 }
 
 pub fn read_file_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
@@ -632,6 +659,13 @@ mod tests {
             assert!(is_lock_contention(&error));
             assert_eq!(error.raw_os_error(), Some(code as i32));
         }
+    }
+
+    #[test]
+    fn quota_exhaustion_is_recognized_as_read_resource_pressure() {
+        let error = io::Error::from_raw_os_error(ERROR_NOT_ENOUGH_QUOTA as i32);
+        assert!(is_read_resource_exhaustion(&error));
+        assert_eq!(error.raw_os_error(), Some(ERROR_NOT_ENOUGH_QUOTA as i32));
     }
 
     #[test]

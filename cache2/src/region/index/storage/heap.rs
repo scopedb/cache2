@@ -18,6 +18,7 @@ use std::fs::File;
 
 use crate::io::file::read_exact_file_at;
 use crate::region::index::storage::IndexStorageError;
+use crate::region::index::storage::WARM_IMAGE_WRITE_BATCH_BYTES;
 use crate::region::index::storage::try_vec;
 
 pub const ANONYMOUS_BACKING_NAME: &str = "heap";
@@ -46,7 +47,15 @@ impl Backing {
     ) -> Result<(Self, usize), IndexStorageError> {
         let mut bytes = try_vec(image_len, "warm index image")?;
         bytes.resize(image_len, 0);
-        read_exact_file_at(file, &mut bytes, file_offset as u64)?;
+        let mut filled = 0_usize;
+        while filled < image_len {
+            let chunk = (image_len - filled).min(WARM_IMAGE_WRITE_BATCH_BYTES);
+            let cursor = (file_offset as u64)
+                .checked_add(filled as u64)
+                .ok_or(IndexStorageError::SizeOverflow)?;
+            read_exact_file_at(file, &mut bytes[filled..filled + chunk], cursor)?;
+            filled += chunk;
+        }
         Ok((Self { bytes }, 0))
     }
 

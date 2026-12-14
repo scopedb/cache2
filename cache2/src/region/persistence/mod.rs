@@ -787,6 +787,7 @@ where
                     format_empty_data(file, state, format_data)?;
                     return Ok((format_data, true));
                 }
+                file.verify_preallocated(data.geometry.data_file_len)?;
                 return Ok((data, false));
             }
             DataSuperblockProbe::Unsupported(_)

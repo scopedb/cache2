@@ -178,6 +178,10 @@ pub fn preallocate(file: &File, len: u64) -> io::Result<()> {
     }
 }
 
+pub fn verify_preallocated(_file: &File, _len: u64) -> io::Result<()> {
+    Ok(())
+}
+
 pub fn lock_file_exclusive(file: &File) -> io::Result<()> {
     // SAFETY: `file` owns a valid descriptor for the duration of this call.
     let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -203,6 +207,10 @@ pub fn is_lock_contention(error: &io::Error) -> bool {
         error.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::AlreadyExists
     )
+}
+
+pub fn is_read_resource_exhaustion(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::OutOfMemory
 }
 
 pub fn read_file_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {

@@ -32,6 +32,7 @@ use crate::io::engine::IoBuffer;
 use crate::io::engine::IoEngine;
 use crate::io::engine::ReadSlot;
 use crate::io::file::DIRECT_IO_ALIGNMENT;
+use crate::io::file::is_read_resource_exhaustion;
 use crate::managed_memory::BufferLease;
 use crate::region::appender::WriteCompletion;
 use crate::region::appender::submit_write;
@@ -738,7 +739,7 @@ impl RegionStore {
         match submit_read(engine, slot, desc, buffer) {
             Ok(pending) => Ok(pending),
             Err(error) => {
-                if !is_read_pressure(error.kind()) {
+                if !is_read_pressure(&error) {
                     self.health
                         .enter_miss_only_with_error("record_read_submit_failed", &error);
                 }
@@ -756,7 +757,7 @@ impl RegionStore {
         let buffer = match completion.result {
             Ok(buffer) => buffer,
             Err(error) => {
-                if !is_read_pressure(error.kind()) {
+                if !is_read_pressure(&error) {
                     self.health
                         .enter_miss_only_with_error("record_read_completion_failed", &error);
                 }
@@ -1239,15 +1240,15 @@ impl RegionStore {
 /// Classifies transient read-availability failures: the caller may retry on an
 /// alternate lane or surface a busy miss, but the failure says nothing about
 /// the stored data and must not trip Region health.
-pub fn is_read_pressure(kind: io::ErrorKind) -> bool {
-    matches!(
-        kind,
-        io::ErrorKind::OutOfMemory
-            | io::ErrorKind::WouldBlock
-            | io::ErrorKind::TimedOut
-            | io::ErrorKind::Interrupted
-            | io::ErrorKind::BrokenPipe
-    )
+pub fn is_read_pressure(error: &io::Error) -> bool {
+    is_read_resource_exhaustion(error)
+        || matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock
+                | io::ErrorKind::TimedOut
+                | io::ErrorKind::Interrupted
+                | io::ErrorKind::BrokenPipe
+        )
 }
 
 pub fn runtime_fixed_memory_bytes(index_slots: usize, region_count: u32) -> io::Result<usize> {

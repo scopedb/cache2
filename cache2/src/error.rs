@@ -17,6 +17,7 @@ use std::fmt;
 use std::io;
 
 use crate::io::file::is_lock_contention;
+use crate::io::file::is_read_resource_exhaustion;
 
 /// Stable, actionable classification for a C² failure.
 ///
@@ -236,7 +237,11 @@ fn classify(operation: ErrorOperation, source: &io::Error) -> ErrorKind {
         io::ErrorKind::TimedOut if operation == ErrorOperation::Get => ErrorKind::Overloaded,
         io::ErrorKind::TimedOut => ErrorKind::Io,
         io::ErrorKind::OutOfMemory if operation == ErrorOperation::Get => ErrorKind::Overloaded,
+        _ if operation == ErrorOperation::Get && is_read_resource_exhaustion(source) => {
+            ErrorKind::Overloaded
+        }
         io::ErrorKind::OutOfMemory => ErrorKind::ResourceExhausted,
+        _ if is_read_resource_exhaustion(source) => ErrorKind::ResourceExhausted,
         io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected | io::ErrorKind::Interrupted => {
             ErrorKind::Unavailable
         }

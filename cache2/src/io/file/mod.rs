@@ -40,6 +40,7 @@ mod platform;
 mod platform;
 
 pub use self::platform::is_lock_contention;
+pub use self::platform::is_read_resource_exhaustion;
 
 pub const DIRECT_IO_ALIGNMENT: usize = 4096;
 pub const MAX_INTERRUPTED_RETRIES: usize = 4;
@@ -336,6 +337,9 @@ pub trait StorageFile: PositionedIo {
     fn preallocate(&self, len: u64) -> io::Result<()> {
         self.set_len(len)
     }
+    fn verify_preallocated(&self, _len: u64) -> io::Result<()> {
+        Ok(())
+    }
 
     fn sync(&self, point: SyncPoint, mode: SyncMode) -> io::Result<()>;
     fn try_lock_exclusive(&self) -> io::Result<()>;
@@ -427,6 +431,10 @@ impl StorageFile for CacheFile {
 
     fn preallocate(&self, len: u64) -> io::Result<()> {
         platform::preallocate(&self.file, len)
+    }
+
+    fn verify_preallocated(&self, len: u64) -> io::Result<()> {
+        platform::verify_preallocated(&self.file, len)
     }
 
     fn sync(&self, _point: SyncPoint, mode: SyncMode) -> io::Result<()> {
@@ -861,6 +869,10 @@ pub mod testing {
 
         fn set_len(&self, len: u64) -> io::Result<()> {
             self.inner.set_len(len)
+        }
+
+        fn verify_preallocated(&self, len: u64) -> io::Result<()> {
+            self.inner.verify_preallocated(len)
         }
 
         fn sync(&self, point: SyncPoint, mode: SyncMode) -> io::Result<()> {
