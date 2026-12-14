@@ -48,7 +48,7 @@ const DEFAULT_POSIX_IO_WORKERS: usize = 4;
 const DEFAULT_IO_URING_MAX_IN_FLIGHT: usize = 64;
 const DEFAULT_RECLAIM_IO_CONCURRENCY: usize = 1;
 
-/// Worker topology for POSIX positioned I/O.
+/// Worker topology for positioned I/O on Unix and Windows.
 ///
 /// Every admitted request occupies one worker until its blocking system call
 /// completes, so worker counts are also the per-pool in-flight limits.
@@ -180,7 +180,7 @@ impl Default for IoUringOptions {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IoEngineOptions {
-    /// Worker-backed POSIX positioned I/O with explicit thread counts.
+    /// Worker-backed positioned I/O on Unix and Windows with explicit thread counts.
     Posix(PosixIoOptions),
     /// Experimental Linux `io_uring` engine with independent pool options.
     ///
@@ -335,6 +335,20 @@ pub enum IoMode {
     Direct,
 }
 
+/// Trade-off between request latency and cache hit rate.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum CachePolicy {
+    /// Minimize lookup work and perform at most one L2 record read per get.
+    #[default]
+    LowLatency,
+    /// Allow extra contention retries and one more read after Region reuse.
+    ///
+    /// Also admits larger entries in roomy L1 shards, searches one more
+    /// index relocation hop and rewrites more hot records when space permits.
+    HighHitRate,
+}
+
 /// Eviction policy for the process-local L1 tier.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -419,6 +433,10 @@ pub struct RuntimeOptions {
     pub io_mode: IoMode,
     /// Admission policy after an L2 candidate has been selected.
     pub read_admission: ReadAdmission,
+    /// Cache work budget. Defaults to [`CachePolicy::LowLatency`].
+    ///
+    /// [`Self::read_admission`] controls L2 queueing independently.
+    pub cache_policy: CachePolicy,
     /// Deadline for each background reclaim read, including I/O admission.
     ///
     /// Defaults to five seconds. Must be positive and representable as an
@@ -487,6 +505,7 @@ impl Default for RuntimeOptions {
             io_engine: IoEngineOptions::default(),
             io_mode: IoMode::Buffered,
             read_admission: ReadAdmission::Immediate,
+            cache_policy: CachePolicy::LowLatency,
             reclaim_io_timeout: Duration::from_secs(5),
             io_recovery_timeout: None,
             fill_control: FillControlOptions::Disabled,
@@ -617,6 +636,22 @@ impl CacheConfig {
 }
 
 impl RuntimeOptions {
+    /// Combines [`CachePolicy::HighHitRate`] with a short L2 read queue.
+    ///
+    /// Up to 16 readers can wait for an execution slot for up to 2 ms each.
+    /// See [`ReadAdmission::Wait`] for overload handling. To keep immediate
+    /// admission, set [`Self::cache_policy`] on the default options instead.
+    pub fn high_hit_rate() -> Self {
+        Self {
+            cache_policy: CachePolicy::HighHitRate,
+            read_admission: ReadAdmission::Wait {
+                timeout: Duration::from_millis(2),
+                max_waiters: Some(16),
+            },
+            ..Self::default()
+        }
+    }
+
     fn resolve(&mut self) -> io::Result<()> {
         if matches!(self.io_engine, IoEngineOptions::IoUring(_))
             && let Some(reason) = io_uring_unavailability()

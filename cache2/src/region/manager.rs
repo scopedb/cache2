@@ -16,11 +16,12 @@
 //!
 //! The manager deliberately does not retain the recovered index partition
 //! directory or its physical counters. A clean freeze accepts the current
-//! canonical shard records from the index owner and derives every Region and
+//! canonical partition records from the index owner and derives every Region and
 //! queue field from live manager state.
 
 use std::collections::VecDeque;
 
+use crate::config::runtime::CachePolicy;
 use crate::io::file::DIRECT_IO_ALIGNMENT;
 use crate::region::record::RECORD_ALIGNMENT;
 use crate::region::recovery::PersistentId;
@@ -184,6 +185,13 @@ pub struct RegionManager {
     reclaim_limit: usize,
     queue_capacity: usize,
     rotations: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReinsertBudget {
+    Disabled,
+    Standard,
+    Expanded,
 }
 
 impl RegionManager {
@@ -357,10 +365,18 @@ impl RegionManager {
                 < self.active_regions.len().max(1)
     }
 
-    /// Hot reinsertion remains the best effort when foreground rotation has no immediately
-    /// reusable Region.
-    pub fn reclaim_can_reinsert(&self) -> bool {
-        !self.free_regions.is_empty()
+    /// Expands hot rewrites only when at least two spare Regions and half
+    /// the normal reserve are available for foreground rotation.
+    pub fn reinsert_budget(&self, policy: CachePolicy) -> ReinsertBudget {
+        if self.free_regions.is_empty() {
+            ReinsertBudget::Disabled
+        } else if policy == CachePolicy::HighHitRate
+            && self.free_regions.len() >= self.active_regions.len().div_ceil(2).max(2)
+        {
+            ReinsertBudget::Expanded
+        } else {
+            ReinsertBudget::Standard
+        }
     }
 
     pub fn rotation_requested(&self, shard_id: usize) -> Result<bool, RegionMutationError> {
@@ -1656,7 +1672,10 @@ mod tests {
     #[test]
     fn reclaim_always_selects_the_fifo_head() {
         let mut manager = RegionManager::from_metadata(sample_without_free_regions()).unwrap();
-        assert!(!manager.reclaim_can_reinsert());
+        assert_eq!(
+            manager.reinsert_budget(CachePolicy::HighHitRate),
+            ReinsertBudget::Disabled
+        );
         let reclaim = manager.begin_reclaim().unwrap().unwrap();
         assert_eq!(reclaim.region_id, 4);
         assert_eq!(
@@ -1666,13 +1685,24 @@ mod tests {
     }
 
     #[test]
-    fn reclaim_preserves_hot_records_while_one_free_region_remains() {
+    fn reclaim_cuts_back_hot_rewrites_on_the_last_free_region() {
         let mut manager = RegionManager::from_metadata(sample()).unwrap();
+        assert_eq!(
+            manager.reinsert_budget(CachePolicy::HighHitRate),
+            ReinsertBudget::Expanded
+        );
         manager.request_rotation_for_test(0).unwrap();
         manager.rotate_shard(0).unwrap();
 
         assert_eq!(manager.free_regions().len(), 1);
-        assert!(manager.reclaim_can_reinsert());
+        assert_eq!(
+            manager.reinsert_budget(CachePolicy::LowLatency),
+            ReinsertBudget::Standard
+        );
+        assert_eq!(
+            manager.reinsert_budget(CachePolicy::HighHitRate),
+            ReinsertBudget::Standard
+        );
         assert!(manager.begin_reclaim().unwrap().is_some());
     }
 

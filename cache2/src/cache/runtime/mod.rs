@@ -76,7 +76,9 @@ use crate::region::RegionStageValue;
 use crate::region::RegionStore;
 use crate::region::RegionValue;
 use crate::region::is_read_pressure;
+use crate::region::manager::ReinsertBudget;
 use crate::region::reader::PendingRead;
+use crate::region::reader::ReadCandidate;
 use crate::region::reader::ReadCompletion;
 use crate::region::reader::ReadDesc;
 use crate::region::reader::describe_read;
@@ -926,23 +928,29 @@ impl CacheRuntime {
         tokio_handle: &Handle,
         guard: Option<&mut RequestGuard<'_>>,
     ) -> io::Result<Option<CacheRead>> {
-        match self.prepare_get(key, guard)? {
-            PreparedGet::Complete(value) => Ok(value),
-            PreparedGet::Pending(pending) => {
-                self.finish_get(pending.wait_async(tokio_handle).await, key)
-            }
-            PreparedGet::Waiting(waiting) => {
-                let wait_started = self.state.activity_counters.then(Instant::now);
-                let reserved = waiting.reserve_async(tokio_handle).await;
-                if let Some(wait_started) = wait_started {
-                    self.state.metrics.record_read_wait(wait_started.elapsed());
+        let mut prepared = self.prepare_get(key, guard)?;
+        let mut retry = false;
+        loop {
+            let pending = match prepared {
+                PreparedGet::Complete(value) => return Ok(value),
+                PreparedGet::Pending(pending) => pending,
+                PreparedGet::Waiting(waiting) => {
+                    let wait_started = self.state.activity_counters.then(Instant::now);
+                    let reserved = waiting.reserve_async(tokio_handle).await;
+                    if let Some(wait_started) = wait_started {
+                        self.state.metrics.record_read_wait(wait_started.elapsed());
+                    }
+                    let reserved =
+                        reserved.inspect_err(|error| self.record_read_wait_error(error))?;
+                    let Some(pending) = self.submit_reserved_get(reserved)? else {
+                        return Ok(None);
+                    };
+                    pending
                 }
-                let reserved = reserved.inspect_err(|error| self.record_read_wait_error(error))?;
-                let Some(pending) = self.submit_reserved_get(reserved)? else {
-                    return Ok(None);
-                };
-                self.finish_get(pending.wait_async(tokio_handle).await, key)
-            }
+            };
+            let completed = pending.wait_async(tokio_handle).await;
+            prepared = self.finish_or_retry(completed, key, retry)?;
+            retry = true;
         }
     }
 
@@ -1045,6 +1053,19 @@ impl CacheRuntime {
                 token
             }
         };
+        self.prepare_l2(hash, read_token, false)
+    }
+
+    fn prepare_l2(
+        &self,
+        hash: u64,
+        read_token: MemoryReadToken,
+        retry: bool,
+    ) -> io::Result<PreparedGet> {
+        let state = &self.state;
+        let activity = state
+            .activity_counters
+            .then(|| state.metrics.activity_for_hash(hash));
         let Some(candidate) = state.regions.begin_point_read(hash) else {
             if let Some(activity) = activity {
                 RuntimeMetrics::increment(&activity.l2_misses);
@@ -1077,6 +1098,10 @@ impl CacheRuntime {
                 if error.kind() == io::ErrorKind::WouldBlock
                     && !state.read_wait_timeout.is_zero() =>
             {
+                if retry {
+                    self.record_read_wait_error(&error);
+                    return Err(error);
+                }
                 let waiting = state
                     .try_queue_read(hash, desc, read_token)
                     .inspect_err(|_| {
@@ -1165,7 +1190,25 @@ impl CacheRuntime {
         }
     }
 
-    fn finish_get(&self, completed: CompletedGet, key: &[u8]) -> io::Result<Option<CacheRead>> {
+    #[cfg(test)]
+    fn finish_get(&self, mut completed: CompletedGet, key: &[u8]) -> io::Result<Option<CacheRead>> {
+        let mut retry = false;
+        loop {
+            match self.finish_or_retry(completed, key, retry)? {
+                PreparedGet::Complete(value) => return Ok(value),
+                PreparedGet::Pending(pending) => completed = pending.wait(),
+                PreparedGet::Waiting(_) => unreachable!("a retry cannot queue again"),
+            }
+            retry = true;
+        }
+    }
+
+    fn finish_or_retry(
+        &self,
+        completed: CompletedGet,
+        key: &[u8],
+        retry: bool,
+    ) -> io::Result<PreparedGet> {
         let state = &self.state;
         let CompletedGet {
             read,
@@ -1175,6 +1218,10 @@ impl CacheRuntime {
         let activity = state
             .activity_counters
             .then(|| state.metrics.activity_for_hash(hash));
+        let previous = ReadCandidate {
+            entry: read.desc.entry,
+            region_generation: read.desc.region_generation,
+        };
         let result = state.regions.finish_value_read(read, key);
         match result {
             Err(_) if !state.regions.is_healthy() => {
@@ -1182,7 +1229,7 @@ impl CacheRuntime {
                     RuntimeMetrics::increment(&state.metrics.io_failures);
                     RuntimeMetrics::increment(&activity.l2_misses);
                 }
-                Ok(None)
+                Ok(PreparedGet::Complete(None))
             }
             Ok(Some(value)) => {
                 let promoted =
@@ -1203,13 +1250,19 @@ impl CacheRuntime {
                     RuntimeMetrics::increment(&activity.l2_hits);
                     RuntimeMetrics::add(&activity.served_bytes, read.value().len());
                 }
-                Ok(Some(read))
+                Ok(PreparedGet::Complete(Some(read)))
+            }
+            // Only a rejected candidate from a recycled Region can justify a
+            // second physical read. Its buffer has been released. Use a fresh
+            // mapping without restarting the admission timeout or L1 metrics.
+            Ok(None) if !retry && state.regions.should_retry_read(previous) => {
+                self.prepare_l2(hash, read_token, true)
             }
             Ok(None) => {
                 if let Some(activity) = activity {
                     RuntimeMetrics::increment(&activity.l2_misses);
                 }
-                Ok(None)
+                Ok(PreparedGet::Complete(None))
             }
             Err(error) if is_read_pressure(&error) => {
                 if !state.read_wait_timeout.is_zero() {
@@ -1220,7 +1273,7 @@ impl CacheRuntime {
                     RuntimeMetrics::increment(&activity.l2_misses);
                     RuntimeMetrics::increment(&activity.l2_read_busy_misses);
                 }
-                Ok(None)
+                Ok(PreparedGet::Complete(None))
             }
             Err(error) => {
                 if state.activity_counters {
@@ -1231,8 +1284,7 @@ impl CacheRuntime {
         }
     }
 
-    /// Completes and publishes every record admitted before this call. This is
-    /// an I/O completion barrier, not a fdatasync durability boundary.
+    /// Waits for accepted writes and index publication without syncing the data file.
     #[cfg(test)]
     pub fn drain(&self) -> io::Result<()> {
         let state = &self.state;
@@ -1288,7 +1340,7 @@ impl CacheRuntime {
 
     /// Fences admission, drains all workers, and shuts down the I/O engine.
     /// Returns [`ShutdownDisposition::UnfencedWrite`] when the session must
-    /// retain flock for process lifetime because an issued write or flush
+    /// retain the data lock for process lifetime because an issued write or flush
     /// could not be fenced.
     pub fn shutdown(&self) -> io::Result<ShutdownDisposition> {
         self.start_close();
@@ -1430,13 +1482,7 @@ fn start_workers(
         data.geometry.region_size,
         &managed_memory,
     )?);
-    let memory = Arc::new(MemoryStore::new(
-        options.l1_capacity_bytes,
-        l1_entry_capacity,
-        options.l1_shards,
-        options.l1_eviction_policy,
-        options.stats.activity_counters,
-    )?);
+    let memory = Arc::new(MemoryStore::for_runtime(options, l1_entry_capacity)?);
     let mut reclaim_buffers = Vec::new();
     reclaim_buffers
         .try_reserve_exact(reclaim_worker_count)
@@ -1785,7 +1831,8 @@ fn reclaim_worker_result(
             // Keep one completion boundary per source Region while each
             // reclaimer rotates through a disjoint subset of append shards.
             let reinsert_shard = reinsert_shards.take();
-            let preserve_hot = state.regions.reclaim_can_reinsert()?
+            let budget = state.regions.reinsert_budget()?;
+            let preserve_hot = budget != ReinsertBudget::Disabled
                 && !state
                     .fill_control
                     .as_ref()
@@ -1798,7 +1845,11 @@ fn reclaim_worker_result(
             let stats = state.regions.scan_reclaim(
                 receipt,
                 bytes,
-                reinsert_operation.is_some(),
+                if reinsert_operation.is_some() {
+                    budget
+                } else {
+                    ReinsertBudget::Disabled
+                },
                 |record| {
                     Ok(matches!(
                         state
@@ -2233,6 +2284,7 @@ mod tests {
     use crate::config::runtime::ReadAdmission;
     use crate::fixtures::TestDirectory;
     use crate::fixtures::TestFile;
+    use crate::fixtures::eventually_admitted;
     use crate::fixtures::test_data_superblock;
     use crate::io::engine::IoEngine;
     use crate::io::file::DIRECT_IO_ALIGNMENT;
@@ -2347,6 +2399,59 @@ mod tests {
         let store =
             CacheSession::for_test_with_options(directory.paths.clone(), data, 8, options).unwrap();
         (store, directory)
+    }
+
+    #[tokio::test]
+    async fn recycled_region_retry_cannot_queue_for_a_second_read_slot() {
+        let (mut store, _directory) = runtime_store(
+            8192,
+            RuntimeOptions {
+                append_shards: 1,
+                l1_capacity_bytes: 0,
+                io_engine: IoEngineOptions::Posix(PosixIoOptions {
+                    read_workers: 1,
+                    ..PosixIoOptions::default()
+                }),
+                read_admission: ReadAdmission::Wait {
+                    timeout: Duration::from_secs(5),
+                    max_waiters: Some(1),
+                },
+                stats: StatsOptions {
+                    activity_counters: true,
+                    ..Default::default()
+                },
+                ..RuntimeOptions::high_hit_rate()
+            },
+        );
+        let runtime = store.runtime().unwrap();
+        let key = b"recycled";
+        let fill = |version| {
+            eventually_admitted(|| runtime.put_l2(key, &[version; 6000]));
+            runtime.drain().unwrap();
+        };
+        fill(0);
+        let held = runtime.reserve_read_slot_for_test();
+        let PreparedGet::Waiting(waiting) = runtime.prepare_get(key, None).unwrap() else {
+            panic!("the first read must queue for the only slot");
+        };
+        drop(held);
+        let reserved = waiting.reserve_async(&Handle::current()).await.unwrap();
+
+        // Reuse the candidate's Region before submitting the reserved read.
+        for version in 1..=6 {
+            fill(version);
+        }
+        let completed = runtime
+            .submit_reserved_get(reserved)
+            .unwrap()
+            .unwrap()
+            .wait();
+        let held = runtime.reserve_read_slot_for_test();
+        let result = runtime.finish_or_retry(completed, key, false);
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+        assert_eq!(runtime.snapshot().l2_read_overloads, 1);
+        drop(held);
+        store.close_fast().unwrap();
     }
 
     #[test]

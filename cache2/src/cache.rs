@@ -350,8 +350,12 @@ impl Cache {
 
     /// Looks up a value in L1 and then L2.
     ///
-    /// An L2 candidate performs at most one bounded, locally validated record
-    /// read. By default, memory or I/O pressure is a miss. With read waiting
+    /// By default, L2 performs at most one record read. With
+    /// [`CachePolicy::HighHitRate`](crate::CachePolicy::HighHitRate), a
+    /// rejected candidate from a recycled Region can trigger one more read
+    /// without queueing. Every candidate must pass validation.
+    ///
+    /// By default, memory or I/O pressure is a miss. With read waiting
     /// enabled, queue, memory, or timeout pressure is an overload error. A key
     /// longer than 4 KiB is also a miss.
     ///

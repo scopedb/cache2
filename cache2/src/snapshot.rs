@@ -154,7 +154,8 @@ pub struct CacheSnapshot {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CacheIoSnapshot {
-    /// Read-engine and runtime read-file activity.
+    /// Foreground and reclaim reads combined. Use [`IoRole`](crate::IoRole) in
+    /// the I/O latency rows to distinguish them when collection is enabled.
     pub read: CacheIoDirectionSnapshot,
     /// Write-engine and runtime write-file activity.
     pub write: CacheIoDirectionSnapshot,

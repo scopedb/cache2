@@ -18,7 +18,7 @@
 //! superblock describes an immutable cache/data identity and geometry. A small
 //! two-page state file is the sole authority for `EMPTY`, `RUNNING`, and
 //! `CLEAN`. This module performs no I/O; callers must write the returned page
-//! to the selected slot and provide the required `fdatasync` barrier.
+//! to the selected slot and sync the state file.
 
 use crate::checksum::crc32c;
 use crate::codec::get_u16;
@@ -806,7 +806,7 @@ pub struct StatePageWrite {
 pub struct RunningBarrierWrite {
     /// Write this page first, without an intervening sync.
     pub first: StatePageWrite,
-    /// Write this page second, then `fdatasync` the state file once.
+    /// Write this page second, then sync the state file once.
     pub second: StatePageWrite,
 }
 
@@ -827,7 +827,7 @@ pub enum PrepareStateError {
 ///
 /// With a blank state file, generation one is written to slot zero. This is a
 /// pure preparation step; publication still requires a full-page positioned
-/// write followed by `fdatasync` before the caller acts on the transition.
+/// write and a successful sync before the caller acts on the transition.
 pub fn prepare_next_state(
     current: Option<SelectedState>,
     state: SessionState,
@@ -865,7 +865,7 @@ pub fn prepare_next_state(
 /// A caller opening from `CLEAN` must not publish only one `RUNNING` page: if
 /// that page were later unreadable, latest-valid selection could fall back to
 /// the old `CLEAN` record after this session had mutated data. Write `first`,
-/// write `second`, and perform one `fdatasync` before admitting any operation.
+/// write `second`, and sync both pages before admitting any operation.
 /// A failed barrier must abort open.
 pub fn prepare_running_barrier(
     current: Option<SelectedState>,

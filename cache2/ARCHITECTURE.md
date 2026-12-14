@@ -2,19 +2,18 @@
 
 This is the design reference for request paths, resource bounds, and recovery invariants. For application integration, start with [Getting started](README.md), [Configuration](CONFIGURATION.md), and [Operating a cache](OPERATIONS.md).
 
-C² is a bounded, best-effort lookaside cache. Each L2 attempt uses one index lookup and one validation pass and may return a stale value.
+C² is a bounded, best-effort lookaside cache. A validated hit can still be stale.
 
 It is not an authoritative store. A miss, bypass, eviction, stale hit, rejected recovery image, or complete cache loss must leave the caller able to continue through its authoritative path.
 
 ## Design priorities
 
-When goals compete, C² keeps this order:
+1. Validate the complete key and record before returning an L2 hit.
+2. Bound cache-owned memory, queues, probes, retries, and eviction scans.
+3. Within those limits, weigh extra cache work against the cost of fetching from the source. Compare end-to-end latency and source traffic alongside cache throughput.
+4. Prefer newer values when the available sequence numbers make that cheap.
 
-1. Keep request-path work short, simple, and bounded.
-2. Preserve hit rate within fixed memory and work budgets.
-3. Prefer newer values when an already available sequence number makes that cheap.
-
-No request path grows a cache-owned allocation, queue, probe chain, retry loop, or eviction scan without a fixed bound. Saturation therefore degrades to L1 bypass, a cache miss, mutation overload, or a bounded index eviction rather than hidden waiting or unbounded work. The cache does not provide linearizable reads or make accepted writes durable; `close_warm` is the only operation that publishes recoverable state.
+The default combines `CachePolicy::LowLatency` with `ReadAdmission::Immediate`. `RuntimeOptions::high_hit_rate()` selects `CachePolicy::HighHitRate` and a short read queue. The policy and read admission can be configured independently. Neither mode guarantees the newest value or crash durability. Only `close_warm` publishes recoverable state.
 
 ## Topology
 
@@ -60,7 +59,7 @@ Each accepted mutation receives a logical sequence number. L1 uses that number t
 
 The compact L2 index deliberately stores no sequence number or full key. A delayed write publication may replace a newer mapping, and a delayed publication may make a deleted key visible again. Reclaim changes a mapping only while it still names the exact source Region address, so a foreground put or delete that has already changed the mapping wins. These rules improve freshness cheaply but do not establish a newest-value guarantee.
 
-`put` and `put_l2` success means that bounded staging accepted the mutation. `drain` waits for accepted Region writes and index publication, but it is an I/O completion barrier rather than a durability or recovery boundary. Every value returned by `get` has passed full-key and record validation even when it is stale.
+`put` and `put_l2` success means that bounded staging accepted the mutation. `drain` waits for accepted Region writes and index publication, but it is an I/O completion barrier rather than a durability or recovery boundary. Every hit matches the full key. L2 also validates the record before returning or promoting it.
 
 ## Storage layout
 
@@ -68,7 +67,7 @@ The compact L2 index deliberately stores no sequence number or full key. A delay
 
 L1 is process-local and always starts empty. It is split into independently locked shards so each operation touches one short critical section. Lookups use a small try-lock retry budget and then continue to L2 on contention. Admission, promotion, and cleanup also use bounded try-lock work; contention bypasses L1 instead of delaying the foreground operation.
 
-Entry slots, directories, free lists, and eviction metadata are allocated at open. Retained key/value bytes plus a fixed ownership charge consume a fixed byte capacity, while the fixed metadata is charged separately to the managed memory budget. A complete charged entry above 256 KiB bypasses L1 so a large Region record cannot dominate a shard lock or require a large in-lock copy. Same-hash chains, compare-exchange attempts, victim scans, and the number of victims per admission all have small fixed limits. If those limits cannot produce a slot and enough bytes, the candidate continues through Region without an L1 copy.
+Entry slots, directories, free lists, and eviction metadata are allocated at open. Retained key/value bytes plus a fixed ownership charge consume a fixed byte capacity, while the fixed metadata is charged separately to the managed memory budget. The default entry charge limit is 256 KiB. With `CachePolicy::HighHitRate`, the limit scales to one sixteenth of the average shard budget, clamped to 256 KiB through 1 MiB. The shard budget still applies. Contended lookups get up to eight lock attempts instead of four. Same-hash chains, compare-exchange attempts, victim scans, and the number of victims per admission all have small fixed limits. If those limits cannot produce a slot and enough bytes, the candidate continues through Region without an L1 copy.
 
 The eviction policies share those bounds but spend metadata differently:
 
@@ -83,9 +82,9 @@ Evicted values may remain alive while a caller owns them. Admission never waits 
 
 L2 uses a fixed index sized by default at roughly two slots per expected live key. The resulting nominal load target leaves room for bounded placement without making the index dynamically grow. Each stable slot is eight bytes: a 14-bit fingerprint, two-bit candidate displacement, Region and offset, and a record-size class. The size class is an upper bound that permits one bounded record read; the record supplies the exact envelope, full key, and sequence number after I/O.
 
-Each hash has four deterministic candidates in one canonical partition. An upsert replaces a matching fingerprint candidate, uses an empty candidate, or performs at most two relocation hops. If all bounded placements fail, it replaces one deterministic candidate and records an overflow eviction. The index never resizes, follows an unbounded cuckoo path, or adds an overflow chain. Saturation can reduce hit rate, but it cannot make mutation latency grow with index occupancy.
+Each hash has four deterministic candidates in one canonical partition. An upsert replaces a matching fingerprint candidate, uses an empty candidate, or searches for an empty slot within two relocation hops by default and three with `CachePolicy::HighHitRate`. The search tries shorter paths first and moves occupants only after finding an empty slot. If all bounded placements fail, it replaces one deterministic candidate and records an overflow eviction. The index never resizes, follows an unbounded cuckoo path, or adds an overflow chain. Saturation can reduce hit rate, but it cannot make mutation latency grow with index occupancy.
 
-Lookups take one partition try-read guard and inspect at most the four candidates. Partition contention, a page currently being validated, or an absent fingerprint returns a miss before read-buffer allocation. A fingerprint match is only a read candidate: Region generation, hash, full key, lengths, and checksums remain the correctness authority.
+Each probe of a partition checks at most four candidates under a try-read guard. With `CachePolicy::HighHitRate`, a busy partition or a page under validation allows three extra attempts. An absent fingerprint ends the lookup immediately. A fingerprint match is only a read candidate: Region generation, hash, full key, lengths, and checksums remain the correctness authority.
 
 The index image stores 504 slots plus a checksummed header in each 4 KiB page, or about 8.13 bytes per slot. Two volatile heat bits add 0.25 bytes per slot. A 4 TiB cache averaging 16 KiB per entry therefore uses about 4.06 GiB for its 536,870,912-slot index image and 128 MiB for heat. Larger indexes are accepted whenever their complete mapping and recovery layout is representable and fits within the managed-memory budget.
 
@@ -111,14 +110,16 @@ Full staging or lock contention returns structured `ErrorKind::Overloaded`. Ever
 ### `get`
 
 1. Probe one L1 shard under a short critical section.
-2. On miss, try one L2 index partition. Contention or an absent candidate returns a miss before buffer allocation.
+2. On miss, probe the key's L2 partition. Stop before buffer allocation if the probe budget runs out or no candidate matches.
 3. Build one Region-bounded read descriptor from the candidate.
 4. Reserve read execution. By default, unavailable capacity is a miss. `ReadAdmission::Wait` bounds queued reads by `max_waiters` and a positive timeout; wait capacity is independent of execution capacity and defaults to the aggregate read-pool depth. A queued request retains the descriptor and acquires the data buffer after admission.
 5. Allocate one managed, alignment-rounded buffer and submit one record read.
 6. Validate the descriptor address, Region generation, size class, hash, full key, lengths, sequence structure, and checksums.
 7. Attempt bounded L1 promotion. Otherwise, return a Region-backed value that owns the read allocation until dropped.
 
-With read waiting enabled, a full wait queue, unavailable buffer, or expired deadline is an explicit overload. Each request uses one index lookup and one record read, so a concurrently superseded valid record may be returned.
+If validation rejects a candidate and the source Region's generation has changed, `CachePolicy::HighHitRate` allows one fresh L2 lookup and at most one more physical read. The first buffer is released before retrying. The second attempt must acquire execution capacity immediately. An unchanged generation, an I/O error, or a valid stale hit never triggers this retry. Both attempts count as one logical get.
+
+With read waiting enabled, a full queue, unavailable buffer, expired deadline, or unavailable retry slot returns explicit overload.
 
 ### `delete`
 
@@ -128,9 +129,9 @@ Delete allocates a sequence number, performs one bounded in-memory index removal
 
 When free capacity is low, a reclaim worker takes the oldest sealed Region, reads its used prefix sequentially, and walks the self-sized records. A mapping is changed only if the index still points at that exact Region address.
 
-The first L2 candidate access sets `seen`; a later access sets `hot`. Reclaim clears these volatile bits. Cold current mappings are removed. Hot current records may be rewritten through an existing append shard while preserving their logical sequence number. Payload validation produces a borrowed payload and checksum that staging reuses without scanning the payload again; the replacement header receives its own checksum.
+The first L2 candidate access sets `seen` and a later access sets `hot`. Under `CachePolicy::HighHitRate`, these bits follow the same mapping during index relocation. New mappings start cold. Reclaim clears both bits and removes cold current mappings. Hot current records may be rewritten through an existing append shard while preserving their logical sequence number. Staging reuses the validated payload checksum and computes a new header checksum.
 
-Reinsertion is capped at roughly one eighth of the reclaimed bytes and rotates successive source Regions across append shards. An empty Free queue disables reinsertion for that reclaim pass so foreground write capacity is restored first. Staging pressure stops further reinsertion from that source Region; the byte budget is checked per record. Once reinsertion stops, records within the byte budget skip payload checksums but retain header validation and address-conditional removal. Payloads exceeding the budget are still validated so the budget-skipped count includes only valid records.
+Successive source Regions rotate across append shards. An empty Free queue disables reinsertion. The byte limit is one eighth of the used prefix, raised to one quarter with `CachePolicy::HighHitRate` when the Free queue holds at least two Regions and at least half as many Regions as there are append shards. Both limits reserve one alignment block for padding. Staging pressure stops further reinsertion from that source Region; the byte budget is checked per record. Once reinsertion stops, records within the byte budget skip payload checksums but retain header validation and address-conditional removal. Payloads exceeding the budget are still validated so the budget-skipped count includes only valid records.
 
 The source Region stays pinned until accepted replacement writes finish. Conditional index replacement lets a newer foreground put or delete win over a delayed reinsert. Only then is the Region returned to the free FIFO. Reclaim uses background I/O lanes and bounded single-pass work. `RuntimeOptions::reclaim_io_timeout` bounds each reclaim read from I/O admission through completion, defaulting to five seconds; foreground I/O deadlines are independent. Expiration enters reversible background I/O recovery. Long recovery can exhaust free capacity, but close interrupts recovery before draining workers.
 
@@ -211,12 +212,12 @@ After shutdown and any snapshot work, the session releases each partition's shar
 1. Atomically stop public admission, permanently fence mutation admission, finish accepted mutations and their submitted writes, stop the bounded I/O engines and workers, and require a healthy, fully quiescent mutation runtime.
 2. Freeze the index and Region metadata as one authority.
 3. Sync completed Region data.
-4. Write a new header, complete index, and Region metadata to a temporary image; sync it, atomically rename it over the image path, and sync the parent directory.
+4. Write the header, complete index, and Region metadata to a temporary image and sync it. Unix uses atomic rename followed by a parent directory sync. Windows installs the image with a write-through replacement.
 5. Write and sync a new `CLEAN` state that binds the exact data and installed image. `CLEAN` is always the final publication.
 
 `drain` covers only the completion part of step 1. It neither syncs Region data nor writes an image or `CLEAN` state.
 
-If writing or syncing CLEAN fails, the session attempts to remove the installed image and sync the directory under the same locks. The original publication error takes precedence. A failed cleanup or an error releasing ownership after publication can still leave a valid image.
+If writing or syncing `CLEAN` fails, the session attempts to remove the installed image while it still holds both locks. Unix also syncs the directory. The original publication error takes precedence. A failed cleanup or an error releasing ownership after publication can still leave a valid image.
 
 Restart behavior depends on the last state visible on disk.
 
@@ -230,7 +231,7 @@ Restart behavior depends on the last state visible on disk.
 
 There is no in-place repair or Region scan after rejected recovery. Cache data is disposable, so cold fallback is safer and keeps startup work bounded.
 
-Stale data, overload, and cache loss are valid outcomes. Every returned value passes address, key, and checksum validation. Structural or device faults move the cache to miss-only when reads can fail open safely; mutations still report errors. Public failures carry an `ErrorKind`, `ErrorOperation`, and the original `std::io::Error`; the complete policy is documented in [Error handling](ERRORS.md).
+Stale data, overload, and cache loss are valid outcomes. L1 compares the full key. L2 validates the address, full key and record checksum. Structural or device faults move the cache to miss-only when reads can fail open safely; mutations still report errors. Public failures carry an `ErrorKind`, `ErrorOperation`, and the original `std::io::Error`; the complete policy is documented in [Error handling](ERRORS.md).
 
 ### Background I/O timeout recovery
 
