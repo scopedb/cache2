@@ -15,6 +15,7 @@
 //! Path operations used to open cache files and atomically install recovery images.
 
 use std::fs;
+#[cfg(not(windows))]
 use std::fs::File;
 use std::io;
 use std::path::Path;
@@ -64,7 +65,17 @@ impl FileSystem for OsFileSystem {
     }
 
     fn sync_parent(&self, path: &Path) -> io::Result<()> {
-        File::open(parent_directory(path))?.sync_all()
+        #[cfg(not(windows))]
+        {
+            File::open(parent_directory(path))?.sync_all()
+        }
+        #[cfg(windows)]
+        {
+            // Windows has no user-space directory fsync; NTFS journals rename
+            // metadata in the volume log.
+            let _ = path;
+            Ok(())
+        }
     }
 }
 

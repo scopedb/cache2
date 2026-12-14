@@ -27,7 +27,7 @@ use crate::io::engine::EngineState;
 use crate::io::engine::IoEngine;
 use crate::io::engine::IoOperation;
 use crate::io::engine::lock_unpoisoned;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::io::file::DataFileHandles;
 use crate::io::file::FileIoStatsHandle;
 use crate::io::file::PositionedIo;
@@ -35,7 +35,7 @@ use crate::io::file::read_exact_at_uninit_with_progress;
 use crate::io::file::write_all_at_with_progress;
 use crate::managed_memory::CACHE_THREAD_STACK_BYTES;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn start(
     handles: DataFileHandles,
     workers: usize,

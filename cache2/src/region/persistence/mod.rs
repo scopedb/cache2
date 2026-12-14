@@ -197,7 +197,7 @@ impl<F: FileSystem> RegionPersistence<F> {
             path:% = self.paths.data.display(),
             image_path:% = self.paths.image.display(),
             reason,
-            index_backing = "file_private_mmap",
+            index_backing = warm_index_backing_name(),
             index_slots,
             index_mapping_bytes,
             error:% = error;
@@ -694,6 +694,7 @@ impl<F: FileSystem> RegionPersistence<F> {
                 region_table_offset,
             )?;
             image.sync(SyncPoint::RecoveryImage, SyncMode::Data)?;
+            drop(image);
             health.require_healthy()?;
             self.file_system.rename(&temporary, &self.paths.image)?;
             self.file_system.sync_parent(&self.paths.image)?;
@@ -983,6 +984,17 @@ const fn anonymous_index_backing_name() -> &'static str {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         "anonymous_mmap"
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        "heap"
+    }
+}
+
+const fn warm_index_backing_name() -> &'static str {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        "file_private_mmap"
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {

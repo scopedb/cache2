@@ -14,7 +14,7 @@ cache2 = "0.6"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 ```
 
-Start with the [integration example](cache2/README.md#quick-start) or the [crate documentation](https://docs.rs/cache2). Both cover opening a cache, filling and reading values, and shutting down. C² requires Rust 1.98.0 and supports 64-bit Linux and macOS; buffered POSIX I/O is the default, with Linux Direct I/O and experimental io_uring available explicitly.
+Start with the [integration example](cache2/README.md#quick-start) or the [crate documentation](https://docs.rs/cache2). Both cover opening a cache, filling and reading values, and shutting down. C² requires Rust 1.98.0 and supports 64-bit Linux, macOS, and Windows; buffered positioned I/O is the default, with Linux Direct I/O and experimental io_uring available explicitly.
 
 ## Documentation
 

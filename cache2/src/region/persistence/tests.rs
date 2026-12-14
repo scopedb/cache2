@@ -12,10 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(unix)]
 use std::env;
 use std::fs;
-#[cfg(unix)]
-use std::os::unix::fs::FileExt;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 #[cfg(unix)]
@@ -46,12 +45,16 @@ use crate::fixtures::eventually_admitted;
 use crate::io::background::BackgroundIoAttempt;
 use crate::io::background::IoRecovery;
 use crate::io::engine::IoEngine;
+#[cfg(unix)]
 use crate::io::file::MAX_INTERRUPTED_RETRIES;
+use crate::io::file::read_exact_file_at;
 use crate::io::file::testing::FaultAction;
 use crate::io::file::testing::FaultEvent;
 use crate::io::file::testing::FaultFile;
 use crate::io::file::testing::FaultHandle;
+#[cfg(unix)]
 use crate::io::file::testing::kill_process;
+use crate::io::file::write_all_file_at;
 use crate::managed_memory::ManagedMemory;
 use crate::managed_memory::ManagedMemoryLimits;
 use crate::region::RegionRotation;
@@ -1508,16 +1511,16 @@ fn dirty_cold_start_discards_stale_region_bytes_without_scanning() {
         .write(true)
         .open(&directory.paths.data)
         .unwrap();
-    file.write_all_at(b"stale-record", stale_offset).unwrap();
+    write_all_file_at(&file, b"stale-record", stale_offset).unwrap();
     file.sync_data().unwrap();
+    drop(file);
 
     let mut cold = CacheSession::for_test(directory.paths.clone(), data, index_slots).unwrap();
     assert_eq!(cold.startup(), StartupMode::Cold);
     let mut observed = [0xff_u8; 12];
-    File::open(&directory.paths.data)
-        .unwrap()
-        .read_exact_at(&mut observed, stale_offset)
-        .unwrap();
+    let inspect = File::open(&directory.paths.data).unwrap();
+    read_exact_file_at(&inspect, &mut observed, stale_offset).unwrap();
+    drop(inspect);
     assert_eq!(observed, [0; 12]);
     cold.close_fast().unwrap();
 }
@@ -1598,14 +1601,13 @@ fn corrupt_region_metadata_rejects_the_complete_clean_image() {
         .open(&directory.paths.image)
         .unwrap();
     let mut page = [0_u8; RECOVERY_PAGE_SIZE];
-    image.read_exact_at(&mut page, 0).unwrap();
+    read_exact_file_at(&image, &mut page, 0).unwrap();
     let RecoveryImageHeaderProbe::Valid(header) = RecoveryImageHeader::probe(&page) else {
         panic!("warm recovery image header must be valid");
     };
-    image
-        .write_all_at(&[0x5a], header.region_table_offset + 100)
-        .unwrap();
+    write_all_file_at(&image, &[0x5a], header.region_table_offset + 100).unwrap();
     image.sync_data().unwrap();
+    drop(image);
 
     let mut rejected = CacheSession::for_test(directory.paths.clone(), data, index_slots).unwrap();
     assert_eq!(rejected.startup(), StartupMode::Cold);
@@ -1626,13 +1628,14 @@ fn one_corrupt_lazy_index_page_rejects_all_pages() {
         .write(true)
         .open(&directory.paths.image)
         .unwrap();
-    image
-        .write_all_at(
-            &[0x5a],
-            RECOVERY_IMAGE_INDEX_OFFSET + RECOVERY_PAGE_SIZE as u64 + 100,
-        )
-        .unwrap();
+    write_all_file_at(
+        &image,
+        &[0x5a],
+        RECOVERY_IMAGE_INDEX_OFFSET + RECOVERY_PAGE_SIZE as u64 + 100,
+    )
+    .unwrap();
     image.sync_data().unwrap();
+    drop(image);
 
     let mut recovered = CacheSession::for_test(directory.paths.clone(), data, index_slots).unwrap();
     assert_eq!(recovered.startup(), StartupMode::Warm);

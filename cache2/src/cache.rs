@@ -581,7 +581,7 @@ fn startup_name(startup: StartupMode) -> &'static str {
 fn index_backing_name(startup: StartupMode) -> &'static str {
     match startup {
         StartupMode::Cold => anonymous_index_backing_name(),
-        StartupMode::Warm => "file_private_mmap",
+        StartupMode::Warm => warm_index_backing_name(),
     }
 }
 
@@ -589,6 +589,17 @@ const fn anonymous_index_backing_name() -> &'static str {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         "anonymous_mmap"
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        "heap"
+    }
+}
+
+const fn warm_index_backing_name() -> &'static str {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        "file_private_mmap"
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {

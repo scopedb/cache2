@@ -232,7 +232,21 @@ impl CommandTest {
             "--",
             "--ignored",
         ]);
-        command_run("python3", ["-B", "scripts/test_compare_benchmarks.py"]);
+        command_run(
+            python_executable(),
+            ["-B", "scripts/test_compare_benchmarks.py"],
+        );
+    }
+}
+
+const fn python_executable() -> &'static str {
+    #[cfg(windows)]
+    {
+        "python"
+    }
+    #[cfg(not(windows))]
+    {
+        "python3"
     }
 }
 

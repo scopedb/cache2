@@ -94,6 +94,7 @@ dependencies = [
  "log",
  "quickcheck",
  "tokio",
+ "windows-sys",
 ]
 
 [[package]]

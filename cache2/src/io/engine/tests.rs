@@ -603,7 +603,7 @@ async fn async_read_deadline_keeps_other_slots_available() {
     engine.shutdown().unwrap();
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn posix_engine_routes_only_aligned_record_io_to_direct() {
     let buffered = TestFile::new("io-engine");
@@ -753,7 +753,7 @@ fn engine_request_capacity_is_hard_bounded() {
     ));
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn configured_posix_engine_shares_its_worker_capacity() {
     let file = TestFile::new("io-engine");

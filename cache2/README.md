@@ -60,7 +60,7 @@ async fn main() -> Result<(), Error> {
 
 ## Platform support
 
-C² requires Rust 1.98.0 and supports 64-bit Linux and macOS. Buffered POSIX I/O is the default. Direct I/O is Linux-only; the optional `io-uring` feature makes the experimental backend available on supported Linux architectures, but selecting it also requires `IoEngineOptions::IoUring`. See [I/O engine and mode](CONFIGURATION.md#io-engine-and-mode) for configuration and platform requirements. Windows is not supported.
+C² requires Rust 1.98.0 and supports 64-bit Linux, macOS, and Windows. Buffered positioned I/O is the default (`IoEngineOptions::Posix`). Direct I/O is Linux-only; the optional `io-uring` feature makes the experimental backend available on supported Linux architectures, but selecting it also requires `IoEngineOptions::IoUring`. On Windows, cold and warm index storage are heap-backed. See [I/O engine and mode](CONFIGURATION.md#io-engine-and-mode) for configuration and platform requirements.
 
 ## Next steps
 

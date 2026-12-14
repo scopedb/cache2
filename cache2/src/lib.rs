@@ -138,11 +138,12 @@
 //!
 //! # Platforms and optional features
 //!
-//! C² supports 64-bit Linux and macOS with buffered POSIX I/O by default.
-//! [`IoMode::Direct`] is Linux-only. The `io-uring` feature enables the
-//! experimental [`IoEngineOptions::IoUring`] backend on supported Linux
+//! C² supports 64-bit Linux, macOS, and Windows with buffered positioned I/O
+//! by default. [`IoMode::Direct`] is Linux-only. The `io-uring` feature enables
+//! the experimental [`IoEngineOptions::IoUring`] backend on supported Linux
 //! architectures; enabling the feature alone does not select that backend.
-//! Configure it through [`IoUringOptions`].
+//! Configure it through [`IoUringOptions`]. On Windows, cold and warm index
+//! storage are heap-backed.
 
 #[cfg(feature = "benchmarking")]
 #[doc(hidden)]

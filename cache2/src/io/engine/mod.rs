@@ -62,10 +62,10 @@ use asyncband::semaphore::Semaphore;
 use tokio::runtime::Handle;
 
 use crate::IoOutcome;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::config::runtime::IoEngineConfig;
 #[cfg(all(
-    unix,
+    any(unix, windows),
     not(all(
         feature = "io-uring",
         target_os = "linux",
@@ -80,7 +80,7 @@ use crate::config::runtime::IoEngineConfig;
 ))]
 use crate::config::runtime::io_uring_unavailability;
 use crate::io::background::BackgroundIoAttempt;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::io::file::DataFileHandles;
 use crate::io::file::FileIoStats;
 use crate::io::file::FileIoStatsHandle;
@@ -1803,7 +1803,7 @@ impl Drop for IoEngine {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn build_file_engine(
     handles: DataFileHandles,
     config: IoEngineConfig,

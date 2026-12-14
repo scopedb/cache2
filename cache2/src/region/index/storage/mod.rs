@@ -44,6 +44,8 @@ use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 
 use crate::codec::put_u32;
+#[cfg(target_os = "windows")]
+use crate::io::file::read_exact_file_at;
 use crate::region::index::packed::INDEX_CANDIDATES;
 use crate::region::index::packed::IndexEntry;
 use crate::region::index::packed::MAX_INDEX_PARTITIONS;
@@ -1459,7 +1461,14 @@ impl Backing {
         {
             Ok(Self::Mapping(Mapping::file_private(file, length)?))
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(target_os = "windows")]
+        {
+            let mut bytes = try_vec(length, "warm index image")?;
+            bytes.resize(length, 0);
+            read_exact_file_at(file, &mut bytes, 0)?;
+            Ok(Self::Heap(bytes.into_boxed_slice()))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             let _ = (file, length);
             Err(IndexStorageError::Io(io::Error::new(
