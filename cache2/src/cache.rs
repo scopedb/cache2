@@ -21,6 +21,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::ops::Deref;
+use std::path;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process;
@@ -155,7 +156,8 @@ impl Cache {
     /// Opens a configured cache using the current Tokio runtime at first poll.
     ///
     /// The runtime must have time enabled and outlive the cache. File setup and
-    /// recovery run on its blocking pool.
+    /// recovery run on its blocking pool. Relative paths are resolved at first
+    /// poll and stay bound to that directory until close.
     ///
     /// # Errors
     ///
@@ -176,7 +178,8 @@ impl Cache {
     ///
     /// Usable from callers without an active runtime. The selected runtime must
     /// have time enabled and outlive the cache. Each open independently locks
-    /// files and acquires resources.
+    /// files and acquires resources. Relative paths are resolved at first poll
+    /// and stay bound to that directory until close.
     ///
     /// # Errors
     ///
@@ -186,7 +189,7 @@ impl Cache {
         config: CacheConfig,
         tokio_handle: Handle,
     ) -> Result<Self, Error> {
-        let path = path.as_ref().to_path_buf();
+        let path = path::absolute(path).map_err(|error| from_io(ErrorOperation::Open, error))?;
         let cache_handle = tokio_handle.clone();
         let started = Instant::now();
         let result = tokio_handle
