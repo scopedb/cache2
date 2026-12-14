@@ -40,8 +40,12 @@ use crate::region::RegionStore;
 use crate::region::empty_partition_metadata;
 use crate::region::guarded_index_result;
 use crate::region::index::packed::MAX_INDEX_PARTITIONS;
+use crate::region::index::storage::ANONYMOUS_INDEX_BACKING_NAME;
+use crate::region::index::storage::INDEX_COPY_ON_WRITE;
 use crate::region::index::storage::IndexImageBinding;
 use crate::region::index::storage::PartitionedIndexStorage;
+use crate::region::index::storage::WARM_INDEX_BACKING_NAME;
+use crate::region::index::storage::WARM_INDEX_RECOVERY_FAILURE_REASON;
 use crate::region::index::storage::canonical_index_partition_ranges;
 use crate::region::index_storage_io_error;
 use crate::region::metadata_partition_stats;
@@ -197,11 +201,11 @@ impl<F: FileSystem> RegionPersistence<F> {
             path:% = self.paths.data.display(),
             image_path:% = self.paths.image.display(),
             reason,
-            index_backing = "file_private_mmap",
+            index_backing = WARM_INDEX_BACKING_NAME,
             index_slots,
             index_mapping_bytes,
             error:% = error;
-            "warm index mapping failed; cache recovery selected cold start"
+            "warm index recovery failed; cache recovery selected cold start"
         );
     }
 
@@ -503,7 +507,7 @@ impl<F: FileSystem> RegionPersistence<F> {
                     target: "cache2::recovery",
                     event = "cache_index_backing_failed",
                     path:% = self.paths.data.display(),
-                    index_backing = anonymous_index_backing_name(),
+                    index_backing = ANONYMOUS_INDEX_BACKING_NAME,
                     index_slots,
                     index_mapping_bytes,
                     error:% = error;
@@ -537,10 +541,14 @@ impl<F: FileSystem> RegionPersistence<F> {
         }
         let partition_stats = metadata_partition_stats(&image.metadata)?;
         let binding = index_image_binding(image.header);
-        let index_mapping_bytes = image
-            .header
-            .index_offset
-            .saturating_add(image.header.index_len);
+        let index_mapping_bytes = if INDEX_COPY_ON_WRITE {
+            image
+                .header
+                .index_offset
+                .saturating_add(image.header.index_len)
+        } else {
+            image.header.index_len
+        };
         let index = match PartitionedIndexStorage::map_private(
             &image.file,
             image.header.index_offset,
@@ -551,7 +559,7 @@ impl<F: FileSystem> RegionPersistence<F> {
             Ok(index) => index,
             Err(error) => {
                 self.log_cold_recovery_error(
-                    "index_private_mmap_failed",
+                    WARM_INDEX_RECOVERY_FAILURE_REASON,
                     index_slots,
                     index_mapping_bytes,
                     &error,
@@ -694,6 +702,7 @@ impl<F: FileSystem> RegionPersistence<F> {
                 region_table_offset,
             )?;
             image.sync(SyncPoint::RecoveryImage, SyncMode::Data)?;
+            drop(image);
             health.require_healthy()?;
             self.file_system.rename(&temporary, &self.paths.image)?;
             self.file_system.sync_parent(&self.paths.image)?;
@@ -778,6 +787,7 @@ where
                     format_empty_data(file, state, format_data)?;
                     return Ok((format_data, true));
                 }
+                file.verify_preallocated(data.geometry.data_file_len)?;
                 return Ok((data, false));
             }
             DataSuperblockProbe::Unsupported(_)
@@ -803,6 +813,9 @@ where
     let encoded = format_data
         .encode()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid data format"))?;
+    // Reject unsupported file attributes (such as NTFS compression or sparse
+    // flags) before truncating existing state or data extents.
+    file.verify_supported_attributes()?;
     state.set_len(0)?;
     state.sync(SyncPoint::StateReset, SyncMode::Data)?;
     file.set_len(0)?;
@@ -977,17 +990,6 @@ fn recovery_temporary_path(image: &Path) -> PathBuf {
     let mut path = image.as_os_str().to_os_string();
     path.push(".next");
     PathBuf::from(path)
-}
-
-const fn anonymous_index_backing_name() -> &'static str {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        "anonymous_mmap"
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        "heap"
-    }
 }
 
 struct PositionedIoWriter<'a, B: PositionedIo + ?Sized> {

@@ -49,6 +49,9 @@ use crate::config::storage::KEY_HASH_SEED;
 use crate::error::Error;
 use crate::error::ErrorOperation;
 use crate::error::from_io;
+use crate::region::index::storage::ANONYMOUS_INDEX_BACKING_NAME;
+use crate::region::index::storage::INDEX_COPY_ON_WRITE;
+use crate::region::index::storage::WARM_INDEX_BACKING_NAME;
 use crate::region::persistence::RegionPaths;
 use crate::region::recovery::DataSuperblock;
 use crate::region::recovery::PersistentId;
@@ -221,7 +224,7 @@ impl Cache {
                     startup = startup_name(startup),
                     index_backing = index_backing_name(startup),
                     index_validation = index_validation_name(startup),
-                    index_copy_on_write = matches!(startup, StartupMode::Warm),
+                    index_copy_on_write = matches!(startup, StartupMode::Warm) && INDEX_COPY_ON_WRITE,
                     capacity_bytes,
                     index_slots,
                     index_mapping_bytes = index_mapping_bytes(startup, index_bytes),
@@ -580,19 +583,8 @@ fn startup_name(startup: StartupMode) -> &'static str {
 
 fn index_backing_name(startup: StartupMode) -> &'static str {
     match startup {
-        StartupMode::Cold => anonymous_index_backing_name(),
-        StartupMode::Warm => "file_private_mmap",
-    }
-}
-
-const fn anonymous_index_backing_name() -> &'static str {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        "anonymous_mmap"
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        "heap"
+        StartupMode::Cold => ANONYMOUS_INDEX_BACKING_NAME,
+        StartupMode::Warm => WARM_INDEX_BACKING_NAME,
     }
 }
 
@@ -606,7 +598,10 @@ fn index_validation_name(startup: StartupMode) -> &'static str {
 fn index_mapping_bytes(startup: StartupMode, index_bytes: u64) -> u64 {
     match startup {
         StartupMode::Cold => index_bytes,
-        StartupMode::Warm => RECOVERY_IMAGE_INDEX_OFFSET.saturating_add(index_bytes),
+        StartupMode::Warm if INDEX_COPY_ON_WRITE => {
+            RECOVERY_IMAGE_INDEX_OFFSET.saturating_add(index_bytes)
+        }
+        StartupMode::Warm => index_bytes,
     }
 }
 

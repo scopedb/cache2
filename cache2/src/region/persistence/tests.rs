@@ -12,10 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(unix)]
 use std::env;
 use std::fs;
-#[cfg(unix)]
-use std::os::unix::fs::FileExt;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 #[cfg(unix)]
@@ -30,8 +29,14 @@ use std::time::Duration;
 
 use tokio::runtime::Builder;
 use tokio::runtime::Handle;
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::ERROR_INVALID_USER_BUFFER;
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::ERROR_NOT_ENOUGH_QUOTA;
 
 use super::*;
+use crate::ErrorKind;
+use crate::ErrorOperation;
 use crate::IoEngineOptions;
 use crate::StatsOptions;
 use crate::cache::runtime::CacheRead;
@@ -40,18 +45,25 @@ use crate::config::runtime::MAX_WRITE_FLUSH_THRESHOLD_BYTES;
 use crate::config::runtime::PosixIoOptions;
 use crate::config::runtime::ReadAdmission;
 use crate::config::runtime::RuntimeOptions;
+use crate::error::from_io;
 use crate::fixtures::TestDirectory;
 use crate::fixtures::assert_pending;
 use crate::fixtures::eventually_admitted;
 use crate::io::background::BackgroundIoAttempt;
 use crate::io::background::IoRecovery;
 use crate::io::engine::IoEngine;
+use crate::io::file::DataFileHandles;
+use crate::io::file::FileIdentity;
+#[cfg(unix)]
 use crate::io::file::MAX_INTERRUPTED_RETRIES;
+use crate::io::file::read_exact_file_at;
 use crate::io::file::testing::FaultAction;
 use crate::io::file::testing::FaultEvent;
 use crate::io::file::testing::FaultFile;
 use crate::io::file::testing::FaultHandle;
+#[cfg(unix)]
 use crate::io::file::testing::kill_process;
+use crate::io::file::write_all_file_at;
 use crate::managed_memory::ManagedMemory;
 use crate::managed_memory::ManagedMemoryLimits;
 use crate::region::RegionRotation;
@@ -1508,16 +1520,16 @@ fn dirty_cold_start_discards_stale_region_bytes_without_scanning() {
         .write(true)
         .open(&directory.paths.data)
         .unwrap();
-    file.write_all_at(b"stale-record", stale_offset).unwrap();
+    write_all_file_at(&file, b"stale-record", stale_offset).unwrap();
     file.sync_data().unwrap();
+    drop(file);
 
     let mut cold = CacheSession::for_test(directory.paths.clone(), data, index_slots).unwrap();
     assert_eq!(cold.startup(), StartupMode::Cold);
     let mut observed = [0xff_u8; 12];
-    File::open(&directory.paths.data)
-        .unwrap()
-        .read_exact_at(&mut observed, stale_offset)
-        .unwrap();
+    let inspect = File::open(&directory.paths.data).unwrap();
+    read_exact_file_at(&inspect, &mut observed, stale_offset).unwrap();
+    drop(inspect);
     assert_eq!(observed, [0; 12]);
     cold.close_fast().unwrap();
 }
@@ -1598,14 +1610,13 @@ fn corrupt_region_metadata_rejects_the_complete_clean_image() {
         .open(&directory.paths.image)
         .unwrap();
     let mut page = [0_u8; RECOVERY_PAGE_SIZE];
-    image.read_exact_at(&mut page, 0).unwrap();
+    read_exact_file_at(&image, &mut page, 0).unwrap();
     let RecoveryImageHeaderProbe::Valid(header) = RecoveryImageHeader::probe(&page) else {
         panic!("warm recovery image header must be valid");
     };
-    image
-        .write_all_at(&[0x5a], header.region_table_offset + 100)
-        .unwrap();
+    write_all_file_at(&image, &[0x5a], header.region_table_offset + 100).unwrap();
     image.sync_data().unwrap();
+    drop(image);
 
     let mut rejected = CacheSession::for_test(directory.paths.clone(), data, index_slots).unwrap();
     assert_eq!(rejected.startup(), StartupMode::Cold);
@@ -1626,13 +1637,14 @@ fn one_corrupt_lazy_index_page_rejects_all_pages() {
         .write(true)
         .open(&directory.paths.image)
         .unwrap();
-    image
-        .write_all_at(
-            &[0x5a],
-            RECOVERY_IMAGE_INDEX_OFFSET + RECOVERY_PAGE_SIZE as u64 + 100,
-        )
-        .unwrap();
+    write_all_file_at(
+        &image,
+        &[0x5a],
+        RECOVERY_IMAGE_INDEX_OFFSET + RECOVERY_PAGE_SIZE as u64 + 100,
+    )
+    .unwrap();
     image.sync_data().unwrap();
+    drop(image);
 
     let mut recovered = CacheSession::for_test(directory.paths.clone(), data, index_slots).unwrap();
     assert_eq!(recovered.startup(), StartupMode::Warm);
@@ -1903,4 +1915,131 @@ fn state_sidecar_lock_prevents_cross_data_file_races() {
     let opened = CacheSession::for_test(conflicting_files, data, index_slots);
     assert!(opened.is_err());
     first.close_fast().unwrap();
+}
+
+#[test]
+fn read_pressure_completion_preserves_region_health() {
+    let (_, regions, _) = foreground_stage_fixture();
+    let location = PackedLocation::new(0, 0, 64).unwrap();
+    let entry = IndexEntry { location };
+    let make_completion = |error: io::Error| ReadCompletion {
+        desc: ReadDesc {
+            hash: 0x1234,
+            entry,
+            region_generation: 1,
+            absolute: 4096,
+            read_len: 4096,
+            record_range: 0..64,
+        },
+        result: Err(error),
+    };
+
+    #[cfg(not(windows))]
+    let pressure_errors = vec![io::Error::new(io::ErrorKind::OutOfMemory, "oom")];
+    #[cfg(windows)]
+    let pressure_errors = vec![
+        io::Error::new(io::ErrorKind::OutOfMemory, "oom"),
+        io::Error::from_raw_os_error(ERROR_NOT_ENOUGH_QUOTA as i32),
+        io::Error::from_raw_os_error(ERROR_INVALID_USER_BUFFER as i32),
+    ];
+
+    for error in pressure_errors {
+        let raw_code = error.raw_os_error();
+        let Err(returned) = regions.finish_value_read(make_completion(error), b"key") else {
+            panic!("read pressure completion must return error");
+        };
+        assert_eq!(returned.raw_os_error(), raw_code);
+        assert!(regions.health.require_healthy().is_ok());
+        let classified = from_io(ErrorOperation::Get, returned);
+        assert_eq!(classified.kind(), ErrorKind::Overloaded);
+        assert_eq!(classified.raw_os_error(), raw_code);
+    }
+
+    let Err(fatal) =
+        regions.finish_value_read(make_completion(io::Error::other("corrupt")), b"key")
+    else {
+        panic!("non-pressure completion must return error");
+    };
+    assert_eq!(fatal.kind(), io::ErrorKind::Other);
+    assert!(regions.health.require_healthy().is_err());
+}
+
+#[test]
+fn format_empty_data_checks_supported_attributes_before_truncating() {
+    struct UnsupportedAttributesFile {
+        set_len_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl PositionedIo for UnsupportedAttributesFile {
+        fn read_at(&self, _buffer: &mut [u8], _offset: u64) -> io::Result<usize> {
+            Ok(0)
+        }
+
+        fn write_at(&self, _point: WritePoint, _buffer: &[u8], _offset: u64) -> io::Result<usize> {
+            Err(io::Error::other("unexpected write"))
+        }
+    }
+
+    impl StorageFile for UnsupportedAttributesFile {
+        fn len(&self) -> io::Result<u64> {
+            Ok(4096)
+        }
+
+        fn set_len(&self, _len: u64) -> io::Result<()> {
+            self.set_len_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn verify_supported_attributes(&self) -> io::Result<()> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "unsupported attributes",
+            ))
+        }
+
+        fn sync(&self, _point: SyncPoint, _mode: SyncMode) -> io::Result<()> {
+            Err(io::Error::other("unexpected sync"))
+        }
+
+        fn try_lock_exclusive(&self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn unlock(&self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn try_clone_mapping_file(&self) -> io::Result<std::fs::File> {
+            Err(io::Error::other("unused"))
+        }
+
+        fn try_clone_data_handles(&self) -> io::Result<DataFileHandles> {
+            Err(io::Error::other("unused"))
+        }
+
+        fn identity(&self) -> io::Result<FileIdentity> {
+            Err(io::Error::other("unused"))
+        }
+    }
+
+    let data = UnsupportedAttributesFile {
+        set_len_calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let state = UnsupportedAttributesFile {
+        set_len_calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+
+    let error = format_empty_data(&data, &state, test_data_superblock()).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    assert_eq!(
+        data.set_len_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert_eq!(
+        state
+            .set_len_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
 }

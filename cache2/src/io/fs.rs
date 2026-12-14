@@ -15,13 +15,14 @@
 //! Path operations used to open cache files and atomically install recovery images.
 
 use std::fs;
-use std::fs::File;
 use std::io;
 use std::path::Path;
 
 use crate::config::runtime::IoMode;
 use crate::io::file::CacheFile;
 use crate::io::file::StorageFile;
+use crate::io::file::replace_file;
+use crate::io::file::sync_parent_dir;
 
 pub trait FileSystem {
     type File: StorageFile;
@@ -60,11 +61,11 @@ impl FileSystem for OsFileSystem {
     }
 
     fn rename(&self, source: &Path, destination: &Path) -> io::Result<()> {
-        fs::rename(source, destination)
+        replace_file(source, destination)
     }
 
     fn sync_parent(&self, path: &Path) -> io::Result<()> {
-        File::open(parent_directory(path))?.sync_all()
+        sync_parent_dir(parent_directory(path))
     }
 }
 

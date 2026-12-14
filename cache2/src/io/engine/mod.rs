@@ -62,25 +62,12 @@ use asyncband::semaphore::Semaphore;
 use tokio::runtime::Handle;
 
 use crate::IoOutcome;
-#[cfg(unix)]
 use crate::config::runtime::IoEngineConfig;
-#[cfg(all(
-    unix,
-    not(all(
-        feature = "io-uring",
-        target_os = "linux",
-        any(
-            target_arch = "x86_64",
-            target_arch = "aarch64",
-            target_arch = "riscv64",
-            target_arch = "loongarch64",
-            target_arch = "powerpc64"
-        )
-    ))
-))]
-use crate::config::runtime::io_uring_unavailability;
+use crate::config::runtime::IoUringEngineConfig;
+cfg_not_io_uring! {
+    use crate::config::runtime::io_uring_unavailability;
+}
 use crate::io::background::BackgroundIoAttempt;
-#[cfg(unix)]
 use crate::io::file::DataFileHandles;
 use crate::io::file::FileIoStats;
 use crate::io::file::FileIoStatsHandle;
@@ -1803,7 +1790,6 @@ impl Drop for IoEngine {
     }
 }
 
-#[cfg(unix)]
 pub fn build_file_engine(
     handles: DataFileHandles,
     config: IoEngineConfig,
@@ -1818,47 +1804,38 @@ pub fn build_file_engine(
             read_wait_enabled,
         )
         .map(Arc::new),
-        IoEngineConfig::IoUring(config) => {
-            #[cfg(all(
-                feature = "io-uring",
-                target_os = "linux",
-                any(
-                    target_arch = "x86_64",
-                    target_arch = "aarch64",
-                    target_arch = "riscv64",
-                    target_arch = "loongarch64",
-                    target_arch = "powerpc64"
-                )
-            ))]
-            {
-                uring::start(
-                    handles,
-                    config,
-                    activity_counters_enabled,
-                    read_wait_enabled,
-                )
-                .map(Arc::new)
-            }
-            #[cfg(not(all(
-                feature = "io-uring",
-                target_os = "linux",
-                any(
-                    target_arch = "x86_64",
-                    target_arch = "aarch64",
-                    target_arch = "riscv64",
-                    target_arch = "loongarch64",
-                    target_arch = "powerpc64"
-                )
-            )))]
-            {
-                let _ = handles;
-                let _ = config;
-                Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    io_uring_unavailability().expect("unavailable io_uring names a reason"),
-                ))
-            }
-        }
+        IoEngineConfig::IoUring(config) => start_io_uring(
+            handles,
+            config,
+            activity_counters_enabled,
+            read_wait_enabled,
+        ),
+    }
+}
+
+cfg_io_uring! {
+    fn start_io_uring(
+        handles: DataFileHandles,
+        config: IoUringEngineConfig,
+        activity_counters_enabled: bool,
+        read_wait_enabled: bool,
+    ) -> io::Result<Arc<IoEngine>> {
+        uring::start(handles, config, activity_counters_enabled, read_wait_enabled).map(Arc::new)
+    }
+}
+
+cfg_not_io_uring! {
+    fn start_io_uring(
+        handles: DataFileHandles,
+        config: IoUringEngineConfig,
+        activity_counters_enabled: bool,
+        read_wait_enabled: bool,
+    ) -> io::Result<Arc<IoEngine>> {
+        let _ = (handles, config, activity_counters_enabled, read_wait_enabled);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            io_uring_unavailability().expect("unavailable io_uring names a reason"),
+        ))
     }
 }
 

@@ -306,6 +306,8 @@ async fn concurrent_open_reports_structured_busy_error() {
     let error = Cache::open(&files.data, test_config(1)).await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Busy);
     assert_eq!(error.operation(), ErrorOperation::Open);
+    assert!(error.raw_os_error().is_some());
+    #[cfg(unix)]
     assert_eq!(error.io_kind(), io::ErrorKind::WouldBlock);
 
     cache.close_fast().await.unwrap();

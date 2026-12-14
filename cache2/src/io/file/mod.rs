@@ -21,14 +21,6 @@
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io;
-#[cfg(unix)]
-use std::os::fd::AsRawFd;
-#[cfg(unix)]
-use std::os::unix::fs::FileExt;
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::slice;
 use std::sync::Arc;
@@ -39,10 +31,19 @@ use std::sync::atomic::Ordering;
 use crate::config::runtime::IoMode;
 use crate::snapshot::CacheIoPathSnapshot;
 
+#[cfg(unix)]
+#[path = "unix.rs"]
+mod platform;
+
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod platform;
+
+pub use self::platform::is_lock_contention;
+pub use self::platform::is_read_resource_exhaustion;
+
 pub const DIRECT_IO_ALIGNMENT: usize = 4096;
 pub const MAX_INTERRUPTED_RETRIES: usize = 4;
-#[cfg(unix)]
-const SAFE_CACHE_OPEN_FLAGS: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FileIoPath {
@@ -167,24 +168,39 @@ impl FileIoStatsHandle {
     }
 }
 
-/// Engine-owned descriptors for one cache file. `buffered` is duplicated from
-/// the descriptor that owns flock, so retaining this set also retains the
-/// cache lock if an issued write or flush cannot be fenced. `direct`, when present,
-/// is a separate O_DIRECT open used only for aligned runtime data requests.
+/// Engine-owned descriptors for one cache file. Each open retains the
+/// exclusive cache lock until dropped, while runtime reads and writes use
+/// independent non-serialized data handles across pools and workers.
 pub struct DataFileHandles {
-    buffered: File,
-    direct: Option<File>,
+    buffered: platform::DataFile,
+    direct: Option<platform::DataFile>,
     stats: FileIoStatsHandle,
 }
 
 impl DataFileHandles {
+    #[cfg(test)]
     pub fn new(buffered: File, direct: Option<File>) -> Self {
         let direct_active = direct.is_some();
         Self {
-            buffered,
-            direct,
+            buffered: platform::DataFile::from_file(buffered)
+                .expect("test buffered file must reopen for data I/O"),
+            direct: direct.map(|file| {
+                platform::DataFile::from_file(file)
+                    .expect("test direct file must reopen for data I/O")
+            }),
             stats: FileIoStatsHandle::new(direct_active),
         }
+    }
+
+    fn from_cache_file(buffered: &File, direct: Option<&File>) -> io::Result<Self> {
+        let direct_active = direct.is_some();
+        Ok(Self {
+            buffered: platform::DataFile::from_locked_file(buffered)?,
+            direct: direct
+                .map(platform::DataFile::from_locked_file)
+                .transpose()?,
+            stats: FileIoStatsHandle::new(direct_active),
+        })
     }
 
     pub fn select_path(
@@ -219,19 +235,28 @@ impl DataFileHandles {
     pub fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             buffered: self.buffered.try_clone()?,
-            direct: self.direct.as_ref().map(File::try_clone).transpose()?,
+            direct: self
+                .direct
+                .as_ref()
+                .map(platform::DataFile::try_clone)
+                .transpose()?,
             stats: self.stats.clone(),
         })
     }
 
-    #[cfg(unix)]
-    pub fn file_for(&self, path: FileIoPath) -> &File {
+    fn data_file_for(&self, path: FileIoPath) -> &platform::DataFile {
         match path {
             FileIoPath::Buffered => &self.buffered,
             FileIoPath::Direct => self
                 .direct
                 .as_ref()
                 .expect("direct path requires a direct descriptor"),
+        }
+    }
+
+    cfg_io_uring! {
+        pub fn file_for(&self, path: FileIoPath) -> &File {
+            self.data_file_for(path).as_file()
         }
     }
 }
@@ -305,12 +330,18 @@ pub trait PositionedIo: Send + Sync {
 /// Recovery reads through [`PositionedIo`], synchronizes through this interface,
 /// and clones the same validated descriptor for an immutable private mapping. File identity is
 /// intentionally descriptor-based so callers never need to reopen a path between validation and
-/// `mmap`.
+/// recovery image loading.
 pub trait StorageFile: PositionedIo {
     fn len(&self) -> io::Result<u64>;
     fn set_len(&self, len: u64) -> io::Result<()>;
     fn preallocate(&self, len: u64) -> io::Result<()> {
         self.set_len(len)
+    }
+    fn verify_supported_attributes(&self) -> io::Result<()> {
+        Ok(())
+    }
+    fn verify_preallocated(&self, _len: u64) -> io::Result<()> {
+        Ok(())
     }
 
     fn sync(&self, point: SyncPoint, mode: SyncMode) -> io::Result<()>;
@@ -335,13 +366,19 @@ pub trait StorageFile: PositionedIo {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FileIdentity {
     device: u64,
-    inode: u64,
+    inode: u128,
+}
+
+impl FileIdentity {
+    const fn new(device: u64, inode: u128) -> Self {
+        Self { device, inode }
+    }
 }
 
 pub struct CacheFile {
-    /// Buffered control descriptor and flock owner.
+    /// Buffered control descriptor and exclusive lock owner.
     file: File,
-    /// Separate Linux O_DIRECT descriptor for aligned runtime data I/O.
+    /// Separate Linux `O_DIRECT` descriptor for aligned runtime data I/O.
     direct: Option<File>,
 }
 
@@ -354,7 +391,7 @@ impl CacheFile {
     /// Atomically creates a new buffered control file without following a
     /// symbolic link or opening an existing recovery-image target.
     pub fn create_new_buffered(path: &Path) -> io::Result<Self> {
-        let file = open_regular(
+        let file = platform::open_regular(
             OpenOptions::new().read(true).write(true).create_new(true),
             path,
         )?;
@@ -362,7 +399,7 @@ impl CacheFile {
     }
 
     pub fn open_with_mode(path: &Path, mode: IoMode, create: bool) -> io::Result<Self> {
-        let file = open_regular(
+        let file = platform::open_regular(
             OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -374,74 +411,17 @@ impl CacheFile {
             return Ok(Self { file, direct: None });
         }
 
-        #[cfg(target_os = "linux")]
-        {
-            let direct = open_direct(path, &file)?;
-            Ok(Self {
-                file,
-                direct: Some(direct),
-            })
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "O_DIRECT is supported only on Linux",
-            ))
-        }
+        let direct = platform::open_direct(path, &file)?;
+        Ok(Self {
+            file,
+            direct: Some(direct),
+        })
     }
 }
 
-fn open_regular(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
-    let file = options.custom_flags(SAFE_CACHE_OPEN_FLAGS).open(path)?;
-    if !file.metadata()?.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "cache path must be a regular file",
-        ));
-    }
-    Ok(file)
-}
-
-#[cfg(unix)]
-fn file_identity(file: &File) -> io::Result<FileIdentity> {
-    let metadata = file.metadata()?;
-    Ok(FileIdentity {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-    })
-}
-
-#[cfg(target_os = "macos")]
-fn preallocate_macos(file: &File, len: i64) -> io::Result<()> {
-    let mut store = libc::fstore_t {
-        fst_flags: libc::F_ALLOCATEALL,
-        fst_posmode: libc::F_PEOFPOSMODE,
-        fst_offset: 0,
-        fst_length: len,
-        fst_bytesalloc: 0,
-    };
-    // SAFETY: `file` owns a valid regular-file descriptor and `store` remains
-    // live and writable for the duration of the call. F_ALLOCATEALL requires
-    // the complete request to be allocated atomically.
-    let allocated = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut store) };
-    if allocated == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    if store.fst_bytesalloc < len {
-        return Err(io::Error::other(
-            "macOS physical preallocation completed with a short extent",
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
 impl StorageFile for CacheFile {
     fn try_clone_data_handles(&self) -> io::Result<DataFileHandles> {
-        let buffered = self.file.try_clone()?;
-        let direct = self.direct.as_ref().map(File::try_clone).transpose()?;
-        Ok(DataFileHandles::new(buffered, direct))
+        DataFileHandles::from_cache_file(&self.file, self.direct.as_ref())
     }
 
     fn len(&self) -> io::Result<u64> {
@@ -453,55 +433,15 @@ impl StorageFile for CacheFile {
     }
 
     fn preallocate(&self, len: u64) -> io::Result<()> {
-        if len == 0 {
-            return self.file.set_len(0);
-        }
-        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-        let linux_len = i64::try_from(len).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "preallocation length exceeds Linux off_t",
-            )
-        })?;
-        #[cfg(target_os = "macos")]
-        let macos_len = i64::try_from(len).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "preallocation length exceeds macOS off_t",
-            )
-        })?;
-        #[cfg(target_os = "macos")]
-        {
-            self.file.set_len(0)?;
-            preallocate_macos(&self.file, macos_len)?;
-            self.file.set_len(len)
-        }
-        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-        {
-            // Preserve set_len's exact truncate/extend behavior before
-            // allocating physical blocks for the final extent.
-            self.file.set_len(len)?;
-            retry_interrupted(|| {
-                // SAFETY: `file` owns a valid regular-file descriptor and
-                // both offsets are representable non-negative off_t values.
-                let error = unsafe { libc::posix_fallocate(self.file.as_raw_fd(), 0, linux_len) };
-                if error == 0 {
-                    Ok(())
-                } else {
-                    Err(io::Error::from_raw_os_error(error))
-                }
-            })
-        }
-        #[cfg(not(any(
-            all(target_os = "linux", target_pointer_width = "64"),
-            target_os = "macos"
-        )))]
-        {
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "physical cache-file preallocation is unsupported on this platform",
-            ))
-        }
+        platform::preallocate(&self.file, len)
+    }
+
+    fn verify_supported_attributes(&self) -> io::Result<()> {
+        platform::verify_supported_attributes(&self.file)
+    }
+
+    fn verify_preallocated(&self, len: u64) -> io::Result<()> {
+        platform::verify_preallocated(&self.file, len)
     }
 
     fn sync(&self, _point: SyncPoint, mode: SyncMode) -> io::Result<()> {
@@ -512,23 +452,11 @@ impl StorageFile for CacheFile {
     }
 
     fn try_lock_exclusive(&self) -> io::Result<()> {
-        // SAFETY: `file` owns a valid descriptor for the duration of this call.
-        let result = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        platform::lock_file_exclusive(&self.file)
     }
 
     fn unlock(&self) -> io::Result<()> {
-        // SAFETY: `file` owns a valid descriptor for the duration of this call.
-        let result = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        platform::unlock_file(&self.file)
     }
 
     fn try_clone_mapping_file(&self) -> io::Result<File> {
@@ -536,26 +464,24 @@ impl StorageFile for CacheFile {
     }
 
     fn identity(&self) -> io::Result<FileIdentity> {
-        file_identity(&self.file)
+        platform::file_identity(&self.file)
     }
 }
 
-#[cfg(unix)]
 impl PositionedIo for CacheFile {
     fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
-        self.file.read_at(buffer, offset)
+        platform::read_file_at(&self.file, buffer, offset)
     }
 
     fn write_at(&self, _point: WritePoint, buffer: &[u8], offset: u64) -> io::Result<usize> {
-        self.file.write_at(buffer, offset)
+        platform::write_file_at(&self.file, buffer, offset)
     }
 }
 
-#[cfg(unix)]
 impl PositionedIo for DataFileHandles {
     fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
         let path = self.select_path(buffer.as_ptr(), buffer.len(), offset, true);
-        let result = self.file_for(path).read_at(buffer, offset);
+        let result = platform::read_data_file_at(self.data_file_for(path), buffer, offset);
         if let Ok(bytes) = result
             && bytes != 0
         {
@@ -573,7 +499,9 @@ impl PositionedIo for DataFileHandles {
         let path = self.select_path(buffer.cast_const(), length, offset, true);
         // SAFETY: the caller supplies a writable destination for `length`
         // bytes; the selected descriptor is held by `self` for this call.
-        let result = unsafe { read_file_at_uninit(self.file_for(path), buffer, length, offset) };
+        let result = unsafe {
+            platform::read_data_file_at_uninit(self.data_file_for(path), buffer, length, offset)
+        };
         if let Ok(bytes) = result
             && bytes != 0
         {
@@ -589,7 +517,7 @@ impl PositionedIo for DataFileHandles {
             offset,
             point == WritePoint::Record,
         );
-        let result = self.file_for(path).write_at(buffer, offset);
+        let result = platform::write_data_file_at(self.data_file_for(path), buffer, offset);
         if let Ok(bytes) = result
             && bytes != 0
         {
@@ -599,21 +527,12 @@ impl PositionedIo for DataFileHandles {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn open_direct(path: &Path, buffered: &File) -> io::Result<File> {
-    // OpenOptions supplies the access mode and O_CLOEXEC. libc supplies the
-    // architecture-correct Linux O_DIRECT value.
-    let direct = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_DIRECT)
-        .open(path)?;
-    if file_identity(buffered)? != file_identity(&direct)? {
-        return Err(io::Error::other(
-            "cache path changed while opening its O_DIRECT descriptor",
-        ));
-    }
-    Ok(direct)
+pub fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
+    platform::replace_file(source, destination)
+}
+
+pub fn sync_parent_dir(directory: &Path) -> io::Result<()> {
+    platform::sync_parent_dir(directory)
 }
 
 pub fn read_exact_at(io: &dyn PositionedIo, buffer: &mut [u8], offset: u64) -> io::Result<()> {
@@ -701,26 +620,30 @@ pub fn read_exact_at_uninit_with_progress(
     )
 }
 
-#[cfg(unix)]
-unsafe fn read_file_at_uninit(
-    file: &File,
-    buffer: *mut u8,
-    length: usize,
-    offset: u64,
-) -> io::Result<usize> {
-    if length == 0 {
-        return Ok(0);
-    }
-    let offset = libc::off_t::try_from(offset)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "read offset exceeds off_t"))?;
-    // SAFETY: the caller guarantees that `buffer` is writable for `length`
-    // bytes, and `file` owns a valid descriptor for the duration of the call.
-    let result = unsafe { libc::pread(file.as_raw_fd(), buffer.cast(), length, offset) };
-    if result < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(result as usize)
-    }
+#[cfg(any(not(any(target_os = "linux", target_os = "macos")), test))]
+pub fn read_exact_file_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> {
+    transfer_exact(
+        buffer.len(),
+        offset,
+        io::ErrorKind::UnexpectedEof,
+        "short positioned read",
+        "positioned read exceeds the supplied buffer",
+        |transferred, _, cursor| platform::read_file_at(file, &mut buffer[transferred..], cursor),
+    )
+    .0
+}
+
+#[cfg(test)]
+pub fn write_all_file_at(file: &File, buffer: &[u8], offset: u64) -> io::Result<()> {
+    transfer_exact(
+        buffer.len(),
+        offset,
+        io::ErrorKind::WriteZero,
+        "short positioned write",
+        "positioned write exceeds the supplied buffer",
+        |transferred, _, cursor| platform::write_file_at(file, &buffer[transferred..], cursor),
+    )
+    .0
 }
 
 pub fn write_all_at(
@@ -765,10 +688,8 @@ pub fn retry_interrupted<T>(mut operation: impl FnMut() -> io::Result<T>) -> io:
 
 #[cfg(test)]
 pub mod testing {
-    use std::process;
     use std::sync::Arc;
     use std::sync::Mutex;
-    use std::thread;
 
     use super::*;
 
@@ -784,9 +705,13 @@ pub mod testing {
 
     #[derive(Clone, Copy, Debug)]
     pub enum FaultAction {
-        Torn { bytes: usize, raw_os_error: i32 },
+        Torn {
+            bytes: usize,
+            raw_os_error: i32,
+        },
         Error(i32),
         ErrorAlways(i32),
+        #[cfg(unix)]
         KillAfter,
     }
 
@@ -902,6 +827,7 @@ pub mod testing {
                     io::ErrorKind::InvalidInput,
                     "torn actions apply only to positioned I/O",
                 )),
+                #[cfg(unix)]
                 Some(FaultAction::KillAfter) => kill_after(operation()),
                 None => operation(),
             }
@@ -928,6 +854,7 @@ pub mod testing {
                 Some(FaultAction::Error(code) | FaultAction::ErrorAlways(code)) => {
                     Err(io::Error::from_raw_os_error(code))
                 }
+                #[cfg(unix)]
                 Some(FaultAction::KillAfter) => {
                     kill_after(self.inner.write_at(point, buffer, offset))
                 }
@@ -936,7 +863,6 @@ pub mod testing {
         }
     }
 
-    #[cfg(unix)]
     impl StorageFile for FaultFile {
         fn try_clone_data_handles(&self) -> io::Result<DataFileHandles> {
             self.inject(FaultEvent::CloneDataHandles, || {
@@ -950,6 +876,14 @@ pub mod testing {
 
         fn set_len(&self, len: u64) -> io::Result<()> {
             self.inner.set_len(len)
+        }
+
+        fn verify_supported_attributes(&self) -> io::Result<()> {
+            self.inner.verify_supported_attributes()
+        }
+
+        fn verify_preallocated(&self, len: u64) -> io::Result<()> {
+            self.inner.verify_preallocated(len)
         }
 
         fn sync(&self, point: SyncPoint, mode: SyncMode) -> io::Result<()> {
@@ -973,6 +907,7 @@ pub mod testing {
         }
     }
 
+    #[cfg(unix)]
     fn kill_after<T>(result: io::Result<T>) -> io::Result<T> {
         match result {
             Ok(_) => kill_process(),
@@ -982,14 +917,7 @@ pub mod testing {
 
     #[cfg(unix)]
     pub fn kill_process() -> ! {
-        // SAFETY: both functions have no pointer arguments; SIGKILL cannot
-        // run user code in the target process.
-        if unsafe { libc::kill(libc::getpid(), libc::SIGKILL) } == 0 {
-            loop {
-                thread::park();
-            }
-        }
-        process::abort()
+        platform::kill_process()
     }
 }
 
@@ -997,7 +925,6 @@ pub mod testing {
 mod tests {
     use std::fs;
     use std::mem::MaybeUninit;
-    use std::os::unix::fs::symlink;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
@@ -1173,7 +1100,7 @@ mod tests {
         let record = AlignedBytes([0x5a; 2 * DIRECT_IO_ALIGNMENT]);
 
         assert_eq!(
-            io.write_at(WritePoint::Record, &record.0[..DIRECT_IO_ALIGNMENT], 0,)
+            io.write_at(WritePoint::Record, &record.0[..DIRECT_IO_ALIGNMENT], 0)
                 .unwrap(),
             DIRECT_IO_ALIGNMENT
         );
@@ -1188,12 +1115,10 @@ mod tests {
         );
 
         let mut observed = vec![0_u8; DIRECT_IO_ALIGNMENT];
-        direct_file.read_at(&mut observed, 0).unwrap();
+        read_exact_file_at(&direct_file, &mut observed, 0).unwrap();
         assert!(observed.iter().all(|byte| *byte == 0x5a));
         observed.fill(0);
-        buffered_file
-            .read_at(&mut observed, DIRECT_IO_ALIGNMENT as u64)
-            .unwrap();
+        read_exact_file_at(&buffered_file, &mut observed, DIRECT_IO_ALIGNMENT as u64).unwrap();
         assert!(observed.iter().all(|byte| *byte == 0x5a));
 
         assert_eq!(io.read_at(&mut [], 0).unwrap(), 0);
@@ -1218,32 +1143,20 @@ mod tests {
         );
     }
 
-    #[cfg(any(
-        target_os = "macos",
-        all(target_os = "linux", target_pointer_width = "64")
-    ))]
     #[test]
-    fn preallocate_sets_the_exact_file_extent() {
+    fn preallocate_matches_platform_extent_contract() {
         let file = TestFile::new("preallocate");
         let io = CacheFile::open(file.path()).unwrap();
         let len = 2 * DIRECT_IO_ALIGNMENT as u64;
-        io.preallocate(len).unwrap();
-        assert_eq!(io.len().unwrap(), len);
-        #[cfg(target_os = "macos")]
-        assert!(io.file.metadata().unwrap().blocks() * 512 >= len);
-    }
-
-    #[cfg(not(any(
-        target_os = "macos",
-        all(target_os = "linux", target_pointer_width = "64")
-    )))]
-    #[test]
-    fn unsupported_physical_preallocation_fails_closed() {
-        let file = TestFile::new("preallocate-unsupported");
-        let io = CacheFile::open(file.path()).unwrap();
-        let error = io.preallocate(DIRECT_IO_ALIGNMENT as u64).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-        assert_eq!(io.len().unwrap(), 0);
+        if platform::SUPPORTS_PHYSICAL_PREALLOCATE {
+            io.preallocate(len).unwrap();
+            assert_eq!(io.len().unwrap(), len);
+            platform::assert_physical_allocation(&io.file, len);
+        } else {
+            let error = io.preallocate(len).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert_eq!(io.len().unwrap(), 0);
+        }
     }
 
     #[test]
@@ -1263,7 +1176,7 @@ mod tests {
             .write_at(WritePoint::RecoveryImageHeader, b"image-ok", 0)
             .unwrap();
         let mut observed = [0_u8; 8];
-        cloned.read_at(&mut observed, 0).unwrap();
+        read_exact_file_at(&cloned, &mut observed, 0).unwrap();
         assert_eq!(&observed, b"image-ok");
         assert!(StorageFile::is_same_file(&primary, &alias).unwrap());
         assert!(!StorageFile::is_same_file(&primary, &other).unwrap());
@@ -1328,7 +1241,9 @@ mod tests {
         let target = TestFile::new("symlink-target");
         let link = TestFile::new("symlink-link");
         drop(target.open());
-        symlink(target.path(), link.path()).unwrap();
+        if !platform::create_test_symlink(target.path(), link.path()).unwrap() {
+            return;
+        }
 
         assert!(CacheFile::open(link.path()).is_err());
     }
