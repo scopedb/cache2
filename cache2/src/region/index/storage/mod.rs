@@ -754,11 +754,12 @@ impl IndexStorageCore {
             .into());
         }
 
-        let backing = Backing::map_file_private(file, mapping_len)?;
+        let (backing, runtime_offset) =
+            Backing::map_file_private(file, data_offset, layout.image_len)?;
         let page_states = allocate_page_states(layout.page_count, PAGE_STATE_UNCHECKED)?;
         Self::with_backing(
             backing,
-            data_offset,
+            runtime_offset,
             slot_count,
             layout.page_count,
             Some(expected_binding),

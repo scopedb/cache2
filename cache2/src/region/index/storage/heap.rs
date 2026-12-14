@@ -39,11 +39,15 @@ impl Backing {
         Ok(Self { bytes })
     }
 
-    pub fn map_file_private(file: &File, length: usize) -> Result<Self, IndexStorageError> {
-        let mut bytes = try_vec(length, "warm index image")?;
-        bytes.resize(length, 0);
-        read_exact_file_at(file, &mut bytes, 0)?;
-        Ok(Self { bytes })
+    pub fn map_file_private(
+        file: &File,
+        file_offset: usize,
+        image_len: usize,
+    ) -> Result<(Self, usize), IndexStorageError> {
+        let mut bytes = try_vec(image_len, "warm index image")?;
+        bytes.resize(image_len, 0);
+        read_exact_file_at(file, &mut bytes, file_offset as u64)?;
+        Ok((Self { bytes }, 0))
     }
 
     pub fn as_mut_ptr(&mut self) -> *mut u8 {

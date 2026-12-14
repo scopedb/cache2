@@ -25,6 +25,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::fs::symlink_file;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::io::FromRawHandle;
+use std::path;
 use std::path::Path;
 use std::ptr;
 
@@ -35,12 +36,15 @@ use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
 use windows_sys::Win32::Foundation::ERROR_NOT_LOCKED;
 #[cfg(test)]
 use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
 use windows_sys::Win32::Storage::FileSystem::FILE_ALLOCATION_INFO;
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_COMPRESSED;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_SPARSE_FILE;
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
 use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
@@ -49,8 +53,10 @@ use windows_sys::Win32::Storage::FileSystem::FILE_ID_INFO;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
+use windows_sys::Win32::Storage::FileSystem::FILE_STANDARD_INFO;
 use windows_sys::Win32::Storage::FileSystem::FileAllocationInfo;
 use windows_sys::Win32::Storage::FileSystem::FileIdInfo;
+use windows_sys::Win32::Storage::FileSystem::FileStandardInfo;
 use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
 use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandleEx;
 use windows_sys::Win32::Storage::FileSystem::LOCKFILE_EXCLUSIVE_LOCK;
@@ -244,6 +250,31 @@ fn overlapped_at(offset: u64, event: HANDLE) -> OVERLAPPED {
     overlapped
 }
 
+fn file_standard_info(file: &File) -> io::Result<FILE_STANDARD_INFO> {
+    let mut info = FILE_STANDARD_INFO::default();
+    let size = u32::try_from(mem::size_of::<FILE_STANDARD_INFO>()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file standard info struct size exceeds u32",
+        )
+    })?;
+    // SAFETY: `file` owns a valid Windows handle and `info` points to writable
+    // storage of exact byte length `size`.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as HANDLE,
+            FileStandardInfo,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(info)
+    }
+}
+
 pub fn preallocate(file: &File, len: u64) -> io::Result<()> {
     if len == 0 {
         return file.set_len(0);
@@ -254,6 +285,13 @@ pub fn preallocate(file: &File, len: u64) -> io::Result<()> {
             "preallocation length exceeds Windows file length",
         )
     })?;
+    let attributes = file_information(file)?.dwFileAttributes;
+    if (attributes & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE)) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "compressed or sparse Windows files cannot guarantee physical preallocation",
+        ));
+    }
     file.set_len(0)?;
     let info = FILE_ALLOCATION_INFO {
         AllocationSize: windows_len,
@@ -277,7 +315,14 @@ pub fn preallocate(file: &File, len: u64) -> io::Result<()> {
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    file.set_len(len)
+    file.set_len(len)?;
+    let allocated = file_standard_info(file)?.AllocationSize;
+    if allocated < windows_len {
+        return Err(io::Error::other(
+            "Windows physical preallocation completed with a short extent",
+        ));
+    }
+    Ok(())
 }
 
 pub fn lock_file_exclusive(file: &File) -> io::Result<()> {
@@ -321,7 +366,10 @@ pub fn is_lock_contention(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::AlreadyExists
-    ) || error.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32)
+    ) || matches!(
+        error.raw_os_error(),
+        Some(code) if code == ERROR_LOCK_VIOLATION as i32 || code == ERROR_SHARING_VIOLATION as i32
+    )
 }
 
 pub fn read_file_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
@@ -491,15 +539,49 @@ pub fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
 }
 
 fn encode_wide_path(path: &Path) -> io::Result<Vec<u16>> {
-    let mut encoded = Vec::new();
-    for unit in path.as_os_str().encode_wide() {
+    let absolute = path::absolute(path)?;
+    let mut raw = Vec::new();
+    for unit in absolute.as_os_str().encode_wide() {
         if unit == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "path contains an interior NUL character",
             ));
         }
-        encoded.push(unit);
+        raw.push(unit);
+    }
+
+    let backslash = u16::from(b'\\');
+    let slash = u16::from(b'/');
+    let verbatim_prefix = [backslash, backslash, u16::from(b'?'), backslash];
+    let device_prefix = [backslash, backslash, u16::from(b'.'), backslash];
+    if raw.starts_with(&verbatim_prefix) || raw.starts_with(&device_prefix) {
+        raw.push(0);
+        return Ok(raw);
+    }
+
+    for unit in &mut raw {
+        if *unit == slash {
+            *unit = backslash;
+        }
+    }
+
+    let mut encoded = Vec::with_capacity(raw.len() + 9);
+    if raw.starts_with(&[backslash, backslash]) {
+        encoded.extend_from_slice(&[
+            backslash,
+            backslash,
+            u16::from(b'?'),
+            backslash,
+            u16::from(b'U'),
+            u16::from(b'N'),
+            u16::from(b'C'),
+            backslash,
+        ]);
+        encoded.extend_from_slice(&raw[2..]);
+    } else {
+        encoded.extend_from_slice(&verbatim_prefix);
+        encoded.extend_from_slice(&raw);
     }
     encoded.push(0);
     Ok(encoded)
@@ -515,7 +597,15 @@ pub fn sync_parent_dir(_directory: &Path) -> io::Result<()> {
 pub const SUPPORTS_PHYSICAL_PREALLOCATE: bool = true;
 
 #[cfg(test)]
-pub fn assert_physical_allocation(_file: &File, _len: u64) {}
+pub fn assert_physical_allocation(file: &File, len: u64) {
+    let info = file_information(file).unwrap();
+    assert_eq!(
+        info.dwFileAttributes & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE),
+        0
+    );
+    let allocated = u64::try_from(file_standard_info(file).unwrap().AllocationSize).unwrap_or(0);
+    assert!(allocated >= len);
+}
 
 #[cfg(test)]
 pub fn create_test_symlink(target: &Path, link: &Path) -> io::Result<bool> {
@@ -525,5 +615,42 @@ pub fn create_test_symlink(target: &Path, link: &Path) -> io::Result<bool> {
         // create file symlinks.
         Err(error) if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD as i32) => Ok(false),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::fixtures::TestDirectory;
+
+    #[test]
+    fn lock_contention_recognizes_sharing_and_lock_violations() {
+        for code in [ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION] {
+            let error = io::Error::from_raw_os_error(code as i32);
+            assert!(is_lock_contention(&error));
+            assert_eq!(error.raw_os_error(), Some(code as i32));
+        }
+    }
+
+    #[test]
+    fn replace_file_preserves_long_paths_without_long_path_opt_in() {
+        let root = TestDirectory::new("long-replace");
+        let deep = root
+            .root
+            .join("a".repeat(80))
+            .join("b".repeat(80))
+            .join("c".repeat(80));
+        fs::create_dir_all(&deep).unwrap();
+        let source = deep.join("recovery.image.next");
+        let destination = deep.join("recovery.image");
+        assert!(source.as_os_str().len() > 260);
+        fs::write(&destination, b"old").unwrap();
+        fs::write(&source, b"new").unwrap();
+
+        replace_file(&source, &destination).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), b"new");
+        assert!(!source.exists());
     }
 }

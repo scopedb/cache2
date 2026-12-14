@@ -37,8 +37,18 @@ impl Backing {
         Ok(Self::map(length, flags, -1)?)
     }
 
-    pub fn map_file_private(file: &File, length: usize) -> Result<Self, IndexStorageError> {
-        Ok(Self::map(length, libc::MAP_PRIVATE, file.as_raw_fd())?)
+    pub fn map_file_private(
+        file: &File,
+        file_offset: usize,
+        image_len: usize,
+    ) -> Result<(Self, usize), IndexStorageError> {
+        let mapping_len = file_offset
+            .checked_add(image_len)
+            .ok_or(IndexStorageError::SizeOverflow)?;
+        Ok((
+            Self::map(mapping_len, libc::MAP_PRIVATE, file.as_raw_fd())?,
+            file_offset,
+        ))
     }
 
     pub fn as_mut_ptr(&mut self) -> *mut u8 {

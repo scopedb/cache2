@@ -41,6 +41,7 @@ use crate::region::empty_partition_metadata;
 use crate::region::guarded_index_result;
 use crate::region::index::packed::MAX_INDEX_PARTITIONS;
 use crate::region::index::storage::ANONYMOUS_INDEX_BACKING_NAME;
+use crate::region::index::storage::INDEX_COPY_ON_WRITE;
 use crate::region::index::storage::IndexImageBinding;
 use crate::region::index::storage::PartitionedIndexStorage;
 use crate::region::index::storage::WARM_INDEX_BACKING_NAME;
@@ -540,10 +541,14 @@ impl<F: FileSystem> RegionPersistence<F> {
         }
         let partition_stats = metadata_partition_stats(&image.metadata)?;
         let binding = index_image_binding(image.header);
-        let index_mapping_bytes = image
-            .header
-            .index_offset
-            .saturating_add(image.header.index_len);
+        let index_mapping_bytes = if INDEX_COPY_ON_WRITE {
+            image
+                .header
+                .index_offset
+                .saturating_add(image.header.index_len)
+        } else {
+            image.header.index_len
+        };
         let index = match PartitionedIndexStorage::map_private(
             &image.file,
             image.header.index_offset,

@@ -598,7 +598,10 @@ fn index_validation_name(startup: StartupMode) -> &'static str {
 fn index_mapping_bytes(startup: StartupMode, index_bytes: u64) -> u64 {
     match startup {
         StartupMode::Cold => index_bytes,
-        StartupMode::Warm => RECOVERY_IMAGE_INDEX_OFFSET.saturating_add(index_bytes),
+        StartupMode::Warm if INDEX_COPY_ON_WRITE => {
+            RECOVERY_IMAGE_INDEX_OFFSET.saturating_add(index_bytes)
+        }
+        StartupMode::Warm => index_bytes,
     }
 }
 
