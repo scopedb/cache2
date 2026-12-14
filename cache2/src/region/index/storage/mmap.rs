@@ -23,6 +23,8 @@ use crate::region::index::storage::IndexStorageError;
 
 pub const ANONYMOUS_BACKING_NAME: &str = "anonymous_mmap";
 pub const WARM_BACKING_NAME: &str = "file_private_mmap";
+pub const COPY_ON_WRITE: bool = true;
+pub const WARM_RECOVERY_FAILURE_REASON: &str = "index_private_mmap_failed";
 
 pub struct Backing {
     pointer: *mut u8,

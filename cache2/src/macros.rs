@@ -14,46 +14,10 @@
 
 //! Crate-level platform and feature configuration switches.
 
-macro_rules! cfg_unix {
-    ($($item:item)*) => {
-        $(
-            #[cfg(unix)]
-            $item
-        )*
-    };
-}
-
-macro_rules! cfg_windows {
-    ($($item:item)*) => {
-        $(
-            #[cfg(windows)]
-            $item
-        )*
-    };
-}
-
 macro_rules! cfg_unsupported_os {
     ($($item:item)*) => {
         $(
             #[cfg(not(any(unix, windows)))]
-            $item
-        )*
-    };
-}
-
-macro_rules! cfg_mmap_index {
-    ($($item:item)*) => {
-        $(
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            $item
-        )*
-    };
-}
-
-macro_rules! cfg_heap_index {
-    ($($item:item)*) => {
-        $(
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             $item
         )*
     };

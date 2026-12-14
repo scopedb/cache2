@@ -62,18 +62,18 @@ use crate::region::record::RECORD_ALIGNMENT;
 
 pub mod page_format;
 
-cfg_mmap_index! {
-    #[path = "mmap.rs"]
-    mod backing;
-}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "mmap.rs"]
+mod backing;
 
-cfg_heap_index! {
-    #[path = "heap.rs"]
-    mod backing;
-}
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[path = "heap.rs"]
+mod backing;
 
 pub const ANONYMOUS_INDEX_BACKING_NAME: &str = backing::ANONYMOUS_BACKING_NAME;
 pub const WARM_INDEX_BACKING_NAME: &str = backing::WARM_BACKING_NAME;
+pub const INDEX_COPY_ON_WRITE: bool = backing::COPY_ON_WRITE;
+pub const WARM_INDEX_RECOVERY_FAILURE_REASON: &str = backing::WARM_RECOVERY_FAILURE_REASON;
 
 /// Upper bound for one underlying warm-image write.
 ///
@@ -694,10 +694,6 @@ impl IndexStorage {
 }
 
 struct IndexStorageCore {
-    #[expect(
-        dead_code,
-        reason = "retains the owned mapping or heap allocation behind data_pointer"
-    )]
     backing: UnsafeCell<Backing>,
     data_pointer: *mut u8,
     data_offset: usize,
@@ -712,19 +708,9 @@ impl IndexStorageCore {
     /// Creates a lazily allocated, zero-filled runtime image.
     fn anonymous(slot_count: usize) -> Result<Arc<Self>, IndexStorageError> {
         let layout = ImageLayout::new(slot_count)?;
-        let mut backing = Backing::anonymous(layout.image_len)?;
-        let data_pointer = backing.as_mut_ptr();
+        let backing = Backing::anonymous(layout.image_len)?;
         let page_states = allocate_page_states(layout.page_count, PAGE_STATE_VALID)?;
-        Ok(Arc::new(Self {
-            backing: UnsafeCell::new(backing),
-            data_pointer,
-            data_offset: 0,
-            slot_count,
-            page_count: layout.page_count,
-            expected_binding: None,
-            image_state: AtomicU8::new(IMAGE_STATE_USABLE),
-            page_states,
-        }))
+        Self::with_backing(backing, 0, slot_count, layout.page_count, None, page_states)
     }
 
     /// Maps an index image range writable and private.
@@ -768,19 +754,41 @@ impl IndexStorageCore {
             .into());
         }
 
-        let mut backing = Backing::map_file_private(file, mapping_len)?;
-        let data_pointer = backing.as_mut_ptr();
+        let backing = Backing::map_file_private(file, mapping_len)?;
         let page_states = allocate_page_states(layout.page_count, PAGE_STATE_UNCHECKED)?;
-        Ok(Arc::new(Self {
-            backing: UnsafeCell::new(backing),
-            data_pointer,
+        Self::with_backing(
+            backing,
             data_offset,
             slot_count,
-            page_count: layout.page_count,
-            expected_binding: Some(expected_binding),
+            layout.page_count,
+            Some(expected_binding),
+            page_states,
+        )
+    }
+
+    fn with_backing(
+        backing: Backing,
+        data_offset: usize,
+        slot_count: usize,
+        page_count: usize,
+        expected_binding: Option<IndexImageBinding>,
+        page_states: Box<[AtomicU8]>,
+    ) -> Result<Arc<Self>, IndexStorageError> {
+        let mut core = Arc::new(Self {
+            backing: UnsafeCell::new(backing),
+            data_pointer: ptr::null_mut(),
+            data_offset,
+            slot_count,
+            page_count,
+            expected_binding,
             image_state: AtomicU8::new(IMAGE_STATE_USABLE),
             page_states,
-        }))
+        });
+        let storage = Arc::get_mut(&mut core).expect("fresh index storage is uniquely owned");
+        // Derive `data_pointer` only after `backing` is stationary inside its
+        // final `Arc` allocation.
+        storage.data_pointer = storage.backing.get_mut().as_mut_ptr();
+        Ok(core)
     }
 
     #[cfg(test)]

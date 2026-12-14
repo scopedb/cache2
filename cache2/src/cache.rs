@@ -50,6 +50,7 @@ use crate::error::Error;
 use crate::error::ErrorOperation;
 use crate::error::from_io;
 use crate::region::index::storage::ANONYMOUS_INDEX_BACKING_NAME;
+use crate::region::index::storage::INDEX_COPY_ON_WRITE;
 use crate::region::index::storage::WARM_INDEX_BACKING_NAME;
 use crate::region::persistence::RegionPaths;
 use crate::region::recovery::DataSuperblock;
@@ -223,7 +224,7 @@ impl Cache {
                     startup = startup_name(startup),
                     index_backing = index_backing_name(startup),
                     index_validation = index_validation_name(startup),
-                    index_copy_on_write = matches!(startup, StartupMode::Warm),
+                    index_copy_on_write = matches!(startup, StartupMode::Warm) && INDEX_COPY_ON_WRITE,
                     capacity_bytes,
                     index_slots,
                     index_mapping_bytes = index_mapping_bytes(startup, index_bytes),

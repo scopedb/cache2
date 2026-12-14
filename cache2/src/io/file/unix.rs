@@ -14,6 +14,7 @@
 
 //! Unix file-system primitives for cache files.
 
+use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io;
@@ -34,6 +35,29 @@ use crate::io::file::FileIdentity;
 use crate::io::file::retry_interrupted;
 
 const SAFE_CACHE_OPEN_FLAGS: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+
+pub struct DataFile(File);
+
+impl DataFile {
+    #[cfg(test)]
+    pub fn from_file(file: File) -> io::Result<Self> {
+        Ok(Self(file))
+    }
+
+    pub fn from_locked_file(file: &File) -> io::Result<Self> {
+        Ok(Self(file.try_clone()?))
+    }
+
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self(self.0.try_clone()?))
+    }
+
+    cfg_io_uring! {
+        pub const fn as_file(&self) -> &File {
+            &self.0
+        }
+    }
+}
 
 pub fn open_regular(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
     let file = options.custom_flags(SAFE_CACHE_OPEN_FLAGS).open(path)?;
@@ -73,7 +97,10 @@ pub fn open_direct(_path: &Path, _buffered: &File) -> io::Result<File> {
 
 pub fn file_identity(file: &File) -> io::Result<FileIdentity> {
     let metadata = file.metadata()?;
-    Ok(FileIdentity::new(metadata.dev(), metadata.ino()))
+    Ok(FileIdentity::new(
+        metadata.dev(),
+        u128::from(metadata.ino()),
+    ))
 }
 
 #[cfg(target_os = "macos")]
@@ -171,6 +198,13 @@ pub fn unlock_file(file: &File) -> io::Result<()> {
     }
 }
 
+pub fn is_lock_contention(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::AlreadyExists
+    )
+}
+
 pub fn read_file_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
     file.read_at(buffer, offset)
 }
@@ -179,14 +213,22 @@ pub fn write_file_at(file: &File, buffer: &[u8], offset: u64) -> io::Result<usiz
     file.write_at(buffer, offset)
 }
 
+pub fn read_data_file_at(file: &DataFile, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+    read_file_at(&file.0, buffer, offset)
+}
+
+pub fn write_data_file_at(file: &DataFile, buffer: &[u8], offset: u64) -> io::Result<usize> {
+    write_file_at(&file.0, buffer, offset)
+}
+
 /// Reads into storage that may not yet be initialized.
 ///
 /// # Safety
 ///
 /// `buffer` must be valid for writes of `length` bytes and remain live for the
 /// duration of the call.
-pub unsafe fn read_file_at_uninit(
-    file: &File,
+pub unsafe fn read_data_file_at_uninit(
+    file: &DataFile,
     buffer: *mut u8,
     length: usize,
     offset: u64,
@@ -198,12 +240,16 @@ pub unsafe fn read_file_at_uninit(
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "read offset exceeds off_t"))?;
     // SAFETY: the caller guarantees that `buffer` is writable for `length`
     // bytes, and `file` owns a valid descriptor for the duration of the call.
-    let result = unsafe { libc::pread(file.as_raw_fd(), buffer.cast(), length, offset) };
+    let result = unsafe { libc::pread(file.0.as_raw_fd(), buffer.cast(), length, offset) };
     if result < 0 {
         Err(io::Error::last_os_error())
     } else {
         Ok(result as usize)
     }
+}
+
+pub fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
+    fs::rename(source, destination)
 }
 
 pub fn sync_parent_dir(directory: &Path) -> io::Result<()> {

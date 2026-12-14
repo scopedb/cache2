@@ -71,4 +71,4 @@ Lifecycle, recovery, reclaim, and terminal failure events use the `log` facade u
 RUST_LOG=cache2=info cargo run --package examples --example logforth -- /tmp/cache2.data
 ```
 
-`cache_opened` reports the index backing, mapping extent, validation mode, and whether warm mutations use copy-on-write. `cache_recovery_cold` records why a clean image was rejected or why private mapping fell back to a cold start. `cache_miss_only` records the first terminal index-validation or I/O failure. Log messages are diagnostic text; use structured error classifications and snapshots for application policy and metric labels.
+`cache_opened` reports the index backing, mapping extent, validation mode, and whether warm mutations use copy-on-write. `cache_recovery_cold` records why a clean image was rejected or why warm index recovery fell back to a cold start. `cache_miss_only` records the first terminal index-validation or I/O failure. Log messages are diagnostic text; use structured error classifications and snapshots for application policy and metric labels.

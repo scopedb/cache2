@@ -44,6 +44,7 @@ use crate::region::index::storage::ANONYMOUS_INDEX_BACKING_NAME;
 use crate::region::index::storage::IndexImageBinding;
 use crate::region::index::storage::PartitionedIndexStorage;
 use crate::region::index::storage::WARM_INDEX_BACKING_NAME;
+use crate::region::index::storage::WARM_INDEX_RECOVERY_FAILURE_REASON;
 use crate::region::index::storage::canonical_index_partition_ranges;
 use crate::region::index_storage_io_error;
 use crate::region::metadata_partition_stats;
@@ -203,7 +204,7 @@ impl<F: FileSystem> RegionPersistence<F> {
             index_slots,
             index_mapping_bytes,
             error:% = error;
-            "warm index mapping failed; cache recovery selected cold start"
+            "warm index recovery failed; cache recovery selected cold start"
         );
     }
 
@@ -553,7 +554,7 @@ impl<F: FileSystem> RegionPersistence<F> {
             Ok(index) => index,
             Err(error) => {
                 self.log_cold_recovery_error(
-                    "index_private_mmap_failed",
+                    WARM_INDEX_RECOVERY_FAILURE_REASON,
                     index_slots,
                     index_mapping_bytes,
                     &error,

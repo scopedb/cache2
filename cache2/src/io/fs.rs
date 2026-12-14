@@ -21,6 +21,7 @@ use std::path::Path;
 use crate::config::runtime::IoMode;
 use crate::io::file::CacheFile;
 use crate::io::file::StorageFile;
+use crate::io::file::replace_file;
 use crate::io::file::sync_parent_dir;
 
 pub trait FileSystem {
@@ -60,7 +61,7 @@ impl FileSystem for OsFileSystem {
     }
 
     fn rename(&self, source: &Path, destination: &Path) -> io::Result<()> {
-        fs::rename(source, destination)
+        replace_file(source, destination)
     }
 
     fn sync_parent(&self, path: &Path) -> io::Result<()> {

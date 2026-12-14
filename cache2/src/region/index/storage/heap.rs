@@ -22,27 +22,28 @@ use crate::region::index::storage::try_vec;
 
 pub const ANONYMOUS_BACKING_NAME: &str = "heap";
 pub const WARM_BACKING_NAME: &str = "heap";
+pub const COPY_ON_WRITE: bool = false;
+pub const WARM_RECOVERY_FAILURE_REASON: &str = "index_heap_recovery_failed";
 
 pub struct Backing {
-    bytes: Box<[u8]>,
+    // Keep the allocation inside `Vec` rather than `Box<[u8]>` and derive
+    // `data_pointer` after `Backing` reaches its final `Arc` slot so moving
+    // `Backing` never invalidates cached pointer provenance.
+    bytes: Vec<u8>,
 }
 
 impl Backing {
     pub fn anonymous(length: usize) -> Result<Self, IndexStorageError> {
         let mut bytes = try_vec(length, "anonymous index image")?;
         bytes.resize(length, 0);
-        Ok(Self {
-            bytes: bytes.into_boxed_slice(),
-        })
+        Ok(Self { bytes })
     }
 
     pub fn map_file_private(file: &File, length: usize) -> Result<Self, IndexStorageError> {
         let mut bytes = try_vec(length, "warm index image")?;
         bytes.resize(length, 0);
         read_exact_file_at(file, &mut bytes, 0)?;
-        Ok(Self {
-            bytes: bytes.into_boxed_slice(),
-        })
+        Ok(Self { bytes })
     }
 
     pub fn as_mut_ptr(&mut self) -> *mut u8 {

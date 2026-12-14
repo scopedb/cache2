@@ -79,9 +79,18 @@ use crate::stats::recording::IoTiming;
 
 mod posix;
 
-cfg_io_uring! {
-    mod uring;
-}
+#[cfg(all(
+    feature = "io-uring",
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "powerpc64"
+    )
+))]
+mod uring;
 
 #[cfg(test)]
 mod tests;

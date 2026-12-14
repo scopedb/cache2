@@ -31,15 +31,15 @@ use std::sync::atomic::Ordering;
 use crate::config::runtime::IoMode;
 use crate::snapshot::CacheIoPathSnapshot;
 
-cfg_unix! {
-    #[path = "unix.rs"]
-    mod platform;
-}
+#[cfg(unix)]
+#[path = "unix.rs"]
+mod platform;
 
-cfg_windows! {
-    #[path = "windows.rs"]
-    mod platform;
-}
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod platform;
+
+pub use self::platform::is_lock_contention;
 
 pub const DIRECT_IO_ALIGNMENT: usize = 4096;
 pub const MAX_INTERRUPTED_RETRIES: usize = 4;
@@ -167,25 +167,39 @@ impl FileIoStatsHandle {
     }
 }
 
-/// Engine-owned descriptors for one cache file. `buffered` is duplicated from
-/// the descriptor that owns the exclusive cache lock, so retaining this set
-/// also retains the cache lock if an issued write or flush cannot be fenced.
-/// `direct`, when present, is a separate `O_DIRECT` open used only for aligned
-/// runtime data requests.
+/// Engine-owned descriptors for one cache file. Each open retains the
+/// exclusive cache lock until dropped, while runtime reads and writes use
+/// independent non-serialized data handles across pools and workers.
 pub struct DataFileHandles {
-    buffered: File,
-    direct: Option<File>,
+    buffered: platform::DataFile,
+    direct: Option<platform::DataFile>,
     stats: FileIoStatsHandle,
 }
 
 impl DataFileHandles {
+    #[cfg(test)]
     pub fn new(buffered: File, direct: Option<File>) -> Self {
         let direct_active = direct.is_some();
         Self {
-            buffered,
-            direct,
+            buffered: platform::DataFile::from_file(buffered)
+                .expect("test buffered file must reopen for data I/O"),
+            direct: direct.map(|file| {
+                platform::DataFile::from_file(file)
+                    .expect("test direct file must reopen for data I/O")
+            }),
             stats: FileIoStatsHandle::new(direct_active),
         }
+    }
+
+    fn from_cache_file(buffered: &File, direct: Option<&File>) -> io::Result<Self> {
+        let direct_active = direct.is_some();
+        Ok(Self {
+            buffered: platform::DataFile::from_locked_file(buffered)?,
+            direct: direct
+                .map(platform::DataFile::from_locked_file)
+                .transpose()?,
+            stats: FileIoStatsHandle::new(direct_active),
+        })
     }
 
     pub fn select_path(
@@ -220,18 +234,28 @@ impl DataFileHandles {
     pub fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             buffered: self.buffered.try_clone()?,
-            direct: self.direct.as_ref().map(File::try_clone).transpose()?,
+            direct: self
+                .direct
+                .as_ref()
+                .map(platform::DataFile::try_clone)
+                .transpose()?,
             stats: self.stats.clone(),
         })
     }
 
-    pub fn file_for(&self, path: FileIoPath) -> &File {
+    fn data_file_for(&self, path: FileIoPath) -> &platform::DataFile {
         match path {
             FileIoPath::Buffered => &self.buffered,
             FileIoPath::Direct => self
                 .direct
                 .as_ref()
                 .expect("direct path requires a direct descriptor"),
+        }
+    }
+
+    cfg_io_uring! {
+        pub fn file_for(&self, path: FileIoPath) -> &File {
+            self.data_file_for(path).as_file()
         }
     }
 }
@@ -335,11 +359,11 @@ pub trait StorageFile: PositionedIo {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FileIdentity {
     device: u64,
-    inode: u64,
+    inode: u128,
 }
 
 impl FileIdentity {
-    const fn new(device: u64, inode: u64) -> Self {
+    const fn new(device: u64, inode: u128) -> Self {
         Self { device, inode }
     }
 }
@@ -390,9 +414,7 @@ impl CacheFile {
 
 impl StorageFile for CacheFile {
     fn try_clone_data_handles(&self) -> io::Result<DataFileHandles> {
-        let buffered = self.file.try_clone()?;
-        let direct = self.direct.as_ref().map(File::try_clone).transpose()?;
-        Ok(DataFileHandles::new(buffered, direct))
+        DataFileHandles::from_cache_file(&self.file, self.direct.as_ref())
     }
 
     fn len(&self) -> io::Result<u64> {
@@ -444,7 +466,7 @@ impl PositionedIo for CacheFile {
 impl PositionedIo for DataFileHandles {
     fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
         let path = self.select_path(buffer.as_ptr(), buffer.len(), offset, true);
-        let result = platform::read_file_at(self.file_for(path), buffer, offset);
+        let result = platform::read_data_file_at(self.data_file_for(path), buffer, offset);
         if let Ok(bytes) = result
             && bytes != 0
         {
@@ -462,8 +484,9 @@ impl PositionedIo for DataFileHandles {
         let path = self.select_path(buffer.cast_const(), length, offset, true);
         // SAFETY: the caller supplies a writable destination for `length`
         // bytes; the selected descriptor is held by `self` for this call.
-        let result =
-            unsafe { platform::read_file_at_uninit(self.file_for(path), buffer, length, offset) };
+        let result = unsafe {
+            platform::read_data_file_at_uninit(self.data_file_for(path), buffer, length, offset)
+        };
         if let Ok(bytes) = result
             && bytes != 0
         {
@@ -479,7 +502,7 @@ impl PositionedIo for DataFileHandles {
             offset,
             point == WritePoint::Record,
         );
-        let result = platform::write_file_at(self.file_for(path), buffer, offset);
+        let result = platform::write_data_file_at(self.data_file_for(path), buffer, offset);
         if let Ok(bytes) = result
             && bytes != 0
         {
@@ -487,6 +510,10 @@ impl PositionedIo for DataFileHandles {
         }
         result
     }
+}
+
+pub fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
+    platform::replace_file(source, destination)
 }
 
 pub fn sync_parent_dir(directory: &Path) -> io::Result<()> {
@@ -857,17 +884,17 @@ pub mod testing {
         }
     }
 
-    cfg_unix! {
-        fn kill_after<T>(result: io::Result<T>) -> io::Result<T> {
-            match result {
-                Ok(_) => kill_process(),
-                Err(error) => Err(error),
-            }
+    #[cfg(unix)]
+    fn kill_after<T>(result: io::Result<T>) -> io::Result<T> {
+        match result {
+            Ok(_) => kill_process(),
+            Err(error) => Err(error),
         }
+    }
 
-        pub fn kill_process() -> ! {
-            platform::kill_process()
-        }
+    #[cfg(unix)]
+    pub fn kill_process() -> ! {
+        platform::kill_process()
     }
 }
 

@@ -16,6 +16,8 @@ use std::error;
 use std::fmt;
 use std::io;
 
+use crate::io::file::is_lock_contention;
+
 /// Stable, actionable classification for a C² failure.
 ///
 /// Match this value instead of parsing [`Error`]'s display text or branching
@@ -227,6 +229,7 @@ fn classify(operation: ErrorOperation, source: &io::Error) -> ErrorKind {
         {
             ErrorKind::Busy
         }
+        _ if operation == ErrorOperation::Open && is_lock_contention(source) => ErrorKind::Busy,
         io::ErrorKind::WouldBlock if source.raw_os_error().is_some() => ErrorKind::Io,
         io::ErrorKind::WouldBlock if has_bounded_admission(operation) => ErrorKind::Overloaded,
         io::ErrorKind::WouldBlock | io::ErrorKind::AlreadyExists => ErrorKind::Internal,

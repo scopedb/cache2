@@ -14,43 +14,157 @@
 
 //! Windows file-system primitives for cache files.
 
+use std::cell::RefCell;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io;
 use std::mem;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 #[cfg(test)]
 use std::os::windows::fs::symlink_file;
 use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::FromRawHandle;
 use std::path::Path;
+use std::ptr;
 
+use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::Foundation::ERROR_HANDLE_EOF;
+use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
 use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
 use windows_sys::Win32::Foundation::ERROR_NOT_LOCKED;
 #[cfg(test)]
 use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
 use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
 use windows_sys::Win32::Storage::FileSystem::FILE_ALLOCATION_INFO;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
+use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_WRITE;
+use windows_sys::Win32::Storage::FileSystem::FILE_ID_INFO;
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
 use windows_sys::Win32::Storage::FileSystem::FileAllocationInfo;
+use windows_sys::Win32::Storage::FileSystem::FileIdInfo;
 use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
+use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandleEx;
 use windows_sys::Win32::Storage::FileSystem::LOCKFILE_EXCLUSIVE_LOCK;
 use windows_sys::Win32::Storage::FileSystem::LOCKFILE_FAIL_IMMEDIATELY;
 use windows_sys::Win32::Storage::FileSystem::LockFileEx;
+use windows_sys::Win32::Storage::FileSystem::MOVEFILE_REPLACE_EXISTING;
+use windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH;
+use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+use windows_sys::Win32::Storage::FileSystem::ReOpenFile;
 use windows_sys::Win32::Storage::FileSystem::ReadFile;
 use windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle;
 use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
 use windows_sys::Win32::Storage::FileSystem::WriteFile;
+use windows_sys::Win32::System::IO::GetOverlappedResult;
 use windows_sys::Win32::System::IO::OVERLAPPED;
+use windows_sys::Win32::System::Threading::CreateEventW;
+use windows_sys::Win32::System::Threading::ResetEvent;
 
 use crate::io::file::FileIdentity;
 
 // Sentinel byte past any practical NTFS extent so the exclusive lock behaves
 // like advisory flock without blocking independent file inspection or test reads.
 const LOCK_SENTINEL_OFFSET: u64 = i64::MAX as u64;
+
+/// Independent kernel `FILE_OBJECT` opened with `FILE_FLAG_OVERLAPPED` so
+/// read, write, and reclaim lanes and concurrent workers do not serialize on
+/// Windows synchronous handle locks.
+pub struct DataFile {
+    io: File,
+    lock_holder: Option<File>,
+}
+
+impl DataFile {
+    #[cfg(test)]
+    pub fn from_file(file: File) -> io::Result<Self> {
+        Ok(Self {
+            io: reopen_overlapped(&file)?,
+            lock_holder: Some(file),
+        })
+    }
+
+    pub fn from_locked_file(file: &File) -> io::Result<Self> {
+        Ok(Self {
+            io: reopen_overlapped(file)?,
+            lock_holder: Some(file.try_clone()?),
+        })
+    }
+
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            io: reopen_overlapped(&self.io)?,
+            lock_holder: self.lock_holder.as_ref().map(File::try_clone).transpose()?,
+        })
+    }
+}
+
+struct ThreadEvent(HANDLE);
+
+impl Drop for ThreadEvent {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was returned by `CreateEventW` and is closed once
+        // when the owning worker thread exits.
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+fn reopen_overlapped(file: &File) -> io::Result<File> {
+    // SAFETY: `file` owns a valid Windows handle. `ReOpenFile` creates a
+    // distinct `FILE_OBJECT` for the same open file without resolving paths.
+    let handle = unsafe {
+        ReOpenFile(
+            file.as_raw_handle() as HANDLE,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_FLAG_OVERLAPPED,
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `ReOpenFile` returned a fresh owned handle distinct from null
+    // and `INVALID_HANDLE_VALUE`.
+    Ok(unsafe { File::from_raw_handle(handle.cast()) })
+}
+
+fn with_thread_event<T>(operation: impl FnOnce(HANDLE) -> io::Result<T>) -> io::Result<T> {
+    thread_local! {
+        static EVENT: RefCell<Option<ThreadEvent>> = const { RefCell::new(None) };
+    }
+
+    EVENT.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let event = match &*guard {
+            Some(existing) => existing.0,
+            None => {
+                // SAFETY: unnamed manual-reset event with default security and
+                // initial non-signaled state.
+                let created = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+                if created.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                guard.insert(ThreadEvent(created)).0
+            }
+        };
+        // SAFETY: `event` is a valid manual-reset event handle owned exclusively
+        // by the current thread for this synchronous wait.
+        if unsafe { ResetEvent(event) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        operation(event)
+    })
+}
 
 pub fn open_regular(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
     let file = options
@@ -96,17 +210,37 @@ fn file_information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
 }
 
 pub fn file_identity(file: &File) -> io::Result<FileIdentity> {
-    let info = file_information(file)?;
+    let mut info = FILE_ID_INFO::default();
+    let size = u32::try_from(mem::size_of::<FILE_ID_INFO>()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file id info struct size exceeds u32",
+        )
+    })?;
+    // SAFETY: `file` owns a valid Windows handle and `info` points to writable
+    // storage of exact byte length `size`.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as HANDLE,
+            FileIdInfo,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
     Ok(FileIdentity::new(
-        u64::from(info.dwVolumeSerialNumber),
-        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        info.VolumeSerialNumber,
+        u128::from_le_bytes(info.FileId.Identifier),
     ))
 }
 
-fn overlapped_at(offset: u64) -> OVERLAPPED {
+fn overlapped_at(offset: u64, event: HANDLE) -> OVERLAPPED {
     let mut overlapped = OVERLAPPED::default();
     overlapped.Anonymous.Anonymous.Offset = offset as u32;
     overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+    overlapped.hEvent = event;
     overlapped
 }
 
@@ -147,7 +281,7 @@ pub fn preallocate(file: &File, len: u64) -> io::Result<()> {
 }
 
 pub fn lock_file_exclusive(file: &File) -> io::Result<()> {
-    let mut overlapped = overlapped_at(LOCK_SENTINEL_OFFSET);
+    let mut overlapped = overlapped_at(LOCK_SENTINEL_OFFSET, ptr::null_mut());
     // SAFETY: `file` owns a valid handle and `overlapped` remains live for the
     // non-blocking `LockFileEx` call.
     let ok = unsafe {
@@ -161,21 +295,14 @@ pub fn lock_file_exclusive(file: &File) -> io::Result<()> {
         )
     };
     if ok != 0 {
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) {
-        Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "cache file is already locked",
-        ))
+        Ok(())
     } else {
-        Err(error)
+        Err(io::Error::last_os_error())
     }
 }
 
 pub fn unlock_file(file: &File) -> io::Result<()> {
-    let mut overlapped = overlapped_at(LOCK_SENTINEL_OFFSET);
+    let mut overlapped = overlapped_at(LOCK_SENTINEL_OFFSET, ptr::null_mut());
     // SAFETY: `file` owns a valid handle and `overlapped` remains live for the
     // synchronous `UnlockFileEx` call.
     let ok = unsafe { UnlockFileEx(file.as_raw_handle() as HANDLE, 0, 1, 0, &raw mut overlapped) };
@@ -190,61 +317,26 @@ pub fn unlock_file(file: &File) -> io::Result<()> {
     }
 }
 
-pub fn read_file_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
-    // SAFETY: `buffer` is valid for writes of `buffer.len()` bytes.
-    unsafe { read_file_at_uninit(file, buffer.as_mut_ptr(), buffer.len(), offset) }
+pub fn is_lock_contention(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::AlreadyExists
+    ) || error.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32)
 }
 
-pub fn write_file_at(file: &File, buffer: &[u8], offset: u64) -> io::Result<usize> {
+pub fn read_file_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
     if buffer.is_empty() {
         return Ok(0);
     }
     let count = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
-    let mut written = 0_u32;
-    let mut overlapped = overlapped_at(offset);
-    // SAFETY: `file` owns a valid handle, `buffer` is readable for `count`
-    // bytes, and `written` and `overlapped` remain live for the call.
-    let ok = unsafe {
-        WriteFile(
-            file.as_raw_handle() as HANDLE,
-            buffer.as_ptr(),
-            count,
-            &raw mut written,
-            &raw mut overlapped,
-        )
-    };
-    if ok == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(written as usize)
-    }
-}
-
-/// Reads into storage that may not yet be initialized.
-///
-/// # Safety
-///
-/// `buffer` must be valid for writes of `length` bytes and remain live for the
-/// duration of the call.
-pub unsafe fn read_file_at_uninit(
-    file: &File,
-    buffer: *mut u8,
-    length: usize,
-    offset: u64,
-) -> io::Result<usize> {
-    if length == 0 {
-        return Ok(0);
-    }
-    let count = u32::try_from(length).unwrap_or(u32::MAX);
     let mut read = 0_u32;
-    let mut overlapped = overlapped_at(offset);
-    // SAFETY: the caller guarantees that `buffer` is writable for `length`
-    // bytes (`>= count`), `file` owns a valid handle, and `read` and
-    // `overlapped` remain live for the duration of the call.
+    let mut overlapped = overlapped_at(offset, ptr::null_mut());
+    // SAFETY: `file` owns a valid synchronous handle, `buffer` is writable for
+    // `count` bytes, and `read` and `overlapped` remain live for the call.
     let ok = unsafe {
         ReadFile(
             file.as_raw_handle() as HANDLE,
-            buffer,
+            buffer.as_mut_ptr(),
             count,
             &raw mut read,
             &raw mut overlapped,
@@ -261,9 +353,161 @@ pub unsafe fn read_file_at_uninit(
     }
 }
 
+pub fn write_file_at(file: &File, buffer: &[u8], offset: u64) -> io::Result<usize> {
+    if buffer.is_empty() {
+        return Ok(0);
+    }
+    let count = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
+    let mut written = 0_u32;
+    let mut overlapped = overlapped_at(offset, ptr::null_mut());
+    // SAFETY: `file` owns a valid synchronous handle, `buffer` is readable for
+    // `count` bytes, and `written` and `overlapped` remain live for the call.
+    let ok = unsafe {
+        WriteFile(
+            file.as_raw_handle() as HANDLE,
+            buffer.as_ptr(),
+            count,
+            &raw mut written,
+            &raw mut overlapped,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(written as usize)
+    }
+}
+
+pub fn read_data_file_at(file: &DataFile, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+    // SAFETY: `buffer` is valid for writes of `buffer.len()` bytes.
+    unsafe { read_data_file_at_uninit(file, buffer.as_mut_ptr(), buffer.len(), offset) }
+}
+
+pub fn write_data_file_at(file: &DataFile, buffer: &[u8], offset: u64) -> io::Result<usize> {
+    if buffer.is_empty() {
+        return Ok(0);
+    }
+    let count = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
+    let handle = file.io.as_raw_handle() as HANDLE;
+    with_thread_event(|event| {
+        let mut overlapped = overlapped_at(offset, event);
+        // SAFETY: `handle` is an open overlapped file handle, `buffer` stays
+        // live and readable until `GetOverlappedResult` completes below, and
+        // `overlapped` with `event` remains live for the duration of the call.
+        let ok = unsafe {
+            WriteFile(
+                handle,
+                buffer.as_ptr(),
+                count,
+                ptr::null_mut(),
+                &raw mut overlapped,
+            )
+        };
+        if ok == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+                return Err(error);
+            }
+        }
+        let mut transferred = 0_u32;
+        // SAFETY: waits until the overlapped operation completes so callers
+        // never drop or reuse `buffer` while kernel I/O is still active.
+        let done =
+            unsafe { GetOverlappedResult(handle, &raw const overlapped, &raw mut transferred, 1) };
+        if done == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(transferred as usize)
+        }
+    })
+}
+
+/// Reads into storage that may not yet be initialized.
+///
+/// # Safety
+///
+/// `buffer` must be valid for writes of `length` bytes and remain live for the
+/// duration of the call.
+pub unsafe fn read_data_file_at_uninit(
+    file: &DataFile,
+    buffer: *mut u8,
+    length: usize,
+    offset: u64,
+) -> io::Result<usize> {
+    if length == 0 {
+        return Ok(0);
+    }
+    let count = u32::try_from(length).unwrap_or(u32::MAX);
+    let handle = file.io.as_raw_handle() as HANDLE;
+    with_thread_event(|event| {
+        let mut overlapped = overlapped_at(offset, event);
+        // SAFETY: `handle` is an open overlapped file handle, `buffer` is
+        // writable for `length` bytes (`>= count`) until `GetOverlappedResult`
+        // completes below, and `overlapped` remains live throughout.
+        let ok = unsafe { ReadFile(handle, buffer, count, ptr::null_mut(), &raw mut overlapped) };
+        if ok == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) {
+                return Ok(0);
+            }
+            if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+                return Err(error);
+            }
+        }
+        let mut transferred = 0_u32;
+        // SAFETY: waits until the overlapped read finishes so `buffer` holds
+        // initialized bytes and is no longer accessed by kernel I/O.
+        let done =
+            unsafe { GetOverlappedResult(handle, &raw const overlapped, &raw mut transferred, 1) };
+        if done != 0 {
+            return Ok(transferred as usize);
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) {
+            Ok(0)
+        } else {
+            Err(error)
+        }
+    })
+}
+
+pub fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
+    let source_wide = encode_wide_path(source)?;
+    let destination_wide = encode_wide_path(destination)?;
+    // SAFETY: both pointers reference NUL-terminated UTF-16 strings that stay
+    // live across the synchronous write-through replacement call.
+    let ok = unsafe {
+        MoveFileExW(
+            source_wide.as_ptr(),
+            destination_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn encode_wide_path(path: &Path) -> io::Result<Vec<u16>> {
+    let mut encoded = Vec::new();
+    for unit in path.as_os_str().encode_wide() {
+        if unit == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path contains an interior NUL character",
+            ));
+        }
+        encoded.push(unit);
+    }
+    encoded.push(0);
+    Ok(encoded)
+}
+
 pub fn sync_parent_dir(_directory: &Path) -> io::Result<()> {
-    // Windows has no user-space directory fsync; NTFS journals rename metadata
-    // in the volume log.
+    // Recovery image installation already passes `MOVEFILE_WRITE_THROUGH` on
+    // `MoveFileExW`, and Windows has no user-space directory fsync.
     Ok(())
 }
 
