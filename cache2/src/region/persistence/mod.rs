@@ -813,6 +813,9 @@ where
     let encoded = format_data
         .encode()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid data format"))?;
+    // Reject unsupported file attributes (such as NTFS compression or sparse
+    // flags) before truncating existing state or data extents.
+    file.verify_supported_attributes()?;
     state.set_len(0)?;
     state.sync(SyncPoint::StateReset, SyncMode::Data)?;
     file.set_len(0)?;

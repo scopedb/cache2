@@ -31,6 +31,7 @@ use std::ptr;
 
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::Foundation::ERROR_HANDLE_EOF;
+use windows_sys::Win32::Foundation::ERROR_INVALID_USER_BUFFER;
 use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
 use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
 use windows_sys::Win32::Foundation::ERROR_NOT_ENOUGH_QUOTA;
@@ -276,6 +277,17 @@ fn file_standard_info(file: &File) -> io::Result<FILE_STANDARD_INFO> {
     }
 }
 
+pub fn verify_supported_attributes(file: &File) -> io::Result<()> {
+    let attributes = file_information(file)?.dwFileAttributes;
+    if (attributes & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE)) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "compressed or sparse Windows files cannot guarantee physical preallocation",
+        ));
+    }
+    Ok(())
+}
+
 pub fn verify_preallocated(file: &File, len: u64) -> io::Result<()> {
     if len == 0 {
         return Ok(());
@@ -286,13 +298,7 @@ pub fn verify_preallocated(file: &File, len: u64) -> io::Result<()> {
             "preallocation length exceeds Windows file length",
         )
     })?;
-    let attributes = file_information(file)?.dwFileAttributes;
-    if (attributes & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE)) != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "compressed or sparse Windows files cannot guarantee physical preallocation",
-        ));
-    }
+    verify_supported_attributes(file)?;
     let allocated = file_standard_info(file)?.AllocationSize;
     if allocated < windows_len {
         return Err(io::Error::new(
@@ -313,13 +319,7 @@ pub fn preallocate(file: &File, len: u64) -> io::Result<()> {
             "preallocation length exceeds Windows file length",
         )
     })?;
-    let attributes = file_information(file)?.dwFileAttributes;
-    if (attributes & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE)) != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "compressed or sparse Windows files cannot guarantee physical preallocation",
-        ));
-    }
+    verify_supported_attributes(file)?;
     file.set_len(0)?;
     let info = FILE_ALLOCATION_INFO {
         AllocationSize: windows_len,
@@ -396,7 +396,12 @@ pub fn is_lock_contention(error: &io::Error) -> bool {
 
 pub fn is_read_resource_exhaustion(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::OutOfMemory
-        || error.raw_os_error() == Some(ERROR_NOT_ENOUGH_QUOTA as i32)
+        || matches!(
+            error.raw_os_error(),
+            Some(code)
+                if code == ERROR_NOT_ENOUGH_QUOTA as i32
+                    || code == ERROR_INVALID_USER_BUFFER as i32
+        )
 }
 
 pub fn read_file_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
@@ -662,10 +667,12 @@ mod tests {
     }
 
     #[test]
-    fn quota_exhaustion_is_recognized_as_read_resource_pressure() {
-        let error = io::Error::from_raw_os_error(ERROR_NOT_ENOUGH_QUOTA as i32);
-        assert!(is_read_resource_exhaustion(&error));
-        assert_eq!(error.raw_os_error(), Some(ERROR_NOT_ENOUGH_QUOTA as i32));
+    fn read_resource_exhaustion_recognizes_quota_and_user_buffer_errors() {
+        for code in [ERROR_NOT_ENOUGH_QUOTA, ERROR_INVALID_USER_BUFFER] {
+            let error = io::Error::from_raw_os_error(code as i32);
+            assert!(is_read_resource_exhaustion(&error));
+            assert_eq!(error.raw_os_error(), Some(code as i32));
+        }
     }
 
     #[test]

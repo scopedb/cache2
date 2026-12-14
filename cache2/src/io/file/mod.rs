@@ -337,6 +337,9 @@ pub trait StorageFile: PositionedIo {
     fn preallocate(&self, len: u64) -> io::Result<()> {
         self.set_len(len)
     }
+    fn verify_supported_attributes(&self) -> io::Result<()> {
+        Ok(())
+    }
     fn verify_preallocated(&self, _len: u64) -> io::Result<()> {
         Ok(())
     }
@@ -431,6 +434,10 @@ impl StorageFile for CacheFile {
 
     fn preallocate(&self, len: u64) -> io::Result<()> {
         platform::preallocate(&self.file, len)
+    }
+
+    fn verify_supported_attributes(&self) -> io::Result<()> {
+        platform::verify_supported_attributes(&self.file)
     }
 
     fn verify_preallocated(&self, len: u64) -> io::Result<()> {
@@ -869,6 +876,10 @@ pub mod testing {
 
         fn set_len(&self, len: u64) -> io::Result<()> {
             self.inner.set_len(len)
+        }
+
+        fn verify_supported_attributes(&self) -> io::Result<()> {
+            self.inner.verify_supported_attributes()
         }
 
         fn verify_preallocated(&self, len: u64) -> io::Result<()> {

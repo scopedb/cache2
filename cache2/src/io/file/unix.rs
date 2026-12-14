@@ -178,6 +178,10 @@ pub fn preallocate(file: &File, len: u64) -> io::Result<()> {
     }
 }
 
+pub fn verify_supported_attributes(_file: &File) -> io::Result<()> {
+    Ok(())
+}
+
 pub fn verify_preallocated(_file: &File, _len: u64) -> io::Result<()> {
     Ok(())
 }

@@ -16,9 +16,12 @@
 //!
 //! The runtime index deliberately does not persist a Rust structure. Every
 //! slot is encoded field-by-field in little-endian order, and every 4 KiB page
-//! carries an independently verifiable header and CRC32C. A recovered image is
-//! mapped writable with `MAP_PRIVATE`: reads initially use the clean image and
-//! runtime mutations become private copy-on-write pages.
+//! carries an independently verifiable header and CRC32C. On Unix, a recovered
+//! image is mapped writable with `MAP_PRIVATE`: reads initially use the clean
+//! image and runtime mutations become private copy-on-write pages. On Windows,
+//! warm recovery reads the complete index image eagerly into a private heap
+//! buffer in MiB batches during open, incurring O(slot-count) upfront I/O
+//! before the cache begins serving requests while keeping page validation lazy.
 
 use std::cell::UnsafeCell;
 use std::error;
@@ -1013,12 +1016,16 @@ const fn slot_offset(page: usize, slot_in_page: usize) -> usize {
         + slot_in_page * INDEX_IMAGE_SLOT_SIZE
 }
 
-/// Canonically sharded views over one anonymous or MAP_PRIVATE index image.
+/// Canonically sharded views over one anonymous or recovered index image.
 ///
 /// Every view owns its physical counters and is protected by one range lock;
-/// all views share a single backing mapping, page-validation table, and sticky
-/// image-health state. Mapping and warm-image work are therefore O(partitions), not
-/// O(slots), until a slot page is actually touched.
+/// all views share a single backing buffer or mapping, page-validation table,
+/// and sticky image-health state. On Unix (`MAP_PRIVATE`), mapping and
+/// warm-image startup work are O(partitions) until a slot page is actually
+/// touched. On Windows, warm recovery reads the complete index image eagerly
+/// into a private heap buffer during open (O(slot-count) upfront I/O, which can
+/// be material for multi-GiB indexes) while page checksum validation remains
+/// lazy on first access.
 pub struct PartitionedIndexStorage {
     slot_count: usize,
     ranges: Box<[IndexPartitionRange]>,
