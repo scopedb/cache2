@@ -65,7 +65,7 @@ use cache2::StorageOptions;
 use logforth::append::Stderr;
 use logforth::bridge::log::LogBridge;
 use logforth::filter::rustlog::RustLogFilterBuilder;
-use logforth::layout::JsonLayout;
+use logforth::layout::json::JsonLayout;
 use tokio::runtime::Builder;
 use tokio::runtime::Handle;
 use tokio::runtime::Runtime;
@@ -634,17 +634,16 @@ fn run_benchmark() -> io::Result<()> {
 }
 
 fn init_logforth() -> io::Result<()> {
-    let logger = logforth::core::builder()
-        .dispatch(|dispatch| {
-            dispatch
-                .filter(RustLogFilterBuilder::from_default_env().build())
-                .append(Stderr::default().with_layout(JsonLayout::default()))
-        })
+    let filter = RustLogFilterBuilder::from_default_env()
+        .map_err(|error| io::Error::other(error.to_string()))?
         .build();
-    log::set_boxed_logger(Box::new(LogBridge::new(logger)))
-        .map_err(|error| io::Error::other(error.to_string()))?;
-    log::set_max_level(log::LevelFilter::Trace);
-    Ok(())
+    let logger = logforth::builder()
+        .filter(filter)
+        .append(Stderr::new().layout(JsonLayout::new()))
+        .build();
+    LogBridge::new(logger)
+        .try_install()
+        .map_err(|error| io::Error::other(error.to_string()))
 }
 
 fn open_cache(runtime: &Runtime, files: &BenchFiles, config: &CacheConfig) -> io::Result<Cache> {

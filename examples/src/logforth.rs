@@ -22,7 +22,7 @@ use cache2::StorageOptions;
 use logforth::append::Stderr;
 use logforth::bridge::log::LogBridge;
 use logforth::filter::rustlog::RustLogFilterBuilder;
-use logforth::layout::JsonLayout;
+use logforth::layout::json::JsonLayout;
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> io::Result<()> {
@@ -44,14 +44,14 @@ async fn main() -> io::Result<()> {
 }
 
 fn init_logforth() {
-    let logger = logforth::core::builder()
-        .dispatch(|dispatch| {
-            dispatch
-                .filter(RustLogFilterBuilder::from_default_env().build())
-                .append(Stderr::default().with_layout(JsonLayout::default()))
-        })
+    let filter = RustLogFilterBuilder::from_default_env()
+        .expect("RUST_LOG must contain a valid filter")
         .build();
-    log::set_boxed_logger(Box::new(LogBridge::new(logger)))
+    let logger = logforth::builder()
+        .filter(filter)
+        .append(Stderr::new().layout(JsonLayout::new()))
+        .build();
+    LogBridge::new(logger)
+        .try_install()
         .expect("logforth must be installed before another global logger");
-    log::set_max_level(log::LevelFilter::Trace);
 }
