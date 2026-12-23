@@ -6,7 +6,7 @@ This guide explains the interactions between `StorageLayout` and `RuntimeOptions
 
 For a first integration, start with [Getting started](README.md). For shutdown, recovery, and metric export, see [Operating a cache](OPERATIONS.md).
 
-- [Construct a configuration](#configuration-lifecycle) and [measure the workload](#measure-the-workload-envelope-first).
+- [Construct a configuration](#configuration-lifecycle), [use the scale-sizing planner](#scale-sizing-planner), and [measure the workload](#measure-the-workload-envelope-first).
 - Size [memory](#resource-model), [persistent storage](#persistent-layout), and [runtime concurrency](#runtime-topology).
 - Choose a [starting profile](#goal-oriented-profiles), interpret [diagnostics](#diagnostic-map), and follow the [tuning sequence](#tuning-sequence).
 - Check [hard bounds](#hard-configuration-bounds), [background recovery](#background-io-recovery), and [adaptive fill admission](#adaptive-fill-admission).
@@ -47,6 +47,26 @@ let adjusted = CacheConfig::new(config.storage().clone(), runtime)?;
 | Build storage                | `BuildStorage`  | Invalid or unrepresentable geometry/index, disk-accounting overflow, bounded layout allocation           |
 | Build complete configuration | `BuildConfig`   | Runtime limits, Region/shard compatibility, build/platform support, insufficient managed memory          |
 | Open cache                   | `Open`          | File locks, filesystem/device capabilities, recovery, actual allocation, runtime binding, worker startup |
+
+## Scale-sizing planner
+
+For most deployments, start with `CacheConfig::plan(CachePlanSpec::new(capacity_bytes, workload, media))` instead of hand-tuning every knob from defaults. The planner detects host and Linux cgroup v2/v1 CPU and memory limits via `HostResources::detect()`, explicitly sizes the L2 index from a `WorkloadProfile` (`SmallObjects16KiB`, `Columnar64KiB`, `LargeBlobs256KiB`, or `Custom { avg_entry_bytes }`), selects media-safe I/O defaults from `StorageMedia` (`LocalNvme`, `CloudBlockVolume`, or `BufferedFs`), fits L1 and dynamic read headroom inside the memory budget, and returns both a validated `CacheConfig` and an exact `CacheResourceBreakdown` with a printable sizing table.
+
+```rust
+use cache2::{Cache, CacheConfig, CachePlanSpec, StorageMedia, WorkloadProfile};
+
+let mut spec = CachePlanSpec::new(
+    10 * 1024 * 1024 * 1024 * 1024, // 10 TiB
+    WorkloadProfile::Columnar64KiB,
+    StorageMedia::LocalNvme,
+);
+spec.memory_budget_bytes = Some(32 * 1024 * 1024 * 1024); // optional hard ceiling
+let plan = CacheConfig::plan(spec)?;
+println!("{plan}");
+let cache = Cache::open("cache.data", plan.config).await?;
+```
+
+Passing `WorkloadProfile::Columnar64KiB` eliminates the silent 16 KiB index-oversizing footgun: at 10 TiB, `expected_entries` is sized to `167,772,160` (`~2.54 GiB` index image) rather than `671,088,640` (`~10.16 GiB`). On Linux, `StorageMedia::LocalNvme` selects `IoMode::Direct`, scales POSIX read workers up to 32 (instead of the static 4-worker default), sets a 500 ms foreground `read_io_timeout`, enables `FillControlOptions::Adaptive`, and keeps background checkpoints active. When `memory_budget_bytes` is tight, L1 shrinks gracefully down to `0` before rejecting infeasible budgets with `ErrorKind::InvalidInput`. For deterministic planning or tests, set `spec.host_resources = Some(HostResources::new(cpu_cores, total_memory_bytes))`.
 
 ## Measure the workload envelope first
 

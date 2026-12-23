@@ -57,7 +57,7 @@ async fn main() -> Result<(), Error> {
 - When the source is expensive, try [`RuntimeOptions::high_hit_rate()`](CONFIGURATION.md#hit-rate-oriented). It enables extra bounded work and a short L2 queue. Handle explicit overload and measure end-to-end latency.
 - Successful `put` and `put_l2` calls admit work into bounded memory. `drain` waits for accepted Region writes and L2 publication; it does not publish a restart image.
 - `close_warm` publishes a clean recovery image. `close_fast`, drop, and an unclean exit make the next open a cold start. Prefer explicit async close because drop can block. See [Operating a cache](OPERATIONS.md#shutdown-and-restart).
-- Configuration construction performs no file access and needs no runtime. Inspect `StorageLayout::peak_disk_bytes()` and `CacheConfig::minimum_memory_bytes()` before opening, then leave memory headroom for concurrent reads and retained values. See [Configuration](CONFIGURATION.md).
+- Configuration construction performs no file access and needs no runtime. Start with `CacheConfig::plan(CachePlanSpec::new(capacity, workload, media))` for hardware/cgroup-aware sizing and media-safe defaults, or build `StorageOptions` and `RuntimeOptions` manually. Inspect `StorageLayout::peak_disk_bytes()` and `CacheConfig::minimum_memory_bytes()` before opening, then leave memory headroom for concurrent reads and retained values. See [Configuration](CONFIGURATION.md).
 
 ## Platform support
 

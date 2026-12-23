@@ -38,6 +38,8 @@ const TRANSITION_SIZE_CLASS_STEPS: u32 = 13;
 const LOG_SIZE_CLASS_FIRST_CODE: u32 = 46;
 const LOG_SIZE_CLASS_FIRST_EXPONENT: u32 = 6;
 const LOG_SIZE_CLASS_STEPS: u32 = 15;
+const DIRECT_IO_SIZE_CLASS_FIRST_CODE: u32 = 121;
+const DIRECT_IO_SIZE_CLASS_ALIGNMENT: u32 = 4096;
 const RECORD_SIZE_CLASS_UPPER_BOUNDS: [u32; 256] = build_record_size_class_upper_bounds();
 
 const MAX_REGION_ID: u32 = REGION_MASK as u32;
@@ -126,7 +128,7 @@ fn record_size_class(record_len: u32) -> Option<u8> {
         return None;
     }
     let units = record_len / RECORD_LEN_ALIGNMENT;
-    let code = if units <= EXACT_SIZE_CLASS_UNITS {
+    let mut code = if units <= EXACT_SIZE_CLASS_UNITS {
         units
     } else if units <= TRANSITION_SIZE_CLASS_UNITS {
         let step = ((units - EXACT_SIZE_CLASS_UNITS - 1) * TRANSITION_SIZE_CLASS_STEPS
@@ -142,6 +144,11 @@ fn record_size_class(record_len: u32) -> Option<u8> {
             + step
             - 1
     };
+    if code >= DIRECT_IO_SIZE_CLASS_FIRST_CODE
+        && RECORD_SIZE_CLASS_UPPER_BOUNDS[code as usize] < record_len
+    {
+        code += 1;
+    }
     u8::try_from(code).ok()
 }
 
@@ -167,7 +174,14 @@ const fn build_record_size_class_upper_bounds() -> [u32; 256] {
             let base = 1_u32 << exponent;
             base + (step * base).div_ceil(LOG_SIZE_CLASS_STEPS)
         };
-        bounds[class as usize] = units * RECORD_LEN_ALIGNMENT;
+        let mut bytes = units * RECORD_LEN_ALIGNMENT;
+        // Align size-class upper bounds above 64 KiB down to 4 KiB page
+        // boundaries so O_DIRECT reads of common 64 KiB+ records (payload +
+        // header + key) do not spill a few hundred bytes into an extra page.
+        if class >= DIRECT_IO_SIZE_CLASS_FIRST_CODE {
+            bytes -= bytes % DIRECT_IO_SIZE_CLASS_ALIGNMENT;
+        }
+        bounds[class as usize] = bytes;
         class += 1;
     }
     bounds
@@ -277,5 +291,25 @@ mod tests {
         assert_eq!(previous_upper, MAX_RECORD_LEN);
         assert_eq!(record_size_class(0), None);
         assert_eq!(record_size_class_upper_bound(0), None);
+    }
+
+    #[test]
+    fn size_classes_above_64kib_are_4kib_aligned_for_direct_io() {
+        assert_eq!(record_size_class_upper_bound(120), Some(65_536));
+        assert_eq!(record_size_class_upper_bound(121), Some(69_632));
+        for class in 120..=u8::MAX {
+            let upper = record_size_class_upper_bound(class).unwrap();
+            assert_eq!(
+                upper % DIRECT_IO_SIZE_CLASS_ALIGNMENT,
+                0,
+                "class {class} upper bound {upper} must be 4 KiB aligned"
+            );
+        }
+        // A 64 KiB value + 48 B header + 16..64 B key rounds to 65,600..65,648 B.
+        for record_len in [65_600_u32, 65_632, 65_664] {
+            let class = record_size_class(record_len).unwrap();
+            assert_eq!(class, 121);
+            assert_eq!(record_size_class_upper_bound(class), Some(17 * 4096));
+        }
     }
 }
