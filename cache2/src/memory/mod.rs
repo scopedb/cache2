@@ -943,6 +943,23 @@ impl MemoryStore {
         true
     }
 
+    /// Exact-key cleanup regardless of sequence number, used on the cold
+    /// failure path when L2 cannot allocate a deletion sequence (such as after
+    /// entering `MissOnly` or `Failed`).
+    pub fn delete_unconditional(&self, hash: u64, key: &[u8]) -> bool {
+        if self.entry_capacity == 0 {
+            return true;
+        }
+        let shard_id = self.route(hash);
+        let Ok(mut shard) = self.shards[shard_id].lock() else {
+            return false;
+        };
+        if let Some(index) = shard.find(hash, key) {
+            shard.remove_slot(index);
+        }
+        true
+    }
+
     pub fn lookup(&self, hash: u64, key: &[u8]) -> MemoryLookup {
         let shard_id = self.route(hash);
         if self.entry_capacity == 0 {

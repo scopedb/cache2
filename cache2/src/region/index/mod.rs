@@ -393,6 +393,16 @@ impl RegionIndex {
         self.remove_matching(hash, Some(old_location), false)
     }
 
+    /// Non-waiting conditional removal for best-effort self-healing of a
+    /// corrupt or stale mapping observed on the foreground read path.
+    pub fn try_remove_if_match(
+        &self,
+        hash: u64,
+        old_location: PackedLocation,
+    ) -> Result<bool, IndexStorageError> {
+        self.remove_matching(hash, Some(old_location), true)
+    }
+
     /// Atomically classifies one reclaim candidate under its index partition.
     /// A hot current mapping is retained for a later conditional rewrite;
     /// every other current mapping is removed before the source Region is freed.

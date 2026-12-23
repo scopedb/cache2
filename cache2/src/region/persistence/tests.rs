@@ -54,6 +54,7 @@ use crate::fixtures::assert_pending;
 use crate::fixtures::eventually_admitted;
 use crate::io::background::BackgroundIoAttempt;
 use crate::io::background::IoRecovery;
+use crate::io::engine::CACHE_IO_COMPLETION_TIMEOUT;
 use crate::io::engine::IoEngine;
 use crate::io::file::DataFileHandles;
 use crate::io::file::FileIdentity;
@@ -1462,7 +1463,13 @@ fn seeded_overwrites_validate_reordered_and_damaged_read_completions() {
                 );
                 let buffer = memory.try_read_buffer(desc.read_len).unwrap();
                 let read = regions
-                    .submit_value_read(&engine, engine.try_reserve_read().unwrap(), buffer, desc)
+                    .submit_value_read(
+                        &engine,
+                        engine.try_reserve_read().unwrap(),
+                        buffer,
+                        desc,
+                        CACHE_IO_COMPLETION_TIMEOUT,
+                    )
                     .unwrap();
                 // Fence the physical request before rearming the shared file.
                 // Only delivery to the validator runs on the logical clock.
@@ -2228,4 +2235,127 @@ fn format_empty_data_checks_supported_attributes_before_truncating() {
             .load(std::sync::atomic::Ordering::SeqCst),
         0
     );
+}
+
+#[test]
+fn scan_reclaim_skips_corrupt_tail_and_count_mismatch_without_failing() {
+    let data = data_path_superblock();
+    let regions = RegionStore::from_recovery(
+        PartitionedIndexStorage::anonymous(64).unwrap(),
+        empty_region_metadata(data, 64, 1).unwrap(),
+    )
+    .unwrap();
+    let key = b"good-key";
+    let value = b"good-value";
+    let mut payload = Vec::new();
+    payload.extend_from_slice(key);
+    payload.extend_from_slice(value);
+    let record_len = RecordHeader::aligned_len(key.len(), value.len()).unwrap();
+    let valid_header = RecordHeader {
+        key_len: key.len() as u16,
+        value_len: value.len() as u32,
+        seqno: 2,
+        key_hash: hash_key(data.hash_seed, key),
+        payload_crc: crc_fast::crc32_iscsi(&payload),
+        region_generation: 1,
+        record_len,
+    };
+    let mut valid_record = vec![0_u8; record_len as usize];
+    valid_record[..RECORD_HEADER_SIZE].copy_from_slice(&valid_header.encode());
+    valid_record[RECORD_HEADER_SIZE..RECORD_HEADER_SIZE + payload.len()].copy_from_slice(&payload);
+
+    // 1) Corrupt second record header: scans first valid record, flags corrupt tail.
+    let mut two_records = valid_record.clone();
+    two_records.extend(vec![0xff_u8; record_len as usize]);
+    let receipt = RegionReclaimReceipt {
+        region_id: 0,
+        created_seqno: 1,
+        used_offset: two_records.len() as u64,
+        physical_record_count: 2,
+    };
+    let stats = regions
+        .scan_reclaim(receipt, &two_records, ReinsertBudget::Disabled, |_| {
+            Ok(false)
+        })
+        .unwrap();
+    assert!(stats.corrupt_region);
+    assert_eq!(stats.records_scanned, 1);
+
+    // 2) Mismatched region_generation on first record.
+    let mut wrong_gen = valid_record.clone();
+    let mut bad_header = valid_header;
+    bad_header.region_generation = 99;
+    wrong_gen[..RECORD_HEADER_SIZE].copy_from_slice(&bad_header.encode());
+    let single_receipt = RegionReclaimReceipt {
+        region_id: 0,
+        created_seqno: 1,
+        used_offset: wrong_gen.len() as u64,
+        physical_record_count: 1,
+    };
+    let stats = regions
+        .scan_reclaim(single_receipt, &wrong_gen, ReinsertBudget::Disabled, |_| {
+            Ok(false)
+        })
+        .unwrap();
+    assert!(stats.corrupt_region);
+    assert_eq!(stats.records_scanned, 0);
+
+    // 3) Record length crossing the sealed prefix.
+    let mut overflow_len = valid_record.clone();
+    let mut tall_header = valid_header;
+    tall_header.record_len = record_len + 64;
+    overflow_len[..RECORD_HEADER_SIZE].copy_from_slice(&tall_header.encode());
+    let stats = regions
+        .scan_reclaim(
+            single_receipt,
+            &overflow_len,
+            ReinsertBudget::Disabled,
+            |_| Ok(false),
+        )
+        .unwrap();
+    assert!(stats.corrupt_region);
+    assert_eq!(stats.records_scanned, 0);
+
+    // 4) Valid record bytes, but physical_record_count disagrees.
+    let mismatch_receipt = RegionReclaimReceipt {
+        region_id: 0,
+        created_seqno: 1,
+        used_offset: valid_record.len() as u64,
+        physical_record_count: 2,
+    };
+    let stats = regions
+        .scan_reclaim(
+            mismatch_receipt,
+            &valid_record,
+            ReinsertBudget::Disabled,
+            |_| Ok(false),
+        )
+        .unwrap();
+    assert!(stats.corrupt_region);
+    assert_eq!(stats.records_scanned, 1);
+}
+
+#[test]
+fn consecutive_corrupt_reclaim_regions_reset_on_clean_and_escalate_at_eight() {
+    let data = data_path_superblock();
+    let regions = RegionStore::from_recovery(
+        PartitionedIndexStorage::anonymous(64).unwrap(),
+        empty_region_metadata(data, 64, 1).unwrap(),
+    )
+    .unwrap();
+
+    for _ in 0..7 {
+        regions.record_reclaim_health(true);
+        assert!(regions.is_healthy());
+    }
+    // One clean Region resets the consecutive counter.
+    regions.record_reclaim_health(false);
+    assert!(regions.is_healthy());
+
+    for _ in 0..7 {
+        regions.record_reclaim_health(true);
+        assert!(regions.is_healthy());
+    }
+    regions.record_reclaim_health(true);
+    assert!(!regions.is_healthy());
 }

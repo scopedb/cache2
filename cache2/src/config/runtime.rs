@@ -437,6 +437,13 @@ pub struct RuntimeOptions {
     pub io_mode: IoMode,
     /// Admission policy after an L2 candidate has been selected.
     pub read_admission: ReadAdmission,
+    /// Deadline for each admitted foreground L2 read I/O operation.
+    ///
+    /// Defaults to five seconds. Must be positive and representable as an
+    /// absolute deadline. Does not change background write or reclaim
+    /// deadlines. Repeated foreground read timeouts open a circuit breaker that
+    /// fast-misses subsequent L2 reads while the device recovers.
+    pub read_io_timeout: Duration,
     /// Cache work budget. Defaults to [`CachePolicy::LowLatency`].
     ///
     /// [`Self::read_admission`] controls L2 queueing independently.
@@ -508,6 +515,7 @@ impl Default for RuntimeOptions {
             io_engine: IoEngineOptions::default(),
             io_mode: IoMode::Buffered,
             read_admission: ReadAdmission::Immediate,
+            read_io_timeout: CACHE_IO_COMPLETION_TIMEOUT,
             cache_policy: CachePolicy::LowLatency,
             reclaim_io_timeout: Duration::from_secs(5),
             io_recovery_timeout: None,
@@ -670,6 +678,13 @@ impl RuntimeOptions {
         if self.append_shards == 0 || self.append_shards > MAX_APPEND_SHARDS {
             return Err(invalid_config("append shards must be in 1..=256"));
         }
+        if self.read_io_timeout.is_zero()
+            || Instant::now().checked_add(self.read_io_timeout).is_none()
+        {
+            return Err(invalid_config(
+                "read I/O timeout must be positive and fit an absolute deadline",
+            ));
+        }
         if self.reclaim_io_timeout.is_zero()
             || Instant::now()
                 .checked_add(self.reclaim_io_timeout)
@@ -682,6 +697,7 @@ impl RuntimeOptions {
         if let Some(recovery_timeout) = self.io_recovery_timeout
             && self
                 .reclaim_io_timeout
+                .max(self.read_io_timeout)
                 .max(CACHE_IO_COMPLETION_TIMEOUT)
                 .checked_add(recovery_timeout)
                 .and_then(|timeout| Instant::now().checked_add(timeout))
@@ -963,6 +979,34 @@ mod tests {
             CacheConfig::new(storage, options).unwrap_err().kind(),
             ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn read_timeout_is_validated_at_config_construction() {
+        let storage = StorageOptions::new(1024 * 1024 * 1024).build().unwrap();
+        assert_eq!(
+            RuntimeOptions::default().read_io_timeout,
+            Duration::from_secs(5)
+        );
+        for timeout in [Duration::ZERO, Duration::MAX] {
+            let error = CacheConfig::new(
+                storage.clone(),
+                RuntimeOptions {
+                    read_io_timeout: timeout,
+                    ..RuntimeOptions::default()
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        }
+        CacheConfig::new(
+            storage,
+            RuntimeOptions {
+                read_io_timeout: Duration::from_millis(50),
+                ..RuntimeOptions::default()
+            },
+        )
+        .unwrap();
     }
 
     #[test]

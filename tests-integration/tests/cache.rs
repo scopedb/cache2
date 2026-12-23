@@ -1487,3 +1487,52 @@ async fn tier_latency_modes_are_independent_and_describe_their_scope() {
         cache.close_fast().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn l1_hits_survive_l2_miss_only_and_delete_evicts_l1() {
+    let files = TestCache::new("l1-survives-miss-only");
+    let mut runtime = test_runtime_options(1, 2);
+    runtime.l1_capacity_bytes = 256 * 1024;
+    runtime.write_flush_threshold_bytes = 128 * 1024;
+    let cache = Cache::open(
+        &files.data,
+        CacheConfig::new(test_storage(), runtime).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    cache.put("l1-key", b"in-ram-value").unwrap();
+    cache.put_l2("l2-only", vec![9_u8; 16 * 1024]).unwrap();
+    cache.drain().await.unwrap();
+
+    // Truncate the data file so reading the L2-only key fails and latches MissOnly.
+    OpenOptions::new()
+        .write(true)
+        .open(&files.data)
+        .unwrap()
+        .set_len(4096)
+        .unwrap();
+
+    assert!(cache.get("l2-only").await.unwrap().is_none());
+    let snapshot = cache.snapshot().unwrap();
+    assert_eq!(snapshot.health, CacheHealth::MissOnly);
+    assert_eq!(snapshot.io_failures, 1);
+
+    // L1-resident values remain readable despite L2 being MissOnly.
+    let hit = cache
+        .get("l1-key")
+        .await
+        .unwrap()
+        .expect("L1 value must survive L2 MissOnly");
+    assert_eq!(hit.tier(), CacheTier::L1);
+    assert_eq!(hit.as_ref(), b"in-ram-value");
+    drop(hit);
+
+    // Mutations report the terminal failure, and delete still evicts L1 so a
+    // deleted key never stays alive in RAM.
+    assert!(cache.put("new-key", b"rejected").is_err());
+    assert!(cache.delete("l1-key").is_err());
+    assert!(cache.get("l1-key").await.unwrap().is_none());
+
+    cache.close_fast().await.unwrap();
+}

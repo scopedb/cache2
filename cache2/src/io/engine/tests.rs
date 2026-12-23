@@ -390,6 +390,7 @@ async fn reserved_read_latency_includes_time_before_submission() {
             &engine,
             slot,
             IoOperation::read(read_buffer(&managed_memory(), 4096), 0),
+            CACHE_IO_COMPLETION_TIMEOUT,
         )
         .unwrap()
         .wait(&engine)
@@ -421,6 +422,7 @@ async fn read_slot_waits_for_cancelled_request_to_release_physical_capacity() {
         engine.as_ref(),
         slot,
         IoOperation::read(read_buffer(&managed_memory, 4096), 0),
+        CACHE_IO_COMPLETION_TIMEOUT,
     )
     .unwrap();
     let request_engine = Arc::clone(&engine);

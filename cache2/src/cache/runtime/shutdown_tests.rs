@@ -345,3 +345,45 @@ fn adaptive_pressure_preserves_reads_and_deletes_and_resumes_fills() {
     assert_eq!(runtime.get(b"new").unwrap().unwrap().value(), b"value");
     session.close_fast().unwrap();
 }
+
+#[test]
+fn failed_worker_preserves_l1_hits_and_delete_evicts_l1() {
+    let directory = TestDirectory::new("failed-worker-l1");
+    let config = RuntimeOptions {
+        append_shards: 1,
+        l1_capacity_bytes: 64 * 1024,
+        ..RuntimeOptions::default()
+    };
+    let mut session = CacheSession::for_test_with_options(
+        directory.paths.clone(),
+        test_data_superblock(4096, 4),
+        8,
+        config,
+    )
+    .unwrap();
+    let runtime = session.runtime().unwrap();
+    runtime.put(b"hot", b"ram-value").unwrap();
+    runtime.drain().unwrap();
+
+    for engine in &runtime.state.write_engines {
+        engine.shutdown().unwrap();
+    }
+    eventually_admitted(|| runtime.put_l2(b"trigger-fail", b"value"));
+    assert!(runtime.drain().is_err());
+    assert_eq!(runtime.snapshot().health, CacheHealth::Failed);
+
+    let hit = runtime
+        .get(b"hot")
+        .unwrap()
+        .expect("L1 value stays readable");
+    assert!(hit.is_l1());
+    assert_eq!(hit.value(), b"ram-value");
+    drop(hit);
+
+    assert_eq!(
+        runtime.delete(b"hot").unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
+    assert!(runtime.get(b"hot").unwrap().is_none());
+    assert!(session.close_fast().is_err());
+}

@@ -9,6 +9,12 @@
 ### New features
 
 - Use `RuntimeOptions::high_hit_rate()` to trade additional cache work and a short L2 admission wait for fewer source reads. Set `RuntimeOptions::cache_policy` to `CachePolicy::HighHitRate` independently to keep immediate admission.
+- Add `RuntimeOptions::read_io_timeout` (defaulting to five seconds) to bound individual admitted foreground L2 reads, along with a lock-free foreground read-stall circuit breaker that fails open under sustained read timeouts, probes recovery with a single canary read under exponential backoff, reports `CacheHealth::Recovering`, and exposes `CacheSnapshot::l2_read_timeouts` and `CacheSnapshot::l2_read_circuit_misses`.
+
+### Improvements
+
+- Keep resident L1 values readable when L2 enters `CacheHealth::MissOnly` (or `CacheHealth::Failed`), and evict exact-key L1 entries on a best-effort basis when `Cache::delete` encounters an unhealthy L2.
+- Skip corrupt sealed Region tails and record-count mismatches during background reclaim instead of failing the reclaim worker, reclaiming the Region cleanly and reporting `CacheReclaimSnapshot::corrupt_regions`; escalate to `CacheHealth::MissOnly` only after eight consecutive corrupt Regions. Also self-heal corrupt or stale non-recycled L2 index slots on foreground read validation failure.
 
 ### Bug fixes
 

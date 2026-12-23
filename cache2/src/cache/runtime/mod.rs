@@ -19,10 +19,13 @@
 //! duplicate payload memory. A fixed age deadline publishes partial batches without adding
 //! a durability sync; CLEAN remains the only steady-state durability boundary.
 
+use std::future;
+use std::future::Future;
 use std::io;
 use std::mem;
 use std::panic;
 use std::panic::AssertUnwindSafe;
+use std::pin;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
@@ -30,6 +33,7 @@ use std::sync::MutexGuard;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::task::Poll;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
@@ -51,6 +55,10 @@ use crate::config::runtime::read_io_wait_timeout;
 use crate::hashing::route_hash;
 use crate::io::background::BackgroundIoAttempt;
 use crate::io::background::IoRecovery;
+use crate::io::background::ReadCanaryGuard;
+use crate::io::background::ReadCircuitDecision;
+use crate::io::background::ReadHealthCircuit;
+use crate::io::background::ReadTimeoutOutcome;
 use crate::io::engine::IoBuffer;
 use crate::io::engine::IoEngine;
 use crate::io::engine::IoOperation;
@@ -303,6 +311,7 @@ struct PendingGet {
     read: PendingRead,
     read_token: MemoryReadToken,
     hash: u64,
+    canary: Option<ReadCanaryGuard<Arc<ReadHealthCircuit>>>,
 }
 
 struct WaitingGet {
@@ -313,6 +322,7 @@ struct WaitingGet {
     hash: u64,
     deadline: Instant,
     waiter_permit: OwnedSemaphorePermit,
+    canary: Option<ReadCanaryGuard<Arc<ReadHealthCircuit>>>,
 }
 
 struct ReservedGet {
@@ -321,12 +331,14 @@ struct ReservedGet {
     desc: ReadDesc,
     read_token: MemoryReadToken,
     hash: u64,
+    canary: Option<ReadCanaryGuard<Arc<ReadHealthCircuit>>>,
 }
 
 struct CompletedGet {
     read: ReadCompletion,
     read_token: MemoryReadToken,
     hash: u64,
+    canary: Option<ReadCanaryGuard<Arc<ReadHealthCircuit>>>,
 }
 
 impl PendingGet {
@@ -337,11 +349,13 @@ impl PendingGet {
             read,
             read_token,
             hash,
+            canary,
         } = self;
         CompletedGet {
             read: read.wait(engine.as_ref()),
             read_token,
             hash,
+            canary,
         }
     }
 
@@ -351,17 +365,35 @@ impl PendingGet {
             read,
             read_token,
             hash,
+            canary,
         } = self;
         CompletedGet {
             read: read.wait_async(engine, tokio_handle).await,
             read_token,
             hash,
+            canary,
         }
     }
 }
 
+enum WaitReservation {
+    Reserved(ReservedGet),
+    CircuitOpen {
+        hash: u64,
+    },
+    CanaryFailed {
+        canary: ReadCanaryGuard<Arc<ReadHealthCircuit>>,
+        hash: u64,
+        error: io::Error,
+    },
+}
+
 impl WaitingGet {
-    async fn reserve_async(self, tokio_handle: &Handle) -> io::Result<ReservedGet> {
+    async fn reserve_async(
+        self,
+        read_circuit: &ReadHealthCircuit,
+        tokio_handle: &Handle,
+    ) -> io::Result<WaitReservation> {
         let Self {
             engine,
             slot_waiter,
@@ -370,16 +402,68 @@ impl WaitingGet {
             hash,
             deadline,
             waiter_permit,
+            canary,
         } = self;
-        let slot = slot_waiter.reserve_until(deadline, tokio_handle).await?;
-        drop(waiter_permit);
-        Ok(ReservedGet {
-            engine,
-            slot,
-            desc,
-            read_token,
-            hash,
+        if let Some(canary) = canary {
+            // Canary probes run while the circuit is already open; wait up to
+            // the admission deadline without aborting on `opened_event`.
+            let result = slot_waiter.reserve_until(deadline, tokio_handle).await;
+            drop(waiter_permit);
+            return match result {
+                Ok(slot) => Ok(WaitReservation::Reserved(ReservedGet {
+                    engine,
+                    slot,
+                    desc,
+                    read_token,
+                    hash,
+                    canary: Some(canary),
+                })),
+                Err(error) if is_read_pressure(&error) => Ok(WaitReservation::CanaryFailed {
+                    canary,
+                    hash,
+                    error,
+                }),
+                Err(error) => Err(error),
+            };
+        }
+        // Ordinary queued readers wake immediately if the circuit opens while
+        // waiting for a read slot, failing open as a miss instead of blocking
+        // until `read_wait_timeout` and returning `Overloaded`.
+        let mut reserve = pin::pin!(slot_waiter.reserve_until(deadline, tokio_handle));
+        let mut circuit_opened = pin::pin!(read_circuit.wait_until_open());
+        let outcome = future::poll_fn(|context| {
+            if read_circuit.is_open() {
+                return Poll::Ready(None);
+            }
+            if let Poll::Ready(result) = reserve.as_mut().poll(context) {
+                return Poll::Ready(Some(result));
+            }
+            if circuit_opened.as_mut().poll(context).is_ready() {
+                return Poll::Ready(None);
+            }
+            Poll::Pending
         })
+        .await;
+        drop(waiter_permit);
+        match outcome {
+            None => Ok(WaitReservation::CircuitOpen { hash }),
+            Some(Ok(slot)) => {
+                if read_circuit.is_open() {
+                    Ok(WaitReservation::CircuitOpen { hash })
+                } else {
+                    Ok(WaitReservation::Reserved(ReservedGet {
+                        engine,
+                        slot,
+                        desc,
+                        read_token,
+                        hash,
+                        canary: None,
+                    }))
+                }
+            }
+            Some(Err(_)) if read_circuit.is_open() => Ok(WaitReservation::CircuitOpen { hash }),
+            Some(Err(error)) => Err(error),
+        }
     }
 }
 
@@ -422,6 +506,8 @@ struct RuntimeState {
     read_lane_cursor: AtomicUsize,
     read_waiters: Option<Arc<Semaphore>>,
     read_wait_timeout: Duration,
+    read_io_timeout: Duration,
+    read_circuit: Arc<ReadHealthCircuit>,
     write_engines: Box<[Arc<IoEngine>]>,
     reclaim_engines: Box<[Arc<IoEngine>]>,
     reclaim_control: ReclaimControl,
@@ -544,6 +630,7 @@ impl RuntimeState {
         route: u64,
         desc: ReadDesc,
         read_token: MemoryReadToken,
+        canary: Option<ReadCanaryGuard<Arc<ReadHealthCircuit>>>,
     ) -> io::Result<WaitingGet> {
         let waiters = self
             .read_waiters
@@ -565,6 +652,7 @@ impl RuntimeState {
             hash: route,
             deadline,
             waiter_permit,
+            canary,
         })
     }
 
@@ -892,17 +980,29 @@ impl CacheRuntime {
     pub fn delete(&self, key: &[u8]) -> io::Result<u64> {
         validate_key(key)?;
         let state = &self.state;
-        state.ensure_workers_running()?;
         let hash = hash_key(self.data.hash_seed, key);
+        if let Err(error) = state.ensure_workers_running() {
+            // L1 remains readable after L2/worker failure; always evict so a
+            // deleted key cannot survive in L1.
+            state.memory.delete_unconditional(hash, key);
+            return Err(error);
+        }
         let activity = state
             .activity_counters
             .then(|| state.metrics.activity_for_hash(hash));
         let Some(operation) = state.operations.try_enter() else {
             return Err(state.reject_write());
         };
-        let Some(seqno) = state.regions.try_delete_value(hash)? else {
-            drop(operation);
-            return Err(state.reject_write());
+        let seqno = match state.regions.try_delete_value(hash) {
+            Ok(Some(seqno)) => seqno,
+            Ok(None) => {
+                drop(operation);
+                return Err(state.reject_write());
+            }
+            Err(error) => {
+                state.memory.delete_unconditional(hash, key);
+                return Err(error);
+            }
         };
         state.memory.delete(hash, key, seqno);
         if let Some(activity) = activity {
@@ -936,12 +1036,33 @@ impl CacheRuntime {
                 PreparedGet::Pending(pending) => pending,
                 PreparedGet::Waiting(waiting) => {
                     let wait_started = self.state.activity_counters.then(Instant::now);
-                    let reserved = waiting.reserve_async(tokio_handle).await;
+                    let reservation = waiting
+                        .reserve_async(&self.state.read_circuit, tokio_handle)
+                        .await;
                     if let Some(wait_started) = wait_started {
                         self.state.metrics.record_read_wait(wait_started.elapsed());
                     }
-                    let reserved =
-                        reserved.inspect_err(|error| self.record_read_wait_error(error))?;
+                    let reserved = match reservation
+                        .inspect_err(|error| self.record_read_wait_error(error))?
+                    {
+                        WaitReservation::Reserved(reserved) => reserved,
+                        WaitReservation::CircuitOpen { hash } => {
+                            if self.state.activity_counters {
+                                let activity = self.state.metrics.activity_for_hash(hash);
+                                RuntimeMetrics::increment(&activity.l2_misses);
+                                RuntimeMetrics::increment(&activity.l2_read_circuit_misses);
+                            }
+                            return Ok(None);
+                        }
+                        WaitReservation::CanaryFailed {
+                            canary,
+                            hash,
+                            error,
+                        } => {
+                            self.fail_canary_probe(canary, hash, &error);
+                            return Ok(None);
+                        }
+                    };
                     let Some(pending) = self.submit_reserved_get(reserved)? else {
                         return Ok(None);
                     };
@@ -965,6 +1086,39 @@ impl CacheRuntime {
         }
     }
 
+    fn fail_canary_probe(
+        &self,
+        canary: ReadCanaryGuard<Arc<ReadHealthCircuit>>,
+        hash: u64,
+        error: &io::Error,
+    ) {
+        let state = &self.state;
+        let activity = state
+            .activity_counters
+            .then(|| state.metrics.activity_for_hash(hash));
+        if let Some(activity) = activity {
+            if error.kind() == io::ErrorKind::TimedOut {
+                RuntimeMetrics::increment(&activity.l2_read_timeouts);
+            } else {
+                RuntimeMetrics::increment(&activity.l2_read_busy_misses);
+            }
+            RuntimeMetrics::increment(&activity.l2_misses);
+        }
+        if state.read_circuit.record_canary_timeout(
+            canary,
+            Instant::now(),
+            state.fill_control.as_ref(),
+        ) == ReadTimeoutOutcome::RecoveryExhausted
+        {
+            state
+                .regions
+                .enter_miss_only_with_error("read_stall_recovery_exhausted", error);
+            if state.activity_counters {
+                RuntimeMetrics::increment(&state.metrics.io_failures);
+            }
+        }
+    }
+
     fn submit_reserved_get(&self, reserved: ReservedGet) -> io::Result<Option<PendingGet>> {
         let ReservedGet {
             engine,
@@ -972,26 +1126,50 @@ impl CacheRuntime {
             desc,
             read_token,
             hash,
+            canary,
         } = reserved;
         let state = &self.state;
+        if !state.regions.is_healthy() {
+            if state.activity_counters {
+                RuntimeMetrics::increment(&state.metrics.activity_for_hash(hash).l2_misses);
+            }
+            return Ok(None);
+        }
+        if canary.is_none() && state.read_circuit.is_open() {
+            if state.activity_counters {
+                let activity = state.metrics.activity_for_hash(hash);
+                RuntimeMetrics::increment(&activity.l2_misses);
+                RuntimeMetrics::increment(&activity.l2_read_circuit_misses);
+            }
+            return Ok(None);
+        }
         let Some(buffer) = state.managed_memory.try_read_buffer(desc.read_len) else {
+            let error = io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "L2 read could not reserve its bounded buffer after waiting",
+            );
+            if let Some(canary) = canary {
+                self.fail_canary_probe(canary, hash, &error);
+                return Ok(None);
+            }
             if state.activity_counters {
                 state.metrics.record_read_overload();
             }
-            return Err(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                "L2 read could not reserve its bounded buffer after waiting",
-            ));
+            return Err(error);
         };
-        match state
-            .regions
-            .submit_value_read(engine.as_ref(), slot, buffer, desc)
-        {
+        match state.regions.submit_value_read(
+            engine.as_ref(),
+            slot,
+            buffer,
+            desc,
+            state.read_io_timeout,
+        ) {
             Ok(read) => Ok(Some(PendingGet {
                 engine,
                 read,
                 read_token,
                 hash,
+                canary,
             })),
             Err(_) if !state.regions.is_healthy() => {
                 if state.activity_counters {
@@ -999,6 +1177,14 @@ impl CacheRuntime {
                     RuntimeMetrics::increment(&state.metrics.activity_for_hash(hash).l2_misses);
                 }
                 Ok(None)
+            }
+            Err(error) if is_read_pressure(&error) => {
+                if let Some(canary) = canary {
+                    self.fail_canary_probe(canary, hash, &error);
+                    return Ok(None);
+                }
+                self.record_read_wait_error(&error);
+                Err(error)
             }
             Err(error) => {
                 self.record_read_wait_error(&error);
@@ -1025,16 +1211,7 @@ impl CacheRuntime {
         let activity = state
             .activity_counters
             .then(|| state.metrics.activity_for_hash(hash));
-        if !state.regions.is_healthy() {
-            if let Some(activity) = activity {
-                RuntimeMetrics::increment(&activity.l1_misses);
-                RuntimeMetrics::increment(&activity.l2_misses);
-            }
-            return Ok(PreparedGet::Complete(None));
-        }
-        // This health observation is the read's availability linearization
-        // point. A later one-way transition to miss-only does not invalidate a
-        // value that was already resident here.
+        // Resident L1 entries remain readable even after L2 latches MissOnly.
         let read_token = match state.memory.lookup(hash, key) {
             MemoryLookup::Hit(value) => {
                 if let Some(activity) = activity {
@@ -1066,6 +1243,23 @@ impl CacheRuntime {
         let activity = state
             .activity_counters
             .then(|| state.metrics.activity_for_hash(hash));
+        if !state.regions.is_healthy() {
+            if let Some(activity) = activity {
+                RuntimeMetrics::increment(&activity.l2_misses);
+            }
+            return Ok(PreparedGet::Complete(None));
+        }
+        let canary = match ReadHealthCircuit::try_admit_read(&state.read_circuit, Instant::now()) {
+            ReadCircuitDecision::Admitted => None,
+            ReadCircuitDecision::Canary(guard) => Some(guard),
+            ReadCircuitDecision::FastMiss => {
+                if let Some(activity) = activity {
+                    RuntimeMetrics::increment(&activity.l2_misses);
+                    RuntimeMetrics::increment(&activity.l2_read_circuit_misses);
+                }
+                return Ok(PreparedGet::Complete(None));
+            }
+        };
         let Some(candidate) = state.regions.begin_point_read(hash) else {
             if let Some(activity) = activity {
                 RuntimeMetrics::increment(&activity.l2_misses);
@@ -1099,19 +1293,35 @@ impl CacheRuntime {
                     && !state.read_wait_timeout.is_zero() =>
             {
                 if retry {
+                    if let Some(canary) = canary {
+                        self.fail_canary_probe(canary, hash, &error);
+                        return Ok(PreparedGet::Complete(None));
+                    }
                     self.record_read_wait_error(&error);
                     return Err(error);
                 }
-                let waiting = state
-                    .try_queue_read(hash, desc, read_token)
-                    .inspect_err(|_| {
+                match state.try_queue_read(hash, desc, read_token, None) {
+                    Ok(mut waiting) => {
+                        waiting.canary = canary;
+                        return Ok(PreparedGet::Waiting(waiting));
+                    }
+                    Err(queue_error) => {
+                        if let Some(canary) = canary {
+                            self.fail_canary_probe(canary, hash, &queue_error);
+                            return Ok(PreparedGet::Complete(None));
+                        }
                         if state.activity_counters {
                             state.metrics.record_read_overload();
                         }
-                    })?;
-                return Ok(PreparedGet::Waiting(waiting));
+                        return Err(queue_error);
+                    }
+                }
             }
             Err(error) if is_read_pressure(&error) => {
+                if let Some(canary) = canary {
+                    self.fail_canary_probe(canary, hash, &error);
+                    return Ok(PreparedGet::Complete(None));
+                }
                 if let Some(activity) = activity {
                     RuntimeMetrics::increment(&activity.l2_misses);
                     RuntimeMetrics::increment(&activity.l2_read_busy_misses);
@@ -1132,14 +1342,19 @@ impl CacheRuntime {
             }
         };
         let Some(buffer) = state.managed_memory.try_read_buffer(desc.read_len) else {
+            let error = io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "L2 read could not reserve its bounded buffer",
+            );
+            if let Some(canary) = canary {
+                self.fail_canary_probe(canary, hash, &error);
+                return Ok(PreparedGet::Complete(None));
+            }
             if !state.read_wait_timeout.is_zero() {
                 if state.activity_counters {
                     state.metrics.record_read_overload();
                 }
-                return Err(io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    "L2 read could not reserve its bounded buffer",
-                ));
+                return Err(error);
             }
             if let Some(activity) = activity {
                 RuntimeMetrics::increment(&activity.l2_misses);
@@ -1147,15 +1362,19 @@ impl CacheRuntime {
             }
             return Ok(PreparedGet::Complete(None));
         };
-        match state
-            .regions
-            .submit_value_read(engine.as_ref(), slot, buffer, desc)
-        {
+        match state.regions.submit_value_read(
+            engine.as_ref(),
+            slot,
+            buffer,
+            desc,
+            state.read_io_timeout,
+        ) {
             Ok(read) => Ok(PreparedGet::Pending(PendingGet {
                 engine,
                 read,
                 read_token,
                 hash,
+                canary,
             })),
             // MissOnly is a cache availability state, not an application data
             // error. The operation that trips the one-way health latch and all
@@ -1169,6 +1388,10 @@ impl CacheRuntime {
                 Ok(PreparedGet::Complete(None))
             }
             Err(error) if is_read_pressure(&error) => {
+                if let Some(canary) = canary {
+                    self.fail_canary_probe(canary, hash, &error);
+                    return Ok(PreparedGet::Complete(None));
+                }
                 if !state.read_wait_timeout.is_zero() {
                     if state.activity_counters {
                         state.metrics.record_read_overload();
@@ -1214,6 +1437,7 @@ impl CacheRuntime {
             read,
             read_token,
             hash,
+            canary,
         } = completed;
         let activity = state
             .activity_counters
@@ -1232,6 +1456,12 @@ impl CacheRuntime {
                 Ok(PreparedGet::Complete(None))
             }
             Ok(Some(value)) => {
+                match canary {
+                    Some(guard) => state
+                        .read_circuit
+                        .record_canary_success(guard, state.fill_control.as_ref()),
+                    None => state.read_circuit.record_success(),
+                }
                 let promoted =
                     state
                         .memory
@@ -1255,14 +1485,67 @@ impl CacheRuntime {
             // Only a rejected candidate from a recycled Region can justify a
             // second physical read. Its buffer has been released. Use a fresh
             // mapping without restarting the admission timeout or L1 metrics.
-            Ok(None) if !retry && state.regions.should_retry_read(previous) => {
-                self.prepare_l2(hash, read_token, true)
-            }
             Ok(None) => {
+                // Device I/O itself succeeded even though the record was a miss.
+                match canary {
+                    Some(guard) => state
+                        .read_circuit
+                        .record_canary_success(guard, state.fill_control.as_ref()),
+                    None => state.read_circuit.record_success(),
+                }
+                if !retry && state.regions.should_retry_read(previous) {
+                    return self.prepare_l2(hash, read_token, true);
+                }
                 if let Some(activity) = activity {
                     RuntimeMetrics::increment(&activity.l2_misses);
                 }
                 Ok(PreparedGet::Complete(None))
+            }
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                if let Some(activity) = activity {
+                    RuntimeMetrics::increment(&activity.l2_read_timeouts);
+                }
+                let outcome = match canary {
+                    Some(guard) => state.read_circuit.record_canary_timeout(
+                        guard,
+                        Instant::now(),
+                        state.fill_control.as_ref(),
+                    ),
+                    None => state
+                        .read_circuit
+                        .record_timeout(Instant::now(), state.fill_control.as_ref()),
+                };
+                match outcome {
+                    ReadTimeoutOutcome::RecoveryExhausted => {
+                        state
+                            .regions
+                            .enter_miss_only_with_error("read_stall_recovery_exhausted", &error);
+                        if state.activity_counters {
+                            RuntimeMetrics::increment(&state.metrics.io_failures);
+                        }
+                        if let Some(activity) = activity {
+                            RuntimeMetrics::increment(&activity.l2_misses);
+                        }
+                        Ok(PreparedGet::Complete(None))
+                    }
+                    ReadTimeoutOutcome::Open => {
+                        if let Some(activity) = activity {
+                            RuntimeMetrics::increment(&activity.l2_misses);
+                        }
+                        Ok(PreparedGet::Complete(None))
+                    }
+                    ReadTimeoutOutcome::Closed => {
+                        if !state.read_wait_timeout.is_zero() {
+                            self.record_read_wait_error(&error);
+                            return Err(error);
+                        }
+                        if let Some(activity) = activity {
+                            RuntimeMetrics::increment(&activity.l2_misses);
+                            RuntimeMetrics::increment(&activity.l2_read_busy_misses);
+                        }
+                        Ok(PreparedGet::Complete(None))
+                    }
+                }
             }
             Err(error) if is_read_pressure(&error) => {
                 if !state.read_wait_timeout.is_zero() {
@@ -1324,7 +1607,9 @@ impl CacheRuntime {
             state.managed_memory.snapshot(),
             state.memory.metrics_snapshot(),
         );
-        if snapshot.health == CacheHealth::Running && state.io_recovery.is_recovering() {
+        if snapshot.health == CacheHealth::Running
+            && (state.io_recovery.is_recovering() || state.read_circuit.is_open())
+        {
             snapshot.health = CacheHealth::Recovering;
         }
         if let Some(fill) = &state.fill_control {
@@ -1508,14 +1793,14 @@ fn start_workers(
     let write_handles = handles.try_clone()?;
     let read_wait_timeout = read_io_wait_timeout(options);
     let read_wait_enabled = !read_wait_timeout.is_zero();
-    let read_engines = build_engine_pool(
-        handles,
-        options,
-        IoPoolTopology::read(options.io_engine),
-        read_wait_enabled,
-    )?;
+    let read_topology = IoPoolTopology::read(options.io_engine);
+    let read_engines = build_engine_pool(handles, options, read_topology, read_wait_enabled)?;
     let read_waiters =
         read_wait_enabled.then(|| Arc::new(Semaphore::new(read_io_wait_capacity(options))));
+    let read_circuit = Arc::new(ReadHealthCircuit::new(
+        read_topology.max_in_flight(),
+        options.io_recovery_timeout,
+    ));
     let write_engines = build_engine_pool(
         write_handles,
         options,
@@ -1557,6 +1842,8 @@ fn start_workers(
         read_lane_cursor: AtomicUsize::new(0),
         read_waiters,
         read_wait_timeout,
+        read_io_timeout: options.read_io_timeout,
+        read_circuit,
         write_engines,
         reclaim_engines,
         reclaim_control: ReclaimControl::new(),
@@ -1773,12 +2060,15 @@ fn reclaim_worker_result(
             // Finish an already-started victim, but do not begin another once
             // shutdown has asked the worker to stop. A large clean-reserve
             // deficit must not turn close into a multi-Region reclaim pass.
-            if state.reclaim_control.is_stopped()? {
+            if state.reclaim_control.is_stopped()? || !state.regions.is_healthy() {
                 return Ok(());
             }
             let mut attempt = state.background_io_attempt();
-            let Some(receipt) = state.regions.begin_reclaim()? else {
-                break;
+            let receipt = match state.regions.begin_reclaim() {
+                Ok(Some(receipt)) => receipt,
+                Ok(None) => break,
+                Err(_) if !state.regions.is_healthy() => return Ok(()),
+                Err(error) => return Err(error),
             };
             let used = usize::try_from(receipt.used_offset).map_err(|_| {
                 io::Error::new(
@@ -1831,7 +2121,11 @@ fn reclaim_worker_result(
             // Keep one completion boundary per source Region while each
             // reclaimer rotates through a disjoint subset of append shards.
             let reinsert_shard = reinsert_shards.take();
-            let budget = state.regions.reinsert_budget()?;
+            let budget = match state.regions.reinsert_budget() {
+                Ok(budget) => budget,
+                Err(_) if !state.regions.is_healthy() => return Ok(()),
+                Err(error) => return Err(error),
+            };
             let preserve_hot = budget != ReinsertBudget::Disabled
                 && !state
                     .fill_control
@@ -1842,7 +2136,7 @@ fn reclaim_worker_result(
             } else {
                 None
             };
-            let stats = state.regions.scan_reclaim(
+            let stats = match state.regions.scan_reclaim(
                 receipt,
                 bytes,
                 if reinsert_operation.is_some() {
@@ -1858,17 +2152,33 @@ fn reclaim_worker_result(
                         RegionStageValue::Staged { .. }
                     ))
                 },
-            )?;
+            ) {
+                Ok(stats) => stats,
+                Err(_) if !state.regions.is_healthy() => return Ok(()),
+                Err(error) => return Err(error),
+            };
             if stats.reinsert_records != 0 {
                 let generation = state.append_controls[reinsert_shard].request_drain()?;
-                state.append_controls[reinsert_shard].wait_for_drain(generation)?;
+                if let Err(error) = state.append_controls[reinsert_shard].wait_for_drain(generation)
+                {
+                    if !state.regions.is_healthy() {
+                        return Ok(());
+                    }
+                    return Err(error);
+                }
             }
-            state.regions.complete_reclaim(receipt)?;
+            if let Err(error) = state.regions.complete_reclaim(receipt) {
+                if !state.regions.is_healthy() {
+                    return Ok(());
+                }
+                return Err(error);
+            }
             attempt.finish();
             drop(reinsert_operation);
             if state.activity_counters {
                 state.metrics.record_reclaim(stats);
             }
+            state.regions.record_reclaim_health(stats.corrupt_region);
             log::debug!(
                 target: "cache2::reclaim",
                 event = "cache_region_reclaimed",
@@ -1882,9 +2192,13 @@ fn reclaim_worker_result(
                 reinsert_records = stats.reinsert_records,
                 reinsert_bytes = stats.reinsert_bytes,
                 reinsert_skipped = stats.reinsert_skipped,
-                reinsert_budget_skipped = stats.reinsert_budget_skipped;
+                reinsert_budget_skipped = stats.reinsert_budget_skipped,
+                corrupt_region = stats.corrupt_region;
                 "cache Region reclaimed"
             );
+            if !state.regions.is_healthy() {
+                return Ok(());
+            }
             for shard in &state.append_controls {
                 shard.notify_if_running(WAKE_ROTATE)?;
             }
@@ -2262,6 +2576,7 @@ fn closed_runtime_error() -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::OpenOptions;
     use std::pin;
     use std::sync::Barrier;
     use std::sync::atomic::AtomicBool;
@@ -2281,6 +2596,7 @@ mod tests {
     use crate::config::runtime::IoEngineOptions;
     use crate::config::runtime::PosixIoOptions;
     use crate::config::runtime::ReadAdmission;
+    use crate::config::storage::cache_config;
     use crate::fixtures::L1_EVICTION_POLICIES;
     use crate::fixtures::TestDirectory;
     use crate::fixtures::TestFile;
@@ -2288,8 +2604,14 @@ mod tests {
     use crate::fixtures::test_data_superblock;
     use crate::io::engine::IoEngine;
     use crate::io::file::DIRECT_IO_ALIGNMENT;
+    use crate::io::file::PositionedIo;
+    use crate::io::file::WritePoint;
+    use crate::io::file::read_exact_file_at;
+    use crate::io::file::write_all_file_at;
+    use crate::io::fs::OsFileSystem;
     use crate::region::index::packed::IndexEntry;
     use crate::region::index::packed::PackedLocation;
+    use crate::region::persistence::RegionPersistence;
     use crate::region::record::RECORD_ALIGNMENT;
     use crate::region::record::RECORD_HEADER_SIZE;
     use crate::region::recovery::DATA_REGION_AREA_OFFSET;
@@ -2435,7 +2757,13 @@ mod tests {
             panic!("the first read must queue for the only slot");
         };
         drop(held);
-        let reserved = waiting.reserve_async(&Handle::current()).await.unwrap();
+        let WaitReservation::Reserved(reserved) = waiting
+            .reserve_async(&runtime.state.read_circuit, &Handle::current())
+            .await
+            .unwrap()
+        else {
+            panic!("the read circuit is closed so the waiter must reserve a slot");
+        };
 
         // Reuse the candidate's Region before submitting the reserved read.
         for version in 1..=6 {
@@ -3480,7 +3808,7 @@ mod tests {
         for wait in [Duration::ZERO, Duration::from_millis(1)] {
             let config = RuntimeOptions {
                 io_engine: IoEngineOptions::Posix(PosixIoOptions {
-                    read_workers: 1,
+                    read_workers: 2,
                     write_workers: 1,
                     reclaim_workers: 1,
                 }),
@@ -3524,6 +3852,7 @@ mod tests {
                     },
                     read_token,
                     hash: 7,
+                    canary: None,
                 },
                 b"key",
             );
@@ -3558,5 +3887,801 @@ mod tests {
                 assert!(owners.iter().all(Option::is_some));
             }
         }
+    }
+
+    struct DelayableFileIo {
+        file: std::fs::File,
+        delay: Mutex<Option<Duration>>,
+        changed: Condvar,
+    }
+
+    impl DelayableFileIo {
+        fn new(file: std::fs::File, delay: Option<Duration>) -> Self {
+            Self {
+                file,
+                delay: Mutex::new(delay),
+                changed: Condvar::new(),
+            }
+        }
+
+        fn clear_delay(&self) {
+            self.set_delay(None);
+        }
+
+        fn set_delay(&self, delay: Option<Duration>) {
+            *self.delay.lock().unwrap() = delay;
+            self.changed.notify_all();
+        }
+    }
+
+    impl PositionedIo for DelayableFileIo {
+        fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+            let guard = self.delay.lock().unwrap();
+            if let Some(delay) = *guard {
+                let _ = self
+                    .changed
+                    .wait_timeout_while(guard, delay, |current| current.is_some())
+                    .unwrap();
+            } else {
+                drop(guard);
+            }
+            read_exact_file_at(&self.file, buffer, offset)?;
+            Ok(buffer.len())
+        }
+
+        fn write_at(&self, _point: WritePoint, buffer: &[u8], offset: u64) -> io::Result<usize> {
+            write_all_file_at(&self.file, buffer, offset)?;
+            Ok(buffer.len())
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_reads_abort_at_read_io_timeout_trip_circuit_and_recover() {
+        for read_admission in [
+            ReadAdmission::Immediate,
+            ReadAdmission::Wait {
+                timeout: Duration::from_millis(50),
+                max_waiters: Some(4),
+            },
+        ] {
+            let directory = TestDirectory::new("slow-read-circuit");
+            let data = test_data_superblock(8192, 4);
+            let options = RuntimeOptions {
+                io_engine: IoEngineOptions::Posix(PosixIoOptions {
+                    read_workers: 4,
+                    write_workers: 1,
+                    reclaim_workers: 1,
+                }),
+                read_admission,
+                read_io_timeout: Duration::from_millis(50),
+                append_shards: 1,
+                l1_capacity_bytes: 0,
+                stats: StatsOptions {
+                    activity_counters: true,
+                    ..Default::default()
+                },
+                ..RuntimeOptions::default()
+            };
+            let mut session = CacheSession::for_test_with_options(
+                directory.paths.clone(),
+                data,
+                16,
+                options.clone(),
+            )
+            .unwrap();
+            let runtime = session.runtime().unwrap().clone();
+            runtime.put_l2(b"slow-key", b"recovered-value").unwrap();
+            runtime.drain().unwrap();
+            drop(runtime);
+            session.close_warm().unwrap();
+
+            // Reopen the warm RegionStore and swap in a 6s-delayed file-backed
+            // read engine while keeping the live L2 index and real data file.
+            let mut persistence =
+                RegionPersistence::new(directory.paths.clone(), data, OsFileSystem);
+            persistence.acquire_exclusive(IoMode::Buffered).unwrap();
+            let (regions, _) = persistence.open_regions(16, 1).unwrap();
+            let mut test_runtime = CacheRuntime::start(
+                Arc::new(regions),
+                persistence.data_superblock().unwrap(),
+                persistence.clone_data_handles().unwrap(),
+                cache_config(data.geometry, 16, options),
+            )
+            .unwrap();
+            test_runtime.shutdown().unwrap();
+
+            let file = OpenOptions::new()
+                .read(true)
+                .open(&directory.paths.data)
+                .unwrap();
+            let slow_io = Arc::new(DelayableFileIo::new(file, Some(Duration::from_secs(6))));
+            let slow_engine = Arc::new(
+                IoEngine::for_test_with_read_wait(Arc::clone(&slow_io) as Arc<dyn PositionedIo>, 4)
+                    .unwrap(),
+            );
+            let state = Arc::get_mut(&mut test_runtime.state).unwrap();
+            state
+                .metrics
+                .lifecycle
+                .store(LIFECYCLE_RUNNING, Ordering::Release);
+            state.read_engines = vec![Arc::clone(&slow_engine)].into_boxed_slice();
+
+            let handle = Handle::current();
+            // 4 consecutive timeouts (threshold = 4) each abort in ~62ms, not 5.1s.
+            for attempt in 0..4 {
+                let started = Instant::now();
+                let result = test_runtime.get_async(b"slow-key", &handle, None).await;
+                let elapsed = started.elapsed();
+                assert!(
+                    elapsed < Duration::from_secs(1),
+                    "admitted read must abort near read_io_timeout (50ms), took {elapsed:?}"
+                );
+                if attempt < 3 && matches!(read_admission, ReadAdmission::Wait { .. }) {
+                    assert!(
+                        matches!(result, Err(error) if error.kind() == io::ErrorKind::TimedOut)
+                    );
+                } else {
+                    assert!(matches!(result, Ok(None)));
+                }
+            }
+
+            let open_snapshot = test_runtime.snapshot();
+            assert_eq!(open_snapshot.health, CacheHealth::Recovering);
+            assert_eq!(open_snapshot.l2_read_timeouts, 4);
+
+            // While Open, BOTH Immediate and Wait fast-miss in < 1ms.
+            let fast_start = Instant::now();
+            let fast_result = test_runtime
+                .get_async(b"slow-key", &handle, None)
+                .await
+                .unwrap();
+            assert!(fast_result.is_none());
+            assert!(
+                fast_start.elapsed() < Duration::from_millis(50),
+                "open circuit fast-miss must not block"
+            );
+            assert_eq!(test_runtime.snapshot().l2_read_circuit_misses, 1);
+
+            // Clear the stall and let the blocked workers drain immediately.
+            slow_io.clear_delay();
+            let wait_idle = Instant::now() + Duration::from_secs(2);
+            while slow_engine.in_flight() != 0 {
+                assert!(Instant::now() < wait_idle, "slow workers did not finish");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+
+            // Expire cooldown: next lookup acts as the single canary, succeeds,
+            // and closes the circuit automatically.
+            test_runtime
+                .state
+                .read_circuit
+                .expire_open_window_for_test();
+            let recovered = test_runtime
+                .get_async(b"slow-key", &handle, None)
+                .await
+                .unwrap()
+                .expect("canary read must return real L2 value after stall clears");
+            assert_eq!(recovered.value(), b"recovered-value");
+            assert_eq!(test_runtime.snapshot().health, CacheHealth::Running);
+            drop(recovered);
+
+            // Trip the circuit again, cancel a canary future mid-flight, and
+            // confirm the RAII drop guard releases probe_in_flight so a benign
+            // miss (key deleted / corrupt payload where device I/O succeeds)
+            // still probes and closes the circuit.
+            slow_io.set_delay(Some(Duration::from_secs(6)));
+            for _ in 0..4 {
+                let _ = test_runtime.get_async(b"slow-key", &handle, None).await;
+            }
+            assert_eq!(test_runtime.snapshot().health, CacheHealth::Recovering);
+            test_runtime
+                .state
+                .read_circuit
+                .expire_open_window_for_test();
+
+            let cancelled_runtime = test_runtime.clone();
+            let cancelled_handle = handle.clone();
+            let canary_task = task::spawn(async move {
+                cancelled_runtime
+                    .get_async(b"slow-key", &cancelled_handle, None)
+                    .await
+            });
+            // Let the canary submit its slow read, then abort it mid-flight.
+            let wait_submitted = Instant::now() + Duration::from_secs(2);
+            while slow_engine.in_flight() == 0 {
+                assert!(Instant::now() < wait_submitted, "canary did not submit");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            canary_task.abort();
+            assert!(matches!(canary_task.await, Err(error) if error.is_cancelled()));
+
+            slow_io.clear_delay();
+            let wait_idle = Instant::now() + Duration::from_secs(2);
+            while slow_engine.in_flight() != 0 {
+                assert!(
+                    Instant::now() < wait_idle,
+                    "cancelled canary did not finish"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            // Corrupt payload CRC so the next canary gets a benign Ok(None)
+            // miss (device I/O itself succeeded) and still closes the circuit.
+            let hash = hash_key(data.hash_seed, b"slow-key");
+            let candidate = test_runtime.regions().begin_point_read(hash).unwrap();
+            let offset = DATA_REGION_AREA_OFFSET
+                + u64::from(candidate.entry.location.region_id()) * data.geometry.region_size
+                + u64::from(candidate.entry.location.offset())
+                + RECORD_HEADER_SIZE as u64
+                + 8;
+            let write_file = OpenOptions::new()
+                .write(true)
+                .open(&directory.paths.data)
+                .unwrap();
+            write_all_file_at(&write_file, &[0xff], offset).unwrap();
+
+            assert!(
+                test_runtime
+                    .get_async(b"slow-key", &handle, None)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(test_runtime.snapshot().health, CacheHealth::Running);
+            slow_engine.shutdown().unwrap();
+            test_runtime.regions().release_index_backing();
+            persistence.release_exclusive().unwrap();
+        }
+    }
+
+    #[test]
+    fn corrupt_sealed_region_is_reclaimed_and_escalates_after_eight_consecutive() {
+        let directory = TestDirectory::new("corrupt-reclaim-worker");
+        let region_size = 8192_u64;
+        // 1 Active + 1 Free Region: every rotation leaves 0 Free Regions and
+        // immediately wakes reclaim_worker on the just-sealed Region.
+        let data = test_data_superblock(region_size, 2);
+        let options = RuntimeOptions {
+            append_shards: 1,
+            l1_capacity_bytes: 0,
+            io_engine: IoEngineOptions::Posix(PosixIoOptions {
+                read_workers: 1,
+                write_workers: 1,
+                reclaim_workers: 1,
+            }),
+            stats: StatsOptions {
+                activity_counters: true,
+                ..Default::default()
+            },
+            ..RuntimeOptions::default()
+        };
+        let mut session =
+            CacheSession::for_test_with_options(directory.paths.clone(), data, 32, options)
+                .unwrap();
+        let runtime = session.runtime().unwrap().clone();
+        let payload = vec![0x42_u8; 6000];
+        let data_file = OpenOptions::new()
+            .write(true)
+            .open(&directory.paths.data)
+            .unwrap();
+
+        let corrupt_active_region = || {
+            let active_region = runtime.regions().lock_manager_for_test().active_regions()[0];
+            let offset = DATA_REGION_AREA_OFFSET + u64::from(active_region) * region_size;
+            write_all_file_at(&data_file, &[0xff_u8; RECORD_HEADER_SIZE], offset).unwrap();
+        };
+
+        // 1) Write to Region 0, corrupt its sealed header on disk, then trigger rotation + reclaim
+        //    by writing a second 6000-byte record.
+        eventually_admitted(|| runtime.put_l2(b"corrupt-0", &payload));
+        runtime.drain().unwrap();
+        corrupt_active_region();
+        eventually_admitted(|| runtime.put_l2(b"clean-after-corrupt", &payload));
+        runtime.drain().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while runtime.snapshot().reclaim.corrupt_regions < 1 {
+            assert!(
+                Instant::now() < deadline,
+                "reclaim worker did not reclaim the first corrupt Region"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        let after_one = runtime.snapshot();
+        assert_eq!(after_one.health, CacheHealth::Running);
+        assert_eq!(after_one.reclaim.corrupt_regions, 1);
+        assert_eq!(
+            runtime
+                .get(b"clean-after-corrupt")
+                .unwrap()
+                .unwrap()
+                .value(),
+            payload
+        );
+
+        // Verify the reclaimed Region is cleanly reused by writing & reading a
+        // fresh key (which rotates the clean Region and reuses Region 0).
+        eventually_admitted(|| runtime.put_l2(b"reused-region-key", &payload));
+        runtime.drain().unwrap();
+        let wait_clean = Instant::now() + Duration::from_secs(3);
+        while runtime.snapshot().reclaim.regions < 2 {
+            assert!(
+                Instant::now() < wait_clean,
+                "clean Region was not reclaimed"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(runtime.snapshot().health, CacheHealth::Running);
+        assert_eq!(runtime.snapshot().reclaim.corrupt_regions, 1);
+        assert_eq!(
+            runtime.get(b"reused-region-key").unwrap().unwrap().value(),
+            payload
+        );
+
+        // 2) Now corrupt 8 consecutive active Regions and rotate each one. Rounds 1..=7 stay
+        //    Running; the 8th consecutive corrupt reclaim escalates cleanly to MissOnly without
+        //    crashing the reclaim worker into Failed.
+        for round in 1..=7_u32 {
+            corrupt_active_region();
+            let before_corrupt = runtime.snapshot().reclaim.corrupt_regions;
+            let key = format!("streak-{round}");
+            eventually_admitted(|| runtime.put_l2(key.as_bytes(), &payload));
+            runtime.drain().unwrap();
+
+            let wait = Instant::now() + Duration::from_secs(3);
+            while runtime.snapshot().reclaim.corrupt_regions == before_corrupt {
+                assert!(
+                    Instant::now() < wait,
+                    "reclaim worker did not reclaim corrupt Region {round}"
+                );
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(runtime.snapshot().health, CacheHealth::Running);
+        }
+
+        // Round 8: corrupt the full Active Region and trigger rotation without staging another
+        // record (avoiding a concurrent flush racing MissOnly).
+        corrupt_active_region();
+        assert_eq!(
+            runtime.put_l2(b"trigger-8", &payload).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        let wait_miss_only = Instant::now() + Duration::from_secs(3);
+        while runtime.snapshot().health == CacheHealth::Running {
+            assert!(
+                Instant::now() < wait_miss_only,
+                "8 consecutive corrupt Regions must escalate to MissOnly"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        let escalated = runtime.snapshot();
+        assert_eq!(escalated.health, CacheHealth::MissOnly);
+        assert_eq!(escalated.reclaim.corrupt_regions, 9);
+        session.close_fast().unwrap();
+    }
+
+    #[test]
+    fn corrupt_foreground_read_self_heals_index_slot_on_non_recycled_region() {
+        let directory = TestDirectory::new("self-heal-read");
+        let region_size = 8192_u64;
+        let data = test_data_superblock(region_size, 3);
+        let options = RuntimeOptions {
+            append_shards: 1,
+            l1_capacity_bytes: 0,
+            stats: StatsOptions {
+                activity_counters: true,
+                ..Default::default()
+            },
+            ..RuntimeOptions::default()
+        };
+        let mut session =
+            CacheSession::for_test_with_options(directory.paths.clone(), data, 16, options)
+                .unwrap();
+        let runtime = session.runtime().unwrap().clone();
+        runtime.put_l2(b"heal-me", b"original-payload").unwrap();
+        runtime.drain().unwrap();
+
+        let hash = hash_key(data.hash_seed, b"heal-me");
+        let candidate = runtime.regions().begin_point_read(hash).unwrap();
+        let record_offset = DATA_REGION_AREA_OFFSET
+            + u64::from(candidate.entry.location.region_id()) * region_size
+            + u64::from(candidate.entry.location.offset());
+        // Corrupt a payload byte so CRC fails on a non-recycled Region.
+        let data_file = OpenOptions::new()
+            .write(true)
+            .open(&directory.paths.data)
+            .unwrap();
+        write_all_file_at(
+            &data_file,
+            &[0xff],
+            record_offset + RECORD_HEADER_SIZE as u64 + 8,
+        )
+        .unwrap();
+
+        assert!(runtime.get(b"heal-me").unwrap().is_none());
+        let after_first = runtime.snapshot();
+        assert_eq!(after_first.health, CacheHealth::Running);
+        assert_eq!(after_first.io.read.requests_submitted, 1);
+
+        // Slot was self-healed: a second lookup misses in the index without
+        // issuing another disk read.
+        assert!(runtime.get(b"heal-me").unwrap().is_none());
+        let after_second = runtime.snapshot();
+        assert_eq!(after_second.io.read.requests_submitted, 1);
+        session.close_fast().unwrap();
+    }
+
+    #[tokio::test]
+    async fn wedged_read_workers_fail_canary_engage_backoff_and_escalate_with_single_worker() {
+        for read_admission in [
+            ReadAdmission::Immediate,
+            ReadAdmission::Wait {
+                timeout: Duration::from_millis(40),
+                max_waiters: Some(4),
+            },
+        ] {
+            let directory = TestDirectory::new("wedged-single-worker");
+            let data = test_data_superblock(8192, 4);
+            let options = RuntimeOptions {
+                io_engine: IoEngineOptions::Posix(PosixIoOptions {
+                    read_workers: 1,
+                    write_workers: 1,
+                    reclaim_workers: 1,
+                }),
+                read_admission,
+                read_io_timeout: Duration::from_millis(40),
+                io_recovery_timeout: Some(Duration::from_millis(160)),
+                append_shards: 1,
+                l1_capacity_bytes: 0,
+                stats: StatsOptions {
+                    activity_counters: true,
+                    ..Default::default()
+                },
+                ..RuntimeOptions::default()
+            };
+            let mut session = CacheSession::for_test_with_options(
+                directory.paths.clone(),
+                data,
+                16,
+                options.clone(),
+            )
+            .unwrap();
+            let runtime = session.runtime().unwrap().clone();
+            runtime.put_l2(b"wedged-key", b"value").unwrap();
+            runtime.drain().unwrap();
+            drop(runtime);
+            session.close_warm().unwrap();
+
+            let mut persistence =
+                RegionPersistence::new(directory.paths.clone(), data, OsFileSystem);
+            persistence.acquire_exclusive(IoMode::Buffered).unwrap();
+            let (regions, _) = persistence.open_regions(16, 1).unwrap();
+            let mut test_runtime = CacheRuntime::start(
+                Arc::new(regions),
+                persistence.data_superblock().unwrap(),
+                persistence.clone_data_handles().unwrap(),
+                cache_config(data.geometry, 16, options),
+            )
+            .unwrap();
+            test_runtime.shutdown().unwrap();
+
+            let file = OpenOptions::new()
+                .read(true)
+                .open(&directory.paths.data)
+                .unwrap();
+            let slow_io = Arc::new(DelayableFileIo::new(file, Some(Duration::from_secs(6))));
+            let slow_engine = Arc::new(
+                IoEngine::for_test_with_read_wait(Arc::clone(&slow_io) as Arc<dyn PositionedIo>, 1)
+                    .unwrap(),
+            );
+            let state = Arc::get_mut(&mut test_runtime.state).unwrap();
+            state
+                .metrics
+                .lifecycle
+                .store(LIFECYCLE_RUNNING, Ordering::Release);
+            state.read_engines = vec![Arc::clone(&slow_engine)].into_boxed_slice();
+
+            let handle = Handle::current();
+            // With read_workers = 1, a single read timeout trips the circuit
+            // Open (threshold = 1.clamp(1, 8) = 1), leaving the only worker
+            // wedged in its hung read_at.
+            assert!(
+                test_runtime
+                    .get_async(b"wedged-key", &handle, None)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(test_runtime.snapshot().health, CacheHealth::Recovering);
+            assert_eq!(slow_engine.in_flight(), 1);
+
+            // Expire cooldown while the worker is STILL wedged: canary fails on
+            // the saturated pool, returns fail-open Ok(None), and engages
+            // exponential backoff (10s).
+            test_runtime
+                .state
+                .read_circuit
+                .expire_open_window_for_test();
+            assert!(
+                test_runtime
+                    .get_async(b"wedged-key", &handle, None)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(test_runtime.snapshot().health, CacheHealth::Recovering);
+
+            // Because exponential backoff was engaged, the next call fast-misses
+            // immediately instead of retrying the wedged pool.
+            let before_circuit_misses = test_runtime.snapshot().l2_read_circuit_misses;
+            assert!(
+                test_runtime
+                    .get_async(b"wedged-key", &handle, None)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                test_runtime.snapshot().l2_read_circuit_misses,
+                before_circuit_misses + 1
+            );
+
+            // Once io_recovery_timeout (160ms) has elapsed, the next failed
+            // canary on the still-wedged pool escalates to MissOnly.
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            test_runtime
+                .state
+                .read_circuit
+                .expire_open_window_for_test();
+            assert!(
+                test_runtime
+                    .get_async(b"wedged-key", &handle, None)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(test_runtime.snapshot().health, CacheHealth::MissOnly);
+
+            slow_io.clear_delay();
+            let wait_idle = Instant::now() + Duration::from_secs(2);
+            while slow_engine.in_flight() != 0 {
+                assert!(Instant::now() < wait_idle, "wedged worker did not drain");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            slow_engine.shutdown().unwrap();
+            test_runtime.regions().release_index_backing();
+            persistence.release_exclusive().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_read_waiters_wake_immediately_when_read_circuit_opens() {
+        let directory = TestDirectory::new("queued-waiter-circuit-open");
+        let data = test_data_superblock(8192, 4);
+        let options = RuntimeOptions {
+            io_engine: IoEngineOptions::Posix(PosixIoOptions {
+                read_workers: 1,
+                write_workers: 1,
+                reclaim_workers: 1,
+            }),
+            read_admission: ReadAdmission::Wait {
+                timeout: Duration::from_secs(5),
+                max_waiters: Some(4),
+            },
+            read_io_timeout: Duration::from_millis(50),
+            append_shards: 1,
+            l1_capacity_bytes: 0,
+            stats: StatsOptions {
+                activity_counters: true,
+                ..Default::default()
+            },
+            ..RuntimeOptions::default()
+        };
+        let mut session =
+            CacheSession::for_test_with_options(directory.paths.clone(), data, 16, options.clone())
+                .unwrap();
+        let runtime = session.runtime().unwrap().clone();
+        runtime.put_l2(b"queued-key", b"value").unwrap();
+        runtime.drain().unwrap();
+        drop(runtime);
+        session.close_warm().unwrap();
+
+        let mut persistence = RegionPersistence::new(directory.paths.clone(), data, OsFileSystem);
+        persistence.acquire_exclusive(IoMode::Buffered).unwrap();
+        let (regions, _) = persistence.open_regions(16, 1).unwrap();
+        let mut test_runtime = CacheRuntime::start(
+            Arc::new(regions),
+            persistence.data_superblock().unwrap(),
+            persistence.clone_data_handles().unwrap(),
+            cache_config(data.geometry, 16, options),
+        )
+        .unwrap();
+        test_runtime.shutdown().unwrap();
+
+        let file = OpenOptions::new()
+            .read(true)
+            .open(&directory.paths.data)
+            .unwrap();
+        let slow_io = Arc::new(DelayableFileIo::new(file, Some(Duration::from_secs(6))));
+        let slow_engine = Arc::new(
+            IoEngine::for_test_with_read_wait(Arc::clone(&slow_io) as Arc<dyn PositionedIo>, 1)
+                .unwrap(),
+        );
+        let state = Arc::get_mut(&mut test_runtime.state).unwrap();
+        state
+            .metrics
+            .lifecycle
+            .store(LIFECYCLE_RUNNING, Ordering::Release);
+        state.read_engines = vec![Arc::clone(&slow_engine)].into_boxed_slice();
+
+        let handle = Handle::current();
+        let first_runtime = test_runtime.clone();
+        let first_handle = handle.clone();
+        let first = task::spawn(async move {
+            first_runtime
+                .get_async(b"queued-key", &first_handle, None)
+                .await
+        });
+
+        let wait_submitted = Instant::now() + Duration::from_secs(2);
+        while slow_engine.in_flight() == 0 {
+            assert!(Instant::now() < wait_submitted, "first read did not submit");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        // Queue a second reader with a 5-second wait timeout behind the stalled worker.
+        let waiter_started = Instant::now();
+        let waiter_runtime = test_runtime.clone();
+        let waiter_handle = handle.clone();
+        let waiter = task::spawn(async move {
+            waiter_runtime
+                .get_async(b"queued-key", &waiter_handle, None)
+                .await
+        });
+
+        // When the first read trips the circuit after ~62ms, the queued waiter
+        // must wake immediately and fail open with Ok(None), NOT block for 5s.
+        assert!(first.await.unwrap().unwrap().is_none());
+        let waiter_result = waiter.await.unwrap();
+        let waiter_elapsed = waiter_started.elapsed();
+        assert!(
+            waiter_result.unwrap().is_none(),
+            "queued waiter must fail open as Ok(None) when circuit opens"
+        );
+        assert!(
+            waiter_elapsed < Duration::from_secs(1),
+            "queued waiter must wake immediately on circuit open, took {waiter_elapsed:?}"
+        );
+        let snapshot = test_runtime.snapshot();
+        assert_eq!(snapshot.health, CacheHealth::Recovering);
+        assert_eq!(snapshot.l2_read_circuit_misses, 1);
+        assert_eq!(snapshot.l2_read_overloads, 0);
+
+        slow_io.clear_delay();
+        let wait_idle = Instant::now() + Duration::from_secs(2);
+        while slow_engine.in_flight() != 0 {
+            assert!(Instant::now() < wait_idle, "slow worker did not drain");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        slow_engine.shutdown().unwrap();
+        test_runtime.regions().release_index_backing();
+        persistence.release_exclusive().unwrap();
+    }
+
+    #[test]
+    fn finish_value_read_preserves_index_slot_on_collision_and_recycled_region() {
+        let directory = TestDirectory::new("self-heal-preserve");
+        let region_size = 8192_u64;
+        let data = test_data_superblock(region_size, 3);
+        let options = RuntimeOptions {
+            append_shards: 1,
+            l1_capacity_bytes: 0,
+            stats: StatsOptions {
+                activity_counters: true,
+                ..Default::default()
+            },
+            ..RuntimeOptions::default()
+        };
+        let mut session =
+            CacheSession::for_test_with_options(directory.paths.clone(), data, 16, options)
+                .unwrap();
+        let runtime = session.runtime().unwrap().clone();
+        runtime.put_l2(b"valid-key", b"valid-payload").unwrap();
+        runtime.drain().unwrap();
+
+        let valid_hash = hash_key(data.hash_seed, b"valid-key");
+        let candidate = runtime.regions().begin_point_read(valid_hash).unwrap();
+        let desc = describe_read(data.geometry, valid_hash, candidate, false).unwrap();
+        let data_file = OpenOptions::new()
+            .read(true)
+            .open(&directory.paths.data)
+            .unwrap();
+
+        let read_raw = |target_desc: &ReadDesc| {
+            let mut lease = runtime
+                .state
+                .managed_memory
+                .try_read_buffer(target_desc.read_len)
+                .unwrap();
+            let mut raw = vec![0_u8; target_desc.read_len];
+            read_exact_file_at(&data_file, &mut raw, target_desc.absolute).unwrap();
+            // SAFETY: exclusively owned read lease has capacity >= read_len.
+            unsafe {
+                std::ptr::copy_nonoverlapping(raw.as_ptr(), lease.as_mut_ptr(), raw.len());
+            }
+            assert!(lease.mark_initialized(raw.len()));
+            lease
+        };
+
+        // 1) Benign 64-bit hash collision (same hash, different key bytes): must return Ok(None)
+        //    WITHOUT evicting valid-key's index slot.
+        let completion = ReadCompletion {
+            desc: desc.clone(),
+            result: Ok(read_raw(&desc)),
+        };
+        assert!(
+            runtime
+                .regions()
+                .finish_value_read(completion, b"colliding-key")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            runtime.get(b"valid-key").unwrap().unwrap().value(),
+            b"valid-payload"
+        );
+
+        // 2) Benign 14-bit fingerprint collision (desc.hash != header.key_hash): must return
+        //    Ok(None) WITHOUT evicting valid-key's index slot.
+        let mut fp_desc = desc.clone();
+        fp_desc.hash = valid_hash ^ (1_u64 << 40);
+        let completion = ReadCompletion {
+            desc: fp_desc.clone(),
+            result: Ok(read_raw(&fp_desc)),
+        };
+        assert!(
+            runtime
+                .regions()
+                .finish_value_read(completion, b"valid-key")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            runtime.get(b"valid-key").unwrap().unwrap().value(),
+            b"valid-payload"
+        );
+
+        // 3) Recycled Region (expected_generation != current region_generation): even with corrupt
+        //    bytes, finish_value_read must NOT evict the index slot because the Region generation
+        //    already changed.
+        let mut stale_desc = desc.clone();
+        stale_desc.region_generation = candidate.region_generation + 99;
+        let mut corrupt_lease = runtime
+            .state
+            .managed_memory
+            .try_read_buffer(stale_desc.read_len)
+            .unwrap();
+        // SAFETY: exclusively owned read lease has capacity >= read_len.
+        unsafe {
+            std::ptr::write_bytes(corrupt_lease.as_mut_ptr(), 0xff, stale_desc.read_len);
+        }
+        assert!(corrupt_lease.mark_initialized(stale_desc.read_len));
+        let completion = ReadCompletion {
+            desc: stale_desc,
+            result: Ok(corrupt_lease),
+        };
+        assert!(
+            runtime
+                .regions()
+                .finish_value_read(completion, b"valid-key")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            runtime.get(b"valid-key").unwrap().unwrap().value(),
+            b"valid-payload"
+        );
+
+        session.close_fast().unwrap();
     }
 }

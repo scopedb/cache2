@@ -454,9 +454,13 @@ Storage and configuration construction enforce these bounds before file access. 
 
 ## Background I/O and fill control
 
+### Foreground read timeout and circuit breaker
+
+Set `options.read_io_timeout = Duration::from_millis(50)` after constructing `RuntimeOptions::default()` to bound each admitted foreground L2 read I/O operation. The default remains five seconds; positive durations must fit an absolute deadline. Repeated consecutive foreground read timeouts open a lock-free circuit breaker (`CacheHealth::Recovering`) that short-circuits subsequent L2 reads as fail-open misses (`l2_read_circuit_misses`) and pauses fill control when enabled. After backoff (`5 s` doubling up to `30 s`), a single canary read probes L2 recovery; finite `io_recovery_timeout` exhaustion latches `CacheHealth::MissOnly`.
+
 ### Reclaim read timeout
 
-Set `options.reclaim_io_timeout = Duration::from_secs(30)` after constructing `RuntimeOptions::default()` to allow longer background reclaim reads. The default remains five seconds; positive durations must fit an absolute deadline. Foreground read deadlines are unchanged; background expiry enters recovery as described below. Longer normal deadlines can delay shutdown and cause fill overload when free Regions run out.
+Set `options.reclaim_io_timeout = Duration::from_secs(30)` after constructing `RuntimeOptions::default()` to allow longer background reclaim reads. The default remains five seconds; positive durations must fit an absolute deadline. Foreground read deadlines are configured separately via `read_io_timeout`; background expiry enters recovery as described below. Longer normal deadlines can delay shutdown and cause fill overload when free Regions run out.
 
 ### Background I/O recovery
 
