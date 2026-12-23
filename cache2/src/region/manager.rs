@@ -53,6 +53,7 @@ pub enum RegionMutationError {
     FlushBeforeRotation,
     RegionFull,
     StaleReceipt,
+    SeqnoLeaseRequired,
     SequenceExhausted,
     ArithmeticOverflow,
     Invariant(&'static str),
@@ -176,6 +177,8 @@ pub struct RegionManager {
     binding: RegionMetadataBinding,
     region_size: u64,
     next_seqno: u64,
+    durable_seqno_high_water: u64,
+    journal_epoch: u64,
     regions: Vec<RegionDesc>,
     active_regions: Vec<u32>,
     append_states: Vec<AppendShardState>,
@@ -199,6 +202,9 @@ impl RegionManager {
     /// authority without scanning the index or Region data records.
     pub fn from_metadata(metadata: RegionMetadata) -> Result<Self, RegionMetadataError> {
         metadata.validate()?;
+        if metadata.root.reclaiming_region_count != 0 {
+            return Err(RegionMetadataError::InvalidField("reclaiming_regions"));
+        }
         let RegionMetadata {
             root,
             regions: encoded_regions,
@@ -272,6 +278,8 @@ impl RegionManager {
             },
             region_size: root.region_size,
             next_seqno,
+            durable_seqno_high_water: u64::MAX - 1,
+            journal_epoch: 0,
             regions,
             active_regions,
             append_states,
@@ -282,6 +290,85 @@ impl RegionManager {
             queue_capacity: sealed_capacity,
             rotations: 0,
         })
+    }
+
+    pub const fn current_next_seqno(&self) -> u64 {
+        self.next_seqno
+    }
+
+    pub const fn journal_epoch(&self) -> u64 {
+        self.journal_epoch
+    }
+
+    pub fn set_journal_epoch(&mut self, epoch: u64) {
+        self.journal_epoch = epoch;
+    }
+
+    pub fn set_durable_seqno_high_water(&mut self, high_water: u64) {
+        self.durable_seqno_high_water = high_water.min(u64::MAX - 1);
+    }
+
+    pub fn advance_durable_seqno_high_water(&mut self, high_water: u64) {
+        self.durable_seqno_high_water = self
+            .durable_seqno_high_water
+            .max(high_water)
+            .min(u64::MAX - 1);
+    }
+
+    pub fn active_and_reclaiming_regions(&self) -> (Vec<u32>, Vec<u32>) {
+        (
+            self.active_regions.clone(),
+            self.reclaiming
+                .iter()
+                .map(|receipt| receipt.region_id)
+                .collect(),
+        )
+    }
+
+    /// Peeks the next Free Region that `rotate_shard` would activate without
+    /// mutating manager state, allowing write-ahead journal fencing outside
+    /// the manager lock.
+    pub fn peek_rotation_victim(
+        &self,
+        shard_id: usize,
+    ) -> Result<Option<(u32, u64)>, RegionMutationError> {
+        let shard = self
+            .append_states
+            .get(shard_id)
+            .ok_or(RegionMutationError::InvalidShard)?;
+        if !shard.rotation_requested || !shard.is_quiescent() {
+            return Ok(None);
+        }
+        let old_region_id = *self
+            .active_regions
+            .get(shard_id)
+            .ok_or(RegionMutationError::InvalidShard)?;
+        let old_index =
+            usize::try_from(old_region_id).map_err(|_| RegionMutationError::ArithmeticOverflow)?;
+        let old = self
+            .regions
+            .get(old_index)
+            .copied()
+            .ok_or(RegionMutationError::Invariant(
+                "active Region id is out of bounds",
+            ))?;
+        if old.state != RegionState::Active || old.reserved_used != old.completed_used {
+            return Ok(None);
+        }
+        Ok(self
+            .free_regions
+            .front()
+            .copied()
+            .map(|region_id| (region_id, self.next_seqno)))
+    }
+
+    /// Peeks the oldest Sealed Region eligible for reclamation without mutating
+    /// manager state, allowing write-ahead journal fencing outside the lock.
+    pub fn peek_reclaim_victim(&self) -> Option<u32> {
+        if !self.reclaim_needed() {
+            return None;
+        }
+        self.sealed_regions.front().copied()
     }
 
     #[cfg(test)]
@@ -432,6 +519,9 @@ impl RegionManager {
     pub fn allocate_seqno(&mut self) -> Result<u64, RegionMutationError> {
         if self.next_seqno == u64::MAX {
             return Err(RegionMutationError::SequenceExhausted);
+        }
+        if self.next_seqno > self.durable_seqno_high_water {
+            return Err(RegionMutationError::SeqnoLeaseRequired);
         }
         let allocated = self.next_seqno;
         self.next_seqno += 1;
@@ -1007,6 +1097,118 @@ impl RegionManager {
                 free_region_count,
                 active_region_count: shard_count,
                 sealed_region_count,
+                reclaiming_region_count: 0,
+            },
+            regions: records.into_boxed_slice(),
+            partitions,
+        };
+        metadata.validate()?;
+        Ok(metadata)
+    }
+
+    /// Captures a non-blocking fuzzy metadata snapshot while append and reclaim
+    /// workers remain live.
+    ///
+    /// Regions currently in `self.reclaiming` are encoded as
+    /// [`RegionState::Reclaiming`], and `Active` Regions record their last
+    /// completed prefix. Crash recovery always treats both sets as tainted and
+    /// resets them to `Free`.
+    pub fn snapshot_fuzzy_metadata(
+        &self,
+        partitions: Box<[PartitionMetadataRecord]>,
+    ) -> Result<RegionMetadata, RegionMetadataError> {
+        let partition_totals = PartitionTotals::from_records(&partitions)?;
+        let mut ordinals = try_unassigned_vec(self.regions.len())?;
+        let mut states = try_vec(self.regions.len())?;
+        for region in &self.regions {
+            states.push(region.state);
+        }
+        install_live_queue(
+            &self.regions,
+            RegionState::Active,
+            self.active_regions.iter().copied(),
+            &mut ordinals,
+        )?;
+        install_live_queue(
+            &self.regions,
+            RegionState::Free,
+            self.free_regions.iter().copied(),
+            &mut ordinals,
+        )?;
+        install_live_queue(
+            &self.regions,
+            RegionState::Sealed,
+            self.sealed_regions.iter().copied(),
+            &mut ordinals,
+        )?;
+        for (ordinal, receipt) in self.reclaiming.iter().enumerate() {
+            let index = usize::try_from(receipt.region_id)
+                .map_err(|_| RegionMetadataError::ArithmeticOverflow)?;
+            let region = self
+                .regions
+                .get(index)
+                .ok_or(RegionMetadataError::InvalidField("live_region_queue"))?;
+            let ordinal =
+                u32::try_from(ordinal).map_err(|_| RegionMetadataError::ArithmeticOverflow)?;
+            if region.state != RegionState::Sealed || ordinals[index] != UNASSIGNED_REGION {
+                return Err(RegionMetadataError::InvalidField(
+                    "live_region_queue_permutation",
+                ));
+            }
+            ordinals[index] = ordinal;
+            states[index] = RegionState::Reclaiming;
+        }
+        if ordinals.contains(&UNASSIGNED_REGION) {
+            return Err(RegionMetadataError::InvalidField(
+                "live_region_queue_permutation",
+            ));
+        }
+
+        let mut records = try_vec(self.regions.len())?;
+        for (region_id, region) in self.regions.iter().enumerate() {
+            records.push(RegionMetadataRecord {
+                state: states[region_id],
+                queue_ordinal: ordinals[region_id],
+                created_seqno: region.created_seqno,
+                durable_used_offset: region.completed_used,
+                physical_record_count: region.physical_record_count,
+            });
+        }
+
+        let region_count = u32::try_from(self.regions.len())
+            .map_err(|_| RegionMetadataError::ArithmeticOverflow)?;
+        let shard_count = u32::try_from(self.active_regions.len())
+            .map_err(|_| RegionMetadataError::ArithmeticOverflow)?;
+        let free_region_count = u32::try_from(self.free_regions.len())
+            .map_err(|_| RegionMetadataError::ArithmeticOverflow)?;
+        let sealed_region_count = u32::try_from(self.sealed_regions.len())
+            .map_err(|_| RegionMetadataError::ArithmeticOverflow)?;
+        let reclaiming_region_count = u32::try_from(self.reclaiming.len())
+            .map_err(|_| RegionMetadataError::ArithmeticOverflow)?;
+        let max_seqno = self
+            .next_seqno
+            .checked_sub(1)
+            .ok_or(RegionMetadataError::ArithmeticOverflow)?;
+
+        let metadata = RegionMetadata {
+            root: RegionMetadataRoot {
+                cache_uuid: self.binding.cache_uuid,
+                data_identity: self.binding.data_identity,
+                data_superblock_generation: self.binding.data_superblock_generation,
+                image_identity: self.binding.image_identity,
+                image_generation: self.binding.image_generation,
+                storage_fingerprint: self.binding.storage_fingerprint,
+                index_slots: partition_totals.slot_count,
+                index_page_count: partition_totals.page_count,
+                region_size: self.region_size,
+                region_count,
+                partition_count: partition_totals.partition_count,
+                shard_count,
+                max_seqno,
+                free_region_count,
+                active_region_count: shard_count,
+                sealed_region_count,
+                reclaiming_region_count,
             },
             regions: records.into_boxed_slice(),
             partitions,
@@ -1084,6 +1286,9 @@ fn install_recovered_queue_entry(
         RegionState::Active => active,
         RegionState::Free => free.make_contiguous(),
         RegionState::Sealed => sealed.make_contiguous(),
+        RegionState::Reclaiming => {
+            return Err(RegionMetadataError::InvalidField("reclaiming_regions"));
+        }
     };
     let ordinal = usize::try_from(ordinal).map_err(|_| RegionMetadataError::ArithmeticOverflow)?;
     let slot = target
@@ -1195,6 +1400,7 @@ mod tests {
                 free_region_count: 2,
                 active_region_count: 2,
                 sealed_region_count: 2,
+                reclaiming_region_count: 0,
             },
             regions: vec![
                 region(RegionState::Active, 1, 2, 0),

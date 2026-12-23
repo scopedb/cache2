@@ -47,6 +47,7 @@ use tokio::runtime::Handle;
 use crate::IoRole;
 use crate::cache::runtime::metrics::RuntimeMetrics;
 use crate::config::CacheConfig;
+use crate::config::runtime::CheckpointOptions;
 use crate::config::runtime::IoMode;
 use crate::config::runtime::IoPoolTopology;
 use crate::config::runtime::RuntimeOptions;
@@ -85,6 +86,8 @@ use crate::region::RegionStore;
 use crate::region::RegionValue;
 use crate::region::is_read_pressure;
 use crate::region::manager::ReinsertBudget;
+use crate::region::persistence::CheckpointStop;
+use crate::region::persistence::JournalCoordinator;
 use crate::region::reader::PendingRead;
 use crate::region::reader::ReadCandidate;
 use crate::region::reader::ReadCompletion;
@@ -496,8 +499,95 @@ pub struct CacheRuntime {
 
 struct RuntimeWorkers {
     state: Arc<RuntimeState>,
+    checkpoint_worker: Option<JoinHandle<()>>,
     append_workers: Vec<JoinHandle<io::Result<()>>>,
     reclaim_workers: Vec<JoinHandle<io::Result<()>>>,
+}
+
+#[derive(Default)]
+struct CheckpointControlState {
+    rotations_since: u64,
+    manual_requested: u64,
+    manual_completed: u64,
+    manual_committed: bool,
+    manual_error: Option<StoredIoError>,
+    stop: bool,
+}
+
+struct CheckpointControl {
+    coordinator: Arc<JournalCoordinator>,
+    options: CheckpointOptions,
+    stop: Arc<CheckpointStop>,
+    state: Mutex<CheckpointControlState>,
+    changed: Condvar,
+}
+
+impl CheckpointControl {
+    fn new(coordinator: Arc<JournalCoordinator>, options: CheckpointOptions) -> Self {
+        Self {
+            coordinator,
+            options,
+            stop: Arc::new(CheckpointStop::new()),
+            state: Mutex::new(CheckpointControlState::default()),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn record_rotation(&self) {
+        if !self.options.enabled {
+            return;
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.rotations_since = state.rotations_since.saturating_add(1);
+        if state.rotations_since >= self.options.rotation_threshold {
+            self.changed.notify_all();
+        }
+    }
+
+    fn stop(&self) {
+        self.stop.signal();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.stop = true;
+        self.changed.notify_all();
+    }
+
+    #[cfg(test)]
+    fn trigger_and_wait(&self, regions: &RegionStore) -> io::Result<bool> {
+        if !self.options.enabled {
+            return self.coordinator.run_fuzzy_checkpoint(
+                regions,
+                self.options.max_bytes_per_second,
+                &self.stop,
+            );
+        }
+        let target = {
+            let mut state = self.state.lock().map_err(|_| poisoned_runtime_error())?;
+            if state.stop {
+                return Err(closed_runtime_error());
+            }
+            state.manual_requested = state.manual_requested.saturating_add(1);
+            let target = state.manual_requested;
+            self.changed.notify_all();
+            target
+        };
+        let mut state = self.state.lock().map_err(|_| poisoned_runtime_error())?;
+        while state.manual_completed < target && !state.stop {
+            state = self
+                .changed
+                .wait(state)
+                .map_err(|_| poisoned_runtime_error())?;
+        }
+        if let Some(error) = &state.manual_error {
+            return Err(error.restore());
+        }
+        Ok(state.manual_committed)
+    }
 }
 
 struct RuntimeState {
@@ -512,6 +602,7 @@ struct RuntimeState {
     reclaim_engines: Box<[Arc<IoEngine>]>,
     reclaim_control: ReclaimControl,
     reclaim_io_timeout: Duration,
+    checkpoint_control: Option<Arc<CheckpointControl>>,
     io_recovery: IoRecovery,
     fill_control: Option<FillController>,
     managed_memory: Arc<ManagedMemory>,
@@ -844,6 +935,7 @@ impl CacheRuntime {
         data: DataSuperblock,
         handles: DataFileHandles,
         config: CacheConfig,
+        coordinator: Option<Arc<JournalCoordinator>>,
     ) -> io::Result<Self> {
         // Recovery supplies independently validated metadata. It must still
         // match the configuration selected for this open.
@@ -876,6 +968,7 @@ impl CacheRuntime {
             metrics,
             operations,
             reclaim_worker_count,
+            coordinator,
         )?;
         let state = Arc::clone(&workers.state);
         Ok(Self {
@@ -883,6 +976,14 @@ impl CacheRuntime {
             state,
             workers: Arc::new(Mutex::new(Some(workers))),
         })
+    }
+
+    #[cfg(test)]
+    pub fn checkpoint_now(&self) -> io::Result<bool> {
+        let Some(control) = &self.state.checkpoint_control else {
+            return Ok(false);
+        };
+        control.trigger_and_wait(&self.state.regions)
     }
 
     pub fn start_close(&self) {
@@ -1723,9 +1824,16 @@ fn add_io_direction(aggregate: &mut CacheIoDirectionSnapshot, snapshot: CacheIoD
 
 fn abort_worker_start(
     state: &RuntimeState,
+    checkpoint_worker: Option<JoinHandle<()>>,
     append_workers: Vec<JoinHandle<io::Result<()>>>,
     reclaim_workers: Vec<JoinHandle<io::Result<()>>>,
 ) {
+    if let Some(control) = &state.checkpoint_control {
+        control.stop();
+    }
+    if let Some(worker) = checkpoint_worker {
+        let _ = worker.join();
+    }
     let _ = state.reclaim_control.stop();
     for worker in reclaim_workers {
         let _ = worker.join();
@@ -1742,6 +1850,10 @@ fn abort_worker_start(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal single-call worker startup passes validated runtime components"
+)]
 fn start_workers(
     regions: Arc<RegionStore>,
     data: DataSuperblock,
@@ -1750,6 +1862,7 @@ fn start_workers(
     metrics: Arc<RuntimeMetrics>,
     operations: Arc<MutationGate>,
     reclaim_worker_count: usize,
+    coordinator: Option<Arc<JournalCoordinator>>,
 ) -> io::Result<RuntimeWorkers> {
     let shard_count = regions.shard_count();
     let options = config.runtime();
@@ -1836,6 +1949,8 @@ fn start_workers(
         shard_count + reclaim_worker_count,
         data.geometry.region_size,
     )?;
+    let checkpoint_control = coordinator
+        .map(|coordinator| Arc::new(CheckpointControl::new(coordinator, options.checkpoint)));
     let state = Arc::new(RuntimeState {
         regions,
         read_engines,
@@ -1848,6 +1963,7 @@ fn start_workers(
         reclaim_engines,
         reclaim_control: ReclaimControl::new(),
         reclaim_io_timeout: options.reclaim_io_timeout,
+        checkpoint_control,
         io_recovery: IoRecovery::new(options.io_recovery_timeout),
         fill_control,
         managed_memory,
@@ -1884,7 +2000,7 @@ fn start_workers(
         {
             Ok(worker) => append_workers.push(worker),
             Err(error) => {
-                abort_worker_start(&state, append_workers, reclaim_workers);
+                abort_worker_start(&state, None, append_workers, reclaim_workers);
                 return Err(error);
             }
         }
@@ -1898,19 +2014,154 @@ fn start_workers(
         {
             Ok(worker) => reclaim_workers.push(worker),
             Err(error) => {
-                abort_worker_start(&state, append_workers, reclaim_workers);
+                abort_worker_start(&state, None, append_workers, reclaim_workers);
                 return Err(error);
             }
         }
     }
+    let checkpoint_worker = if options.checkpoint.enabled && state.checkpoint_control.is_some() {
+        let checkpoint_state = Arc::clone(&state);
+        match thread::Builder::new()
+            .name("cache2-checkpoint".to_owned())
+            .stack_size(CACHE_THREAD_STACK_BYTES)
+            .spawn(move || checkpoint_worker(checkpoint_state))
+        {
+            Ok(worker) => Some(worker),
+            Err(error) => {
+                abort_worker_start(&state, None, append_workers, reclaim_workers);
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
     if reclaim_on_start {
         state.reclaim_control.notify()?;
     }
     Ok(RuntimeWorkers {
         state,
+        checkpoint_worker,
         append_workers,
         reclaim_workers,
     })
+}
+
+fn checkpoint_worker(state: Arc<RuntimeState>) {
+    let Some(control) = state.checkpoint_control.clone() else {
+        return;
+    };
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        checkpoint_worker_loop(&state, &control);
+    }));
+    if result.is_err() {
+        let error = io::Error::other("checkpoint worker panicked");
+        log::error!(
+            target: "cache2::recovery",
+            event = "cache_checkpoint_worker_panicked",
+            error:% = error;
+            "background checkpoint worker panicked"
+        );
+        let mut guard = control
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.manual_committed = false;
+        guard.manual_error = Some(StoredIoError::capture(&error));
+        guard.manual_completed = guard.manual_requested;
+        guard.stop = true;
+        control.changed.notify_all();
+    }
+}
+
+fn checkpoint_worker_loop(state: &RuntimeState, control: &CheckpointControl) {
+    let interval = control.options.interval;
+    let threshold = control.options.rotation_threshold;
+    let max_bps = control.options.max_bytes_per_second;
+    let mut next_deadline = Instant::now().checked_add(interval);
+
+    loop {
+        let manual_gen = {
+            let mut guard = control
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            loop {
+                if guard.stop {
+                    return;
+                }
+                if guard.manual_requested > guard.manual_completed {
+                    guard.rotations_since = 0;
+                    break guard.manual_requested;
+                }
+                if guard.rotations_since >= threshold {
+                    guard.rotations_since = 0;
+                    break 0;
+                }
+                let Some(deadline) = next_deadline else {
+                    guard = control
+                        .changed
+                        .wait(guard)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    continue;
+                };
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    guard.rotations_since = 0;
+                    break 0;
+                };
+                let (next, timeout) = control
+                    .changed
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard = next;
+                if guard.stop {
+                    return;
+                }
+                if timeout.timed_out()
+                    && guard.manual_requested <= guard.manual_completed
+                    && guard.rotations_since < threshold
+                {
+                    guard.rotations_since = 0;
+                    break 0;
+                }
+            }
+        };
+
+        let result =
+            control
+                .coordinator
+                .run_fuzzy_checkpoint(&state.regions, max_bps, &control.stop);
+        next_deadline = Instant::now().checked_add(interval);
+
+        match &result {
+            Ok(_) => {}
+            Err(error) => {
+                log::warn!(
+                    target: "cache2::recovery",
+                    event = "cache_checkpoint_failed",
+                    error:% = error;
+                    "background fuzzy checkpoint failed"
+                );
+            }
+        }
+        if manual_gen != 0 {
+            let mut guard = control
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match result {
+                Ok(committed) => {
+                    guard.manual_committed = committed;
+                    guard.manual_error = None;
+                }
+                Err(error) => {
+                    guard.manual_committed = false;
+                    guard.manual_error = Some(StoredIoError::capture(&error));
+                }
+            }
+            guard.manual_completed = guard.manual_completed.max(manual_gen);
+            control.changed.notify_all();
+        }
+    }
 }
 
 fn build_engine_pool(
@@ -2280,6 +2531,9 @@ fn append_worker_result(
                     if state.activity_counters {
                         RuntimeMetrics::increment(&state.metrics.region_rotations);
                     }
+                    if let Some(control) = &state.checkpoint_control {
+                        control.record_rotation();
+                    }
                     state.reclaim_control.notify()?;
                 }
             }
@@ -2429,6 +2683,12 @@ async fn drain_shards_async(state: &RuntimeState) -> io::Result<()> {
 }
 
 fn stop_workers(mut workers: RuntimeWorkers) -> io::Result<ShutdownDisposition> {
+    if let Some(control) = &workers.state.checkpoint_control {
+        control.stop();
+    }
+    if let Some(worker) = workers.checkpoint_worker.take() {
+        let _ = worker.join();
+    }
     workers.state.stop_fill_and_recovery();
     // Joining is the terminal fence. Signal every shard before waiting, without
     // allocating drain receipts or advancing generations on the close path.
@@ -3986,6 +4246,7 @@ mod tests {
                 persistence.data_superblock().unwrap(),
                 persistence.clone_data_handles().unwrap(),
                 cache_config(data.geometry, 16, options),
+                None,
             )
             .unwrap();
             test_runtime.shutdown().unwrap();
@@ -4361,6 +4622,7 @@ mod tests {
                 persistence.data_superblock().unwrap(),
                 persistence.clone_data_handles().unwrap(),
                 cache_config(data.geometry, 16, options),
+                None,
             )
             .unwrap();
             test_runtime.shutdown().unwrap();
@@ -4494,6 +4756,7 @@ mod tests {
             persistence.data_superblock().unwrap(),
             persistence.clone_data_handles().unwrap(),
             cache_config(data.geometry, 16, options),
+            None,
         )
         .unwrap();
         test_runtime.shutdown().unwrap();

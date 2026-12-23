@@ -12,19 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Copy-on-write and anonymous `mmap` backing for the Region fixed-size index.
+//! Anonymous `mmap` backing for the Region fixed-size index.
+//!
+//! Both cold and warm opens reserve one anonymous virtual range (`MAP_PRIVATE |
+//! MAP_ANON`) with zero file-backed VMAs. Warm recovery populates pages on
+//! demand through positioned `pread`, making kernel `SIGBUS` from disk I/O
+//! errors or external image truncation impossible.
 
-use std::fs::File;
 use std::io;
-use std::os::fd::AsRawFd;
 use std::ptr;
 
 use crate::region::index::storage::IndexStorageError;
 
 pub const ANONYMOUS_BACKING_NAME: &str = "anonymous_mmap";
-pub const WARM_BACKING_NAME: &str = "file_private_mmap";
-pub const COPY_ON_WRITE: bool = true;
-pub const WARM_RECOVERY_FAILURE_REASON: &str = "index_private_mmap_failed";
+pub const WARM_BACKING_NAME: &str = "demand_paged_mmap";
+pub const COPY_ON_WRITE: bool = false;
+pub const WARM_RECOVERY_FAILURE_REASON: &str = "index_demand_paged_mmap_failed";
 
 pub struct Backing {
     pointer: *mut u8,
@@ -34,48 +37,29 @@ pub struct Backing {
 impl Backing {
     pub fn anonymous(length: usize) -> Result<Self, IndexStorageError> {
         let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
-        Ok(Self::map(length, flags, -1)?)
-    }
-
-    pub fn map_file_private(
-        file: &File,
-        file_offset: usize,
-        image_len: usize,
-    ) -> Result<(Self, usize), IndexStorageError> {
-        let mapping_len = file_offset
-            .checked_add(image_len)
-            .ok_or(IndexStorageError::SizeOverflow)?;
-        Ok((
-            Self::map(mapping_len, libc::MAP_PRIVATE, file.as_raw_fd())?,
-            file_offset,
-        ))
-    }
-
-    pub fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.pointer
-    }
-
-    fn map(length: usize, flags: i32, fd: i32) -> io::Result<Self> {
         // SAFETY: the requested range is non-zero and bounded by `isize::MAX`.
-        // Anonymous mappings ignore descriptor; file mappings use offset zero
-        // after the caller verifies the file range.
+        // Anonymous mappings ignore the file descriptor and offset.
         let mapped = unsafe {
             libc::mmap(
                 ptr::null_mut(),
                 length,
                 libc::PROT_READ | libc::PROT_WRITE,
                 flags,
-                fd,
+                -1,
                 0,
             )
         };
         if mapped == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
+            return Err(io::Error::last_os_error().into());
         }
         Ok(Self {
             pointer: mapped.cast(),
             length,
         })
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.pointer
     }
 }
 

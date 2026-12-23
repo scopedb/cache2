@@ -171,6 +171,7 @@ mod config;
 pub use self::config::CacheConfig;
 pub use self::config::StorageLayout;
 pub use self::config::runtime::CachePolicy;
+pub use self::config::runtime::CheckpointOptions;
 pub use self::config::runtime::FillControlOptions;
 pub use self::config::runtime::FillLimits;
 pub use self::config::runtime::IoEngineOptions;

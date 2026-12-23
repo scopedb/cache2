@@ -137,7 +137,7 @@ The byte estimates use about 8.13 bytes per persisted slot plus two volatile hea
 
 The default index estimate is `capacity_bytes / 16 KiB`, followed by two slots per estimated entry. Override it when actual live values are materially smaller, key cardinality is known directly, or hit rate is more valuable than fixed memory. An aggressively oversized index consumes managed memory that could otherwise hold L1 entries or transient read buffers. Very large indexes must still fit the platform's addressable page and mapping layout, the checked recovery-image layout, and the configured managed-memory requirements.
 
-Use `StorageLayout::peak_disk_bytes()` when planning the data file, state file, and two possible clean recovery images. Larger indexes increase both the mapping extent and recovery-image space.
+Use `StorageLayout::peak_disk_bytes()` when planning the data file, state file, two possible recovery images, and their bounded Region lifecycle journals. Larger indexes increase both the mapping extent and recovery-image space.
 
 ## Runtime topology
 
@@ -449,10 +449,29 @@ Change one resource family at a time and alternate baseline and candidate runs o
 | Fill bytes per second    | 640 through 1 TiB/s when fill control is enabled; instance-wide                                                                                       |
 | Fill records per second  | 10 through 4,294,967,295 when fill control is enabled; instance-wide                                                                                  |
 | Managed-memory limit     | Nonzero, at least L1 capacity, and large enough for the validated fixed footprint                                                                     |
+| Checkpoint interval      | Nonzero duration when `CheckpointOptions::enabled` is true                                                                                            |
+| Checkpoint rotations     | Nonzero Region rotation count when `CheckpointOptions::enabled` is true                                                                               |
+| Checkpoint bandwidth     | At least 4 KiB/s when `CheckpointOptions::enabled` is true                                                                                            |
 
 Storage and configuration construction enforce these bounds before file access. Open checks the selected filesystem, device, and runtime environment.
 
 ## Background I/O and fill control
+
+### Periodic background checkpointing
+
+`RuntimeOptions::checkpoint` defaults to enabled (`interval = 300 s`, `rotation_threshold = 1,024` rotated Regions, `max_bytes_per_second = 256 MiB/s`). While running, a background worker periodically writes a rate-limited fuzzy checkpoint to the inactive A/B recovery image (`.image.0` / `.image.1`) and pairs it with an A/B Region lifecycle journal (`.journal.0` / `.journal.1`) before advancing `.state`. After an unclean shutdown, reopening recovers all untouched Sealed Regions near-O(1) without scanning the data file, tainting only Regions active, reclaiming, or mutated after the checkpoint. Warm opens load index pages lazily into anonymous virtual memory via `pread` (never file-backed `mmap`), eliminating `SIGBUS` crashes on disk errors or truncated images, and an optional background warmer sequentially prefetches untouched pages within `max_bytes_per_second`. Set `options.checkpoint = CheckpointOptions::disabled()` to disable periodic checkpoints and background warming when warm restart is only needed after `close_warm`.
+
+```rust
+use std::time::Duration;
+use cache2::{CheckpointOptions, RuntimeOptions};
+
+let mut options = RuntimeOptions::default();
+options.checkpoint.interval = Duration::from_secs(600);
+options.checkpoint.rotation_threshold = 2_048;
+options.checkpoint.max_bytes_per_second = 128 * 1024 * 1024;
+// Or disable periodic background checkpoints completely:
+options.checkpoint = CheckpointOptions::disabled();
+```
 
 ### Foreground read timeout and circuit breaker
 
