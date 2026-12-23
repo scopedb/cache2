@@ -475,7 +475,7 @@ async fn l1_bypass_may_remain_stale_after_region_completion() {
 async fn l1_policy_controls_which_entries_fall_back_to_l2() {
     for (policy, resident, evicted) in [
         (None, "b", "c"),
-        (Some(L1EvictionPolicy::Clock), "c", "d"),
+        (Some(L1EvictionPolicy::Clock), "b", "a"),
         (Some(L1EvictionPolicy::S3Fifo), "c", "b"),
     ] {
         let files = TestCache::new("l1-eviction");
@@ -486,6 +486,10 @@ async fn l1_policy_controls_which_entries_fall_back_to_l2() {
         }
         runtime.l1_capacity_bytes = 3584;
         let config = CacheConfig::new(test_storage(), runtime).unwrap();
+        assert_eq!(
+            config.runtime().l1_eviction_policy,
+            policy.unwrap_or(L1EvictionPolicy::Sieve)
+        );
         let cache = Cache::open(&files.data, config).await.unwrap();
 
         // Three values fit. One hit earns a skip with the default SIEVE policy
@@ -509,6 +513,41 @@ async fn l1_policy_controls_which_entries_fall_back_to_l2() {
         );
         cache.close_fast().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn default_l1_adapts_to_a_new_cyclic_working_set() {
+    let files = TestCache::new("l1-working-set-change");
+    let mut runtime = test_runtime_options(1, 1);
+    runtime.l1_shards = 1;
+    runtime.l1_capacity_bytes = 137 * 1024;
+    let config = CacheConfig::new(test_storage(), runtime).unwrap();
+    let cache = Cache::open(&files.data, config).await.unwrap();
+
+    // Fill L1 and mark an old prefix hot. The new working set fits alone,
+    // but cannot coexist with that prefix.
+    for key in 0..128_u8 {
+        eventually_admitted(|| cache.put([key], [key; 1024]));
+    }
+    let working_set = 128..224_u8;
+    for key in working_set.clone() {
+        eventually_admitted(|| cache.put_l2([key], [key; 1024]));
+    }
+    cache.drain().await.unwrap();
+    for key in 0..48_u8 {
+        assert_eq!(
+            cache.get([key]).await.unwrap().unwrap().tier(),
+            CacheTier::L1
+        );
+    }
+    for tier in [CacheTier::L2, CacheTier::L1] {
+        for key in working_set.clone() {
+            let value = cache.get([key]).await.unwrap().unwrap();
+            assert_eq!(value.as_ref(), &[key; 1024]);
+            assert_eq!(value.tier(), tier, "key {key}");
+        }
+    }
+    cache.close_fast().await.unwrap();
 }
 
 #[tokio::test]

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Barrier;
 use std::thread;
 
@@ -158,15 +159,50 @@ fn sieve_matches_an_ordered_list_under_slot_churn() {
         visited: bool,
     }
 
-    fn victim(order: &mut [Resident], cursor: &mut usize) -> Option<usize> {
-        for _ in 0..MAX_POLICY_SCAN_STEPS {
-            if !order[*cursor].visited {
-                return Some(*cursor);
+    // Model pending entries as a contiguous range in insertion order.
+    #[derive(Default)]
+    struct Pass {
+        pending: Range<usize>,
+        hit: bool,
+        batches: usize,
+    }
+
+    impl Pass {
+        fn remove(&mut self, index: usize, len: usize) {
+            if index < self.pending.start {
+                self.pending.start -= 1;
             }
-            order[*cursor].visited = false;
-            *cursor = (*cursor + 1) % order.len();
+            if index < self.pending.end {
+                self.pending.end -= 1;
+            }
+            if self.pending.start == len {
+                *self = Self::default();
+            }
         }
-        None
+
+        fn victim(&mut self, order: &mut [Resident]) -> Option<usize> {
+            for _ in 0..MAX_POLICY_SCAN_STEPS {
+                if self.pending.is_empty() {
+                    if self.batches == 1 && self.hit {
+                        self.pending = self.pending.end..order.len();
+                        self.batches = 2;
+                        self.hit = false;
+                    } else {
+                        self.pending = 0..order.len();
+                        self.batches = 1;
+                    }
+                }
+                let index = self.pending.next().unwrap();
+                if self.pending.start == order.len() {
+                    *self = Self::default();
+                }
+                if !order[index].visited {
+                    return Some(index);
+                }
+                order[index].visited = false;
+            }
+            None
+        }
     }
 
     // Keep a dense list in insertion order. Removing from the middle shifts
@@ -188,7 +224,7 @@ fn sieve_matches_an_ordered_list_under_slot_churn() {
         )
         .unwrap();
         let mut order = Vec::<Resident>::new();
-        let mut cursor = 0;
+        let mut pass = Pass::default();
         let mut random = capacity as u64;
         for seqno in 1..=20_000_u64 {
             let id = random_index(&mut random, capacity * 2 + 1) as u64;
@@ -203,6 +239,7 @@ fn sieve_matches_an_ordered_list_under_slot_churn() {
                         let entry = &mut order[index];
                         assert_eq!(value.as_ref(), entry.seqno.to_le_bytes());
                         entry.visited = true;
+                        pass.hit = pass.batches != 0;
                     }
                     (None, MemoryLookup::Miss(_)) => {}
                     _ => panic!("SIEVE lookup diverged at capacity {capacity}, step {seqno}"),
@@ -213,17 +250,13 @@ fn sieve_matches_an_ordered_list_under_slot_churn() {
             let delete = operation == 4;
             let full = !delete && existing.is_none() && order.len() == capacity;
             let remove = if full {
-                victim(&mut order, &mut cursor)
+                pass.victim(&mut order)
             } else {
                 existing
             };
             if let Some(index) = remove {
                 order.remove(index);
-                if index < cursor {
-                    cursor -= 1;
-                } else if cursor == order.len() {
-                    cursor = 0;
-                }
+                pass.remove(index, order.len());
             }
             if delete {
                 assert!(store.delete(hash, &key, seqno));

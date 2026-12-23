@@ -188,20 +188,23 @@ impl EvictionState {
 
     pub fn record_hit(&mut self, slots: &mut [PolicySlot], index: usize) {
         match self {
-            Self::Clock(_) | Self::Sieve(_) => slots[index].flags |= VISITED_BIT,
+            Self::Clock(_) => slots[index].flags |= VISITED_BIT,
+            Self::Sieve(state) => {
+                slots[index].flags |= VISITED_BIT;
+                state.reused = state.hand != NO_POLICY_SLOT;
+            }
             Self::S3Fifo(_) => slots[index].increment_s3fifo_frequency(),
         }
     }
 
-    pub fn remove(&mut self, slots: &mut [PolicySlot], index: usize) {
-        if !slots.get(index).is_some_and(PolicySlot::is_resident) {
-            return;
-        }
+    pub fn remove(&mut self, slots: &mut [PolicySlot], index: usize) -> PolicySlot {
+        assert!(slots[index].is_resident(), "removing an unused L1 slot");
         match self {
             Self::Clock(state) => state.remove(slots, index),
-            Self::S3Fifo(state) => state.remove(slots, index),
+            Self::S3Fifo(state) => state.remove(slots[index].s3fifo_queue(), index),
             Self::Sieve(state) => state.remove(slots, index),
         }
+        mem::take(&mut slots[index])
     }
 
     /// Detaches a resident only from policy metadata while admission gathers
@@ -213,12 +216,10 @@ impl EvictionState {
         index: usize,
         weight: usize,
     ) -> DetachedPolicy {
-        let slot = slots[index];
-        debug_assert!(slot.is_resident());
         if let Self::S3Fifo(state) = self {
             debug_assert_eq!(state.links[index].weight as usize, weight);
         }
-        self.remove(slots, index);
+        let slot = self.remove(slots, index);
         DetachedPolicy { slot, weight }
     }
 
@@ -314,8 +315,6 @@ impl ClockState {
             slots[moved].link =
                 u32::try_from(position).expect("CLOCK resident position exceeds u32");
         }
-        slots[index] = PolicySlot::default();
-
         if self.hand >= self.residents.len() {
             self.hand = 0;
         }
@@ -358,7 +357,9 @@ pub struct SieveState {
     oldest: u32,
     newest: u32,
     hand: u32,
-    residents: usize,
+    pass_end: u32,
+    reused: bool,
+    extended: bool,
 }
 
 impl SieveState {
@@ -373,7 +374,9 @@ impl SieveState {
             oldest: NO_POLICY_SLOT,
             newest: NO_POLICY_SLOT,
             hand: NO_POLICY_SLOT,
-            residents: 0,
+            pass_end: NO_POLICY_SLOT,
+            reused: false,
+            extended: false,
         })
     }
 
@@ -393,7 +396,6 @@ impl SieveState {
         }
         self.previous[index] = previous;
         slots[index] = slot;
-        self.residents += 1;
     }
 
     fn remove(&mut self, slots: &mut [PolicySlot], index: usize) {
@@ -410,10 +412,21 @@ impl SieveState {
             self.previous[next as usize] = previous;
         }
         if self.hand as usize == index {
-            self.hand = next;
+            self.advance_hand(next);
+        } else if self.pass_end as usize == index {
+            // Move the boundary off the detached slot before it can be reused.
+            self.pass_end = previous;
         }
-        slots[index] = PolicySlot::default();
-        self.residents -= 1;
+    }
+
+    fn advance_hand(&mut self, next: u32) {
+        if self.hand == self.pass_end {
+            self.pass_end = NO_POLICY_SLOT;
+        }
+        self.hand = next;
+        if next == NO_POLICY_SLOT {
+            self.reused = false;
+        }
     }
 
     fn select_victim<F>(
@@ -425,20 +438,33 @@ impl SieveState {
     where
         F: Fn(usize) -> bool,
     {
-        for _ in 0..maximum_scan_steps(self.residents) {
-            if self.residents == 0 || !take_scan_step(remaining_steps) {
-                break;
+        // Finish any partial pass. Two full passes suffice to clear every
+        // visited bit and retry every reclaimable entry, including new ones.
+        let mut passes = 0;
+        while self.oldest != NO_POLICY_SLOT && take_scan_step(remaining_steps) {
+            if self.pass_end == NO_POLICY_SLOT {
+                // A hit earns one extension to the current tail. Hits during
+                // that extension count toward the next pass, so the hand
+                // must still return to the oldest entry.
+                if self.reused && !self.extended {
+                    self.extended = true;
+                    self.reused = false;
+                } else {
+                    self.hand = self.oldest;
+                    self.extended = false;
+                    passes += 1;
+                }
+                self.pass_end = self.newest;
             }
-            let index = if self.hand == NO_POLICY_SLOT {
-                self.oldest
-            } else {
-                self.hand
-            } as usize;
+            let index = self.hand as usize;
             let slot = &mut slots[index];
             debug_assert!(slot.is_resident());
-            self.hand = slot.link;
+            self.advance_hand(slot.link);
             if !slot.take_visited() && can_reclaim(index) {
                 return Some(index);
+            }
+            if self.pass_end == NO_POLICY_SLOT && passes == 2 {
+                break;
             }
         }
         None
@@ -596,12 +622,11 @@ impl S3FifoState {
         self.push_back(queue, index, weight);
     }
 
-    fn remove(&mut self, slots: &mut [PolicySlot], index: usize) {
-        match slots[index].s3fifo_queue() {
+    fn remove(&mut self, queue: QueueKind, index: usize) {
+        match queue {
             QueueKind::Small => self.small.remove(&mut self.links, index),
             QueueKind::Main => self.main.remove(&mut self.links, index),
         };
-        slots[index] = PolicySlot::default();
     }
 
     fn select_victim<F>(
@@ -956,7 +981,8 @@ mod tests {
         // Delete the hand's target and reuse its slot as the newest entry.
         policy.remove(&mut slots, 7);
         policy.insert(&mut slots, 7, 9, 1);
-        for expected in [3, 7, 5] {
+        // The reused slot joins the next pass, after the skipped oldest entry.
+        for expected in [3, 5, 7] {
             assert_eq!(
                 policy.select_victim(&mut slots, &mut steps, |_| true),
                 Some(expected)
@@ -964,6 +990,73 @@ mod tests {
             policy.remove(&mut slots, expected);
         }
         assert_eq!(policy.select_victim(&mut slots, &mut steps, |_| true), None);
+    }
+
+    #[test]
+    fn sieve_pass_ends_before_a_reused_boundary_slot() {
+        let mut policy = policy(L1EvictionPolicy::Sieve, 1024, 5);
+        let mut slots = Vec::new();
+        for hash in 0..5 {
+            install(&mut policy, &mut slots, hash, 1);
+        }
+        policy.record_hit(&mut slots, 0);
+        let mut steps = MAX_POLICY_SCAN_STEPS;
+        assert_eq!(
+            policy.select_victim(&mut slots, &mut steps, |_| true),
+            Some(1)
+        );
+        policy.remove(&mut slots, 1);
+        policy.insert(&mut slots, 1, 5, 1);
+
+        // Delete the end of the pass, then delete the new end while it
+        // is also the hand. Neither reused slot should delay the wrap.
+        policy.remove(&mut slots, 4);
+        policy.insert(&mut slots, 4, 6, 1);
+        assert_eq!(
+            policy.select_victim(&mut slots, &mut steps, |_| true),
+            Some(2)
+        );
+        policy.remove(&mut slots, 2);
+        policy.remove(&mut slots, 3);
+        policy.insert(&mut slots, 3, 7, 1);
+        for expected in [0, 1, 4, 3] {
+            assert_eq!(
+                policy.select_victim(&mut slots, &mut steps, |_| true),
+                Some(expected)
+            );
+            policy.remove(&mut slots, expected);
+        }
+    }
+
+    #[test]
+    fn sieve_retries_a_visited_newcomer_when_all_older_entries_are_pinned() {
+        let mut policy = policy(L1EvictionPolicy::Sieve, 1024, 3);
+        let mut slots = Vec::new();
+        install(&mut policy, &mut slots, 0, 1);
+        install(&mut policy, &mut slots, 1, 1);
+        let mut steps = MAX_POLICY_SCAN_STEPS;
+        assert_eq!(
+            policy.select_victim(&mut slots, &mut steps, |_| true),
+            Some(0)
+        );
+        policy.remove(&mut slots, 0);
+        policy.insert(&mut slots, 0, 2, 1);
+        install(&mut policy, &mut slots, 3, 1);
+        policy.record_hit(&mut slots, 1);
+        // Skip 1 and enter the extension containing slots 0 and 2.
+        assert_eq!(
+            policy.select_victim(&mut slots, &mut steps, |_| true),
+            Some(0)
+        );
+        policy.remove(&mut slots, 0);
+        policy.insert(&mut slots, 0, 4, 1);
+        policy.record_hit(&mut slots, 0);
+        // Finish the extension, clear the newcomer's bit on the next
+        // pass, and reclaim it on the following pass.
+        assert_eq!(
+            policy.select_victim(&mut slots, &mut steps, |index| index == 0),
+            Some(0)
+        );
     }
 
     #[test]

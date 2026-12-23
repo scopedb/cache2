@@ -357,8 +357,9 @@ pub enum L1EvictionPolicy {
     Clock,
     /// Three static FIFO queues: small, main, and a metadata-only ghost queue.
     S3Fifo,
-    /// SIEVE marks hits without reordering entries. A bounded hand scans in
-    /// insertion order, clearing visited bits and skipping those entries once.
+    /// SIEVE marks hits without reordering entries. Each bounded scan follows
+    /// insertion order, skipping visited entries once. A hit during a pass
+    /// lets the hand extend that pass once to cover new arrivals.
     #[default]
     Sieve,
 }

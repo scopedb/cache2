@@ -428,9 +428,8 @@ impl MemoryShard {
 
     fn take_slot(&mut self, index: usize) -> Option<MemoryValue> {
         self.slots.get(index).and_then(Option::as_ref)?;
-        let hash = self.policy_slots.get(index).map(PolicySlot::hash)?;
-        self.eviction.remove(&mut self.policy_slots, index);
-        self.remove_slot_after_policy(index, hash, false)
+        let slot = self.eviction.remove(&mut self.policy_slots, index);
+        self.remove_slot_after_policy(index, slot.hash(), false)
     }
 
     fn remove_slot_after_policy(
@@ -1139,6 +1138,48 @@ mod tests {
 
     fn assert_miss(store: &MemoryStore, hash: u64, key: &[u8]) {
         assert!(matches!(store.lookup(hash, key), MemoryLookup::Miss(_)));
+    }
+
+    #[test]
+    fn explicit_clock_uses_compact_resident_order() {
+        let options = RuntimeOptions {
+            l1_capacity_bytes: 3 * memory_entry_bytes(b"a", &[]).unwrap(),
+            l1_shards: 1,
+            l1_eviction_policy: L1EvictionPolicy::Clock,
+            ..RuntimeOptions::default()
+        };
+        let store = MemoryStore::for_runtime(&options, 3).unwrap();
+        for id in 0..3_u8 {
+            assert!(store.publish(u64::from(id), &[id], &[], 1));
+        }
+        assert_hit(&store, 1, &[1]);
+        for id in 3..5_u8 {
+            assert!(store.publish(u64::from(id), &[id], &[], 1));
+        }
+        // CLOCK moves 2 into the vacated position of 0, then skips 1.
+        assert_hit(&store, 2, &[2]);
+        assert_miss(&store, 3, &[3]);
+    }
+
+    #[test]
+    fn sieve_revisits_cold_entries_while_protecting_a_reused_key() {
+        const CAPACITY: usize = 8;
+        let bytes = CAPACITY * memory_entry_bytes(b"a", &[]).unwrap();
+        let store = store_with_policy(bytes, 1, L1EvictionPolicy::Sieve);
+        for id in 0..CAPACITY as u8 {
+            assert!(store.publish(u64::from(id), &[id], &[], 1));
+        }
+        assert_hit(&store, 0, &[0]);
+        assert_hit(&store, 1, &[1]);
+        // Keep hitting 0 across multiple scans, but stop reading 1.
+        for id in CAPACITY..16 * CAPACITY {
+            if id % CAPACITY == CAPACITY / 2 {
+                assert_hit(&store, 0, &[0]);
+            }
+            assert!(store.publish(id as u64, &[id as u8], &[], 1));
+        }
+        assert_hit(&store, 0, &[0]);
+        assert_miss(&store, 1, &[1]);
     }
 
     #[test]

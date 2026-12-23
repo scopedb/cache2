@@ -159,7 +159,7 @@ Increasing L1 capacity can be cheaper than increasing L2 read capacity because i
 
 A complete entry charge includes the key, value and ownership overhead. The default limit is 256 KiB, so a 256 KiB payload alone exceeds it. With `CachePolicy::HighHitRate`, divide the average shard capacity by 16 and clamp the result to 256 KiB through 1 MiB. For example, 256 MiB across 32 shards gives a 512 KiB limit. Larger copies can hold a shard lock longer. Entries must still fit the shard.
 
-SIEVE is the default. It preserves insertion order across evictions with the same metadata budget as CLOCK. Multiple hits before the hand reaches an entry still earn just one skip. Try S3-FIFO when the workload has a stable reused set mixed with scans or one-hit entries. Compare hit rate and bypasses at the same L1 byte budget.
+SIEVE is the default. It preserves insertion order across evictions with the same metadata budget as CLOCK. Multiple hits before the hand reaches an entry still earn just one skip. A hit during a pass lets the hand scan one additional batch of arrivals before it returns to older entries. This helps protect frequently read keys during scans while allowing the working set to change. Try S3-FIFO when the workload has a stable reused set mixed with scans or one-hit entries. Compare hit rate and bypasses at the same L1 byte budget.
 
 ### Read execution, waiting, and memory
 
