@@ -701,10 +701,16 @@ pub mod testing {
         Sync(SyncPoint),
         Lock,
         Unlock,
+        RemoveImage,
+        Rename,
+        SyncParent,
     }
 
     #[derive(Clone, Copy, Debug)]
     pub enum FaultAction {
+        Short(usize),
+        FlipBit(usize),
+        Timeout,
         Torn {
             bytes: usize,
             raw_os_error: i32,
@@ -725,7 +731,7 @@ pub mod testing {
 
     #[derive(Default)]
     struct FaultState {
-        spec: Option<FaultSpec>,
+        specs: Vec<FaultSpec>,
         events: Vec<FaultEvent>,
     }
 
@@ -736,37 +742,94 @@ pub mod testing {
 
     impl FaultHandle {
         pub fn arm(&self, event: FaultEvent, occurrence: usize, action: FaultAction) {
-            assert!(occurrence > 0, "fault occurrence is one-based");
+            self.arm_many([(event, occurrence, action)]);
+        }
+
+        /// Occurrences count from the start of this schedule, independently
+        /// for each event across all files and path operations.
+        pub fn arm_many(&self, rules: impl IntoIterator<Item = (FaultEvent, usize, FaultAction)>) {
+            let mut specs: Vec<FaultSpec> = Vec::new();
+            for (event, occurrence, action) in rules {
+                assert!(occurrence > 0, "fault occurrence is one-based");
+                if let Some(previous) = specs.iter().rfind(|spec| spec.event == event) {
+                    assert!(
+                        previous.occurrence < occurrence,
+                        "order {event:?} rules by occurrence"
+                    );
+                    assert!(
+                        !matches!(previous.action, FaultAction::ErrorAlways(_)),
+                        "unreachable {event:?} rule"
+                    );
+                }
+                specs.push(FaultSpec {
+                    event,
+                    occurrence,
+                    seen: 0,
+                    action,
+                });
+            }
             let mut state = self.state.lock().unwrap();
             state.events.clear();
-            state.spec = Some(FaultSpec {
-                event,
-                occurrence,
-                seen: 0,
-                action,
-            });
+            state.specs = specs;
         }
 
         pub fn events(&self) -> Vec<FaultEvent> {
             self.state.lock().unwrap().events.clone()
         }
 
+        #[track_caller]
+        pub fn assert_triggered(&self) {
+            let state = self.state.lock().unwrap();
+            for spec in &state.specs {
+                assert!(
+                    spec.seen >= spec.occurrence,
+                    "missed {spec:?} in {:?}",
+                    state.events
+                );
+            }
+        }
+
         fn action(&self, event: FaultEvent) -> Option<FaultAction> {
             let mut state = self.state.lock().unwrap();
             state.events.push(event);
-            let spec = state.spec.as_mut()?;
-            if spec.event != event {
-                return None;
+            let mut action = None;
+            for spec in &mut state.specs {
+                if spec.event != event {
+                    continue;
+                }
+                spec.seen += 1;
+                if spec.seen == spec.occurrence
+                    || (spec.seen > spec.occurrence
+                        && matches!(spec.action, FaultAction::ErrorAlways(_)))
+                {
+                    action = Some(spec.action);
+                }
             }
-            spec.seen += 1;
-            if spec.seen < spec.occurrence {
-                return None;
+            action
+        }
+
+        pub fn inject<T>(
+            &self,
+            event: FaultEvent,
+            operation: impl FnOnce() -> io::Result<T>,
+        ) -> io::Result<T> {
+            apply(self.action(event), operation)
+        }
+    }
+
+    fn apply<T>(
+        action: Option<FaultAction>,
+        operation: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
+        match action {
+            Some(FaultAction::Error(code) | FaultAction::ErrorAlways(code)) => {
+                Err(io::Error::from_raw_os_error(code))
             }
-            let action = spec.action;
-            if !matches!(action, FaultAction::ErrorAlways(_)) {
-                state.spec = None;
-            }
-            Some(action)
+            Some(FaultAction::Timeout) => Err(io::ErrorKind::TimedOut.into()),
+            #[cfg(unix)]
+            Some(FaultAction::KillAfter) => kill_after(operation()),
+            None => operation(),
+            Some(action) => panic!("incompatible I/O fault {action:?}"),
         }
     }
 
@@ -808,39 +871,30 @@ pub mod testing {
                 handle,
             })
         }
-
-        fn inject<T>(
-            &self,
-            event: FaultEvent,
-            operation: impl FnOnce() -> io::Result<T>,
-        ) -> io::Result<T> {
-            match self.handle.action(event) {
-                Some(FaultAction::Error(code) | FaultAction::ErrorAlways(code)) => {
-                    Err(io::Error::from_raw_os_error(code))
-                }
-                Some(FaultAction::Torn { raw_os_error, .. })
-                    if matches!(event, FaultEvent::Read) =>
-                {
-                    Err(io::Error::from_raw_os_error(raw_os_error))
-                }
-                Some(FaultAction::Torn { .. }) => Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "torn actions apply only to positioned I/O",
-                )),
-                #[cfg(unix)]
-                Some(FaultAction::KillAfter) => kill_after(operation()),
-                None => operation(),
-            }
-        }
     }
 
     impl PositionedIo for FaultFile {
         fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
-            self.inject(FaultEvent::Read, || self.inner.read_at(buffer, offset))
+            match self.handle.action(FaultEvent::Read) {
+                Some(FaultAction::Short(bytes)) => {
+                    let limit = bytes.min(buffer.len());
+                    self.inner.read_at(&mut buffer[..limit], offset)
+                }
+                Some(FaultAction::FlipBit(index)) => {
+                    let count = self.inner.read_at(buffer, offset)?;
+                    buffer[..count][index] ^= 1;
+                    Ok(count)
+                }
+                action => apply(action, || self.inner.read_at(buffer, offset)),
+            }
         }
 
         fn write_at(&self, point: WritePoint, buffer: &[u8], offset: u64) -> io::Result<usize> {
             match self.handle.action(FaultEvent::Write(point)) {
+                Some(FaultAction::Short(bytes)) => {
+                    self.inner
+                        .write_at(point, &buffer[..bytes.min(buffer.len())], offset)
+                }
                 Some(FaultAction::Torn {
                     bytes,
                     raw_os_error,
@@ -851,21 +905,14 @@ pub mod testing {
                     }
                     Err(io::Error::from_raw_os_error(raw_os_error))
                 }
-                Some(FaultAction::Error(code) | FaultAction::ErrorAlways(code)) => {
-                    Err(io::Error::from_raw_os_error(code))
-                }
-                #[cfg(unix)]
-                Some(FaultAction::KillAfter) => {
-                    kill_after(self.inner.write_at(point, buffer, offset))
-                }
-                None => self.inner.write_at(point, buffer, offset),
+                action => apply(action, || self.inner.write_at(point, buffer, offset)),
             }
         }
     }
 
     impl StorageFile for FaultFile {
         fn try_clone_data_handles(&self) -> io::Result<DataFileHandles> {
-            self.inject(FaultEvent::CloneDataHandles, || {
+            self.handle.inject(FaultEvent::CloneDataHandles, || {
                 self.inner.try_clone_data_handles()
             })
         }
@@ -887,15 +934,18 @@ pub mod testing {
         }
 
         fn sync(&self, point: SyncPoint, mode: SyncMode) -> io::Result<()> {
-            self.inject(FaultEvent::Sync(point), || self.inner.sync(point, mode))
+            self.handle
+                .inject(FaultEvent::Sync(point), || self.inner.sync(point, mode))
         }
 
         fn try_lock_exclusive(&self) -> io::Result<()> {
-            self.inject(FaultEvent::Lock, || self.inner.try_lock_exclusive())
+            self.handle
+                .inject(FaultEvent::Lock, || self.inner.try_lock_exclusive())
         }
 
         fn unlock(&self) -> io::Result<()> {
-            self.inject(FaultEvent::Unlock, || self.inner.unlock())
+            self.handle
+                .inject(FaultEvent::Unlock, || self.inner.unlock())
         }
 
         fn try_clone_mapping_file(&self) -> io::Result<File> {

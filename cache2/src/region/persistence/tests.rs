@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::env;
 use std::fs;
@@ -22,7 +23,6 @@ use std::process::Command;
 #[cfg(unix)]
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -93,6 +93,8 @@ use crate::region::recovery::DataGeometry;
 use crate::region::recovery::PersistentId;
 use crate::region::staging::AppendStaging;
 use crate::region::staging::StagedRecord;
+use crate::simulation::Simulation;
+use crate::simulation::for_each_seed;
 use crate::snapshot::CacheSnapshot;
 use crate::snapshot::DetailedCacheSnapshot;
 use crate::snapshot::StartupMode;
@@ -147,52 +149,15 @@ fn state_page_reads_stop_after_the_interrupted_retry_budget() {
     );
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum FileSystemFault {
-    RemoveImage,
-    Rename,
-    SyncParent,
-}
-
-#[derive(Clone, Default)]
-struct FileSystemFaultHandle {
-    armed: Arc<Mutex<Option<FileSystemFault>>>,
-}
-
-impl FileSystemFaultHandle {
-    fn arm(&self, fault: FileSystemFault) {
-        *self.armed.lock().unwrap() = Some(fault);
-    }
-
-    fn check(&self, fault: FileSystemFault) -> io::Result<()> {
-        let mut armed = self.armed.lock().unwrap();
-        if *armed == Some(fault) {
-            *armed = None;
-            Err(io::Error::from_raw_os_error(5))
-        } else {
-            Ok(())
-        }
-    }
-}
-
 #[derive(Clone)]
 struct FaultFileSystem {
     io: FaultHandle,
-    file_system: FileSystemFaultHandle,
 }
 
 impl FaultFileSystem {
-    fn new() -> (Self, FaultHandle, FileSystemFaultHandle) {
+    fn new() -> (Self, FaultHandle) {
         let io = FaultHandle::default();
-        let file_system = FileSystemFaultHandle::default();
-        (
-            Self {
-                io: io.clone(),
-                file_system: file_system.clone(),
-            },
-            io,
-            file_system,
-        )
+        (Self { io: io.clone() }, io)
     }
 }
 
@@ -213,23 +178,22 @@ impl FileSystem for FaultFileSystem {
             .extension()
             .is_some_and(|extension| extension == "image")
         {
-            self.file_system.check(FileSystemFault::RemoveImage)?;
+            return self
+                .io
+                .inject(FaultEvent::RemoveImage, || OsFileSystem.remove_file(path));
         }
-        match fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
+        OsFileSystem.remove_file(path)
     }
 
     fn rename(&self, source: &Path, destination: &Path) -> io::Result<()> {
-        self.file_system.check(FileSystemFault::Rename)?;
-        fs::rename(source, destination)
+        self.io.inject(FaultEvent::Rename, || {
+            OsFileSystem.rename(source, destination)
+        })
     }
 
     fn sync_parent(&self, path: &Path) -> io::Result<()> {
-        self.file_system.check(FileSystemFault::SyncParent)?;
-        OsFileSystem.sync_parent(path)
+        self.io
+            .inject(FaultEvent::SyncParent, || OsFileSystem.sync_parent(path))
     }
 }
 
@@ -359,7 +323,7 @@ fn run_crash_child(case: &str, paths: RegionPaths) -> ! {
             kill_process();
         }
         "warm-data" | "warm-image" | "clean-state" => {
-            let (file_system, faults, _) = FaultFileSystem::new();
+            let (file_system, faults) = FaultFileSystem::new();
             let mut session =
                 CacheSession::for_test_with_file_system(paths, data, 4096, file_system).unwrap();
             let point = match case {
@@ -1404,6 +1368,145 @@ fn same_hash_candidate_requires_full_key() {
 }
 
 #[test]
+fn seeded_overwrites_validate_reordered_and_damaged_read_completions() {
+    #[derive(Clone, Copy, Debug)]
+    enum Event {
+        Overwrite(u64),
+        Deliver(u64, Delivery),
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Delivery {
+        Validate,
+        Corrupt,
+        Cancel,
+        Timeout,
+    }
+
+    const ROUNDS: usize = 32;
+    for_each_seed("region_reads", &[0, 42, u64::MAX], |seed| {
+        let (data, regions, staging) = foreground_stage_fixture();
+        let directory = TestDirectory::new("region");
+        let (file, faults) = FaultFile::open(&directory.paths.data).unwrap();
+        file.set_len(data.geometry.data_file_len).unwrap();
+        let engine = IoEngine::for_test(Arc::new(file), 1).unwrap();
+        let memory = data_path_memory();
+        let key = b"hot";
+        let hash = hash_key(data.hash_seed, key);
+        let mut pending = BTreeMap::new();
+        let mut sim = Simulation::new(2 * ROUNDS);
+        for round in 0..ROUNDS as u64 {
+            sim.after(Duration::from_millis(round), Event::Overwrite(round));
+        }
+        sim.run(|clock, event| match event {
+            Event::Overwrite(round) => {
+                let len = 1 + seed.fork("size").child(round).index(8192);
+                let value = vec![round as u8; len];
+                let bytes = required_record_bytes(key.len(), len).unwrap();
+                let RegionStageValue::Staged { seqno, .. } = regions
+                    .try_stage_value(&staging, 0, hash, bytes, key, &value)
+                    .unwrap()
+                else {
+                    panic!("overwrite must stage");
+                };
+                let short = 1 + seed
+                    .fork("fragment")
+                    .child(round)
+                    .index(RECOVERY_PAGE_SIZE - 1);
+                faults.arm(
+                    FaultEvent::Write(WritePoint::Record),
+                    1,
+                    FaultAction::Short(short),
+                );
+                regions
+                    .flush_staging_shard(
+                        &staging,
+                        &engine,
+                        0,
+                        BackgroundIoAttempt::new(&IoRecovery::new(Some(Duration::ZERO)), None),
+                    )
+                    .unwrap()
+                    .unwrap();
+                faults.assert_triggered();
+
+                let candidate = regions.begin_point_read(hash).unwrap();
+                let desc = describe_read(data.geometry, hash, candidate, true).unwrap();
+                let payload = desc.record_range.start + RECORD_HEADER_SIZE + key.len();
+                // Rotate each group independently so every seed exercises every outcome.
+                let outcomes = [
+                    Delivery::Validate,
+                    Delivery::Corrupt,
+                    Delivery::Cancel,
+                    Delivery::Timeout,
+                ];
+                let shift = seed
+                    .fork("faults")
+                    .child(round / outcomes.len() as u64)
+                    .index(outcomes.len());
+                let delivery = outcomes[(round as usize + shift) % outcomes.len()];
+                let second = match delivery {
+                    Delivery::Corrupt => Some(FaultAction::FlipBit(
+                        seed.fork("damage").child(round).index(len),
+                    )),
+                    Delivery::Timeout => Some(FaultAction::Timeout),
+                    _ => None,
+                };
+                let first = (FaultEvent::Read, 1, FaultAction::Short(payload));
+                faults.arm_many(
+                    [
+                        Some(first),
+                        second.map(|action| (FaultEvent::Read, 2, action)),
+                    ]
+                    .into_iter()
+                    .flatten(),
+                );
+                let buffer = memory.try_read_buffer(desc.read_len).unwrap();
+                let read = regions
+                    .submit_value_read(&engine, engine.try_reserve_read().unwrap(), buffer, desc)
+                    .unwrap();
+                // Fence the physical request before rearming the shared file.
+                // Only delivery to the validator runs on the logical clock.
+                let completion = read.wait(&engine);
+                faults.assert_triggered();
+                pending.insert(round, (completion, seqno, value));
+                let delay = seed.fork("latency").child(round).0 % 12;
+                clock.after(
+                    Duration::from_millis(delay),
+                    Event::Deliver(round, delivery),
+                );
+            }
+            Event::Deliver(round, delivery) => {
+                let (completion, seqno, value) = pending.remove(&round).unwrap();
+                match delivery {
+                    Delivery::Cancel => drop(completion.result.unwrap()),
+                    Delivery::Timeout => {
+                        let Err(error) = regions.finish_value_read(completion, key) else {
+                            panic!("timed-out read succeeded");
+                        };
+                        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+                    }
+                    Delivery::Corrupt => assert!(
+                        regions
+                            .finish_value_read(completion, key)
+                            .unwrap()
+                            .is_none()
+                    ),
+                    Delivery::Validate => {
+                        let hit = regions.finish_value_read(completion, key).unwrap().unwrap();
+                        assert_eq!(hit.seqno(), seqno);
+                        assert_eq!(hit.value(), value);
+                    }
+                }
+                assert!(regions.is_healthy());
+            }
+        });
+        assert!(pending.is_empty());
+        assert_eq!(memory.snapshot().current_bytes, 0);
+        engine.shutdown().unwrap();
+    });
+}
+
+#[test]
 fn failed_span_write_never_publishes_and_latches_miss_only() {
     let data = data_path_superblock();
     let regions = RegionStore::from_recovery(
@@ -1502,7 +1605,7 @@ fn fresh_and_dirty_startup_do_not_write_runtime_region_metadata() {
     let index_slots = 8;
     let data = test_data_superblock();
 
-    let (fresh_file_system, fresh_io, _) = FaultFileSystem::new();
+    let (fresh_file_system, fresh_io) = FaultFileSystem::new();
     let mut fresh = CacheSession::for_test_with_file_system(
         directory.paths.clone(),
         data,
@@ -1514,7 +1617,7 @@ fn fresh_and_dirty_startup_do_not_write_runtime_region_metadata() {
     assert_no_runtime_data_write_during_startup(&fresh_io.events());
     fresh.close_fast().unwrap();
 
-    let (dirty_file_system, dirty_io, _) = FaultFileSystem::new();
+    let (dirty_file_system, dirty_io) = FaultFileSystem::new();
     let mut dirty = CacheSession::for_test_with_file_system(
         directory.paths.clone(),
         data,
@@ -1772,84 +1875,54 @@ fn one_corrupt_lazy_index_page_rejects_all_pages() {
 #[test]
 #[ignore = "extended recovery qualification; run with `cargo test --package cache2 --lib --all-features -- --ignored`"]
 fn every_prepublication_failure_leaves_no_selectable_clean_state() {
-    let cases = [
-        (
-            Some((FaultEvent::Sync(SyncPoint::WarmData), FaultAction::Error(5))),
-            None,
-        ),
-        (
-            Some((
-                FaultEvent::Write(WritePoint::RecoveryImageHeader),
-                FaultAction::Torn {
-                    bytes: 128,
-                    raw_os_error: 5,
-                },
-            )),
-            None,
-        ),
-        (
-            Some((
-                FaultEvent::Write(WritePoint::RecoveryImageIndex),
-                FaultAction::Error(5),
-            )),
-            None,
-        ),
-        (
-            Some((
-                FaultEvent::Write(WritePoint::RecoveryImageMetadata),
-                FaultAction::Torn {
-                    bytes: 128,
-                    raw_os_error: 5,
-                },
-            )),
-            None,
-        ),
-        (
-            Some((
-                FaultEvent::Sync(SyncPoint::RecoveryImage),
-                FaultAction::Error(5),
-            )),
-            None,
-        ),
-        (None, Some(FileSystemFault::Rename)),
-        (None, Some(FileSystemFault::SyncParent)),
-        (
-            Some((
-                FaultEvent::Write(WritePoint::State),
-                FaultAction::Torn {
-                    bytes: 128,
-                    raw_os_error: 5,
-                },
-            )),
-            None,
-        ),
-    ];
-
-    for (case, (io_fault, file_system_fault)) in cases.into_iter().enumerate() {
-        let directory = TestDirectory::new("region");
-        let index_slots = 8;
-        let data = test_data_superblock_with_regions(REGION_SHARDS + 1);
-        let (file_system, io_faults, file_system_faults) = FaultFileSystem::new();
-        let mut session = CacheSession::for_test_with_file_system(
-            directory.paths.clone(),
-            data,
-            index_slots,
-            file_system,
-        )
-        .unwrap();
-        if let Some((event, action)) = io_fault {
-            io_faults.arm(event, 1, action);
+    for_each_seed("warm_publication", &[42], |seed| {
+        let error = FaultAction::Error(5);
+        let torn = FaultAction::Torn {
+            bytes: 1 + seed.fork("tear").index(256),
+            raw_os_error: 5,
+        };
+        let header = FaultEvent::Write(WritePoint::RecoveryImageHeader);
+        for (event, action) in [
+            (FaultEvent::Sync(SyncPoint::WarmData), error),
+            (header, torn),
+            (FaultEvent::Write(WritePoint::RecoveryImageIndex), error),
+            (FaultEvent::Write(WritePoint::RecoveryImageMetadata), torn),
+            (FaultEvent::Sync(SyncPoint::RecoveryImage), error),
+            (FaultEvent::Rename, error),
+            (FaultEvent::SyncParent, error),
+            (FaultEvent::Write(WritePoint::State), torn),
+        ] {
+            let directory = TestDirectory::new("region");
+            let data = test_data_superblock();
+            let (file_system, faults) = FaultFileSystem::new();
+            let mut session = CacheSession::for_test_with_file_system(
+                directory.paths.clone(),
+                data,
+                8,
+                file_system,
+            )
+            .unwrap();
+            if event == FaultEvent::Sync(SyncPoint::WarmData) {
+                faults.arm(event, 1, action);
+            } else {
+                // The first header fragment succeeds before a later failure.
+                let bytes = 1 + seed.fork("fragment").index(RECOVERY_PAGE_SIZE / 2);
+                faults.arm_many([
+                    (header, 1, FaultAction::Short(bytes)),
+                    (event, if event == header { 2 } else { 1 }, action),
+                ]);
+            }
+            assert_eq!(
+                session.close_warm().unwrap_err().raw_os_error(),
+                Some(5),
+                "{event:?}"
+            );
+            faults.assert_triggered();
+            let mut reopened = CacheSession::for_test(directory.paths.clone(), data, 8).unwrap();
+            assert_eq!(reopened.startup(), StartupMode::Cold, "{event:?}");
+            reopened.close_fast().unwrap();
         }
-        if let Some(fault) = file_system_fault {
-            file_system_faults.arm(fault);
-        }
-        assert!(session.close_warm().is_err(), "failure case {case}");
-
-        let mut reopened =
-            CacheSession::for_test(directory.paths.clone(), data, index_slots).unwrap();
-        assert_eq!(reopened.startup(), StartupMode::Cold, "failure case {case}");
-        reopened.close_fast().unwrap();
-    }
+    });
 }
 
 #[test]
@@ -1879,7 +1952,7 @@ fn concrete_running_barrier_failures_abort_before_runtime_start() {
         let directory = TestDirectory::new("region");
         let index_slots = 8;
         let data = test_data_superblock();
-        let (file_system, faults, _) = FaultFileSystem::new();
+        let (file_system, faults) = FaultFileSystem::new();
         faults.arm(event, occurrence, action);
         let opened = CacheSession::for_test_with_file_system(
             directory.paths.clone(),
@@ -1888,6 +1961,7 @@ fn concrete_running_barrier_failures_abort_before_runtime_start() {
             file_system,
         );
         assert!(opened.is_err(), "RUNNING barrier case {case}");
+        faults.assert_triggered();
         assert!(
             !faults.events().contains(&FaultEvent::CloneDataHandles),
             "runtime paths must not be requested before RUNNING is durable"
@@ -1903,7 +1977,7 @@ fn concrete_running_barrier_failures_abort_before_runtime_start() {
 fn runtime_file_failure_after_running_releases_ownership_and_reopens_cold() {
     let directory = TestDirectory::new("region");
     let data = test_data_superblock();
-    let (file_system, faults, _) = FaultFileSystem::new();
+    let (file_system, faults) = FaultFileSystem::new();
     faults.arm(FaultEvent::CloneDataHandles, 1, FaultAction::Error(5));
     let opened =
         CacheSession::for_test_with_file_system(directory.paths.clone(), data, 8, file_system);
@@ -1925,24 +1999,24 @@ fn clean_failure_preserves_the_original_error_and_reopens_only_an_intact_image()
     let sync = FaultEvent::Sync(SyncPoint::CleanState);
     for (event, cleanup_error, expected) in [
         (sync, None, StartupMode::Cold),
-        (sync, Some(FileSystemFault::RemoveImage), StartupMode::Warm),
+        (sync, Some((FaultEvent::RemoveImage, 1)), StartupMode::Warm),
+        (sync, Some((FaultEvent::SyncParent, 2)), StartupMode::Cold),
         (FaultEvent::Unlock, None, StartupMode::Warm),
     ] {
         let directory = TestDirectory::new("region");
         let data = test_data_superblock();
-        let (file_system, faults, fs_faults) = FaultFileSystem::new();
+        let (file_system, faults) = FaultFileSystem::new();
         let mut session =
             CacheSession::for_test_with_file_system(directory.paths.clone(), data, 8, file_system)
                 .unwrap();
         let runtime = session.runtime().unwrap();
         eventually_admitted(|| runtime.put_l2(b"key", b"value"));
         runtime.drain().unwrap();
-        if let Some(fault) = cleanup_error {
-            fs_faults.arm(fault);
-        }
-        faults.arm(event, 1, FaultAction::Error(1234));
+        let primary = (event, 1, FaultAction::Error(1234));
+        let cleanup = cleanup_error.map(|(point, nth)| (point, nth, FaultAction::Error(5)));
+        faults.arm_many([Some(primary), cleanup].into_iter().flatten());
         assert_eq!(session.close_warm().unwrap_err().raw_os_error(), Some(1234));
-        assert!(fs_faults.armed.lock().unwrap().is_none());
+        faults.assert_triggered();
 
         let mut reopened = CacheSession::for_test(directory.paths.clone(), data, 8).unwrap();
         assert_eq!(reopened.startup(), expected);

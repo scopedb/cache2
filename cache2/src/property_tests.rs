@@ -46,6 +46,7 @@ use crate::region::recovery::RECOVERY_PAGE_SIZE;
 use crate::region::recovery::RecoveryImageHeader;
 use crate::region::recovery::StateRecord;
 use crate::region::recovery::metadata::RegionMetadata;
+use crate::simulation::for_each_seed;
 
 const MAX_PROPERTY_INPUT_BYTES: usize = 16 * 1024;
 const MAX_PROPERTY_MAP_ENTRIES: usize = 64;
@@ -328,13 +329,18 @@ fn padded<const N: usize>(input: &[u8]) -> [u8; N] {
     output
 }
 
-fn check_arbitrary_bytes(property: fn(Vec<u8>) -> bool) {
-    QuickCheck::new()
-        .tests(PROPERTY_CASES)
-        .max_tests(PROPERTY_CASES)
-        .min_tests_passed(PROPERTY_CASES)
-        .rng(Gen::new(MAX_PROPERTY_INPUT_BYTES + 1))
-        .quickcheck(property);
+fn check_arbitrary_bytes(scenario: &str, property: fn(Vec<u8>) -> bool) {
+    for_each_seed(scenario, &[42], |seed| {
+        QuickCheck::new()
+            .tests(PROPERTY_CASES)
+            .max_tests(PROPERTY_CASES)
+            .min_tests_passed(PROPERTY_CASES)
+            .rng(Gen::from_size_and_seed(
+                MAX_PROPERTY_INPUT_BYTES + 1,
+                seed.0,
+            ))
+            .quickcheck(property);
+    });
 }
 
 #[test]
@@ -345,7 +351,7 @@ fn arbitrary_persistent_bytes_never_escape_bounds() {
     }
 
     exercise_persistent_decoders(&vec![u8::MAX; MAX_PROPERTY_INPUT_BYTES]);
-    check_arbitrary_bytes(property);
+    check_arbitrary_bytes("persistent_decoders", property);
 }
 
 #[test]
@@ -356,7 +362,7 @@ fn arbitrary_record_roundtrips_preserve_encoding_contract() {
     }
 
     exercise_record_roundtrip(&vec![u8::MAX; MAX_PROPERTY_INPUT_BYTES]);
-    check_arbitrary_bytes(property);
+    check_arbitrary_bytes("record_roundtrip", property);
 }
 
 #[test]
@@ -367,7 +373,7 @@ fn arbitrary_fixed_map_operations_match_the_reference_model() {
     }
 
     exercise_fixed_map_operations(&vec![u8::MAX; MAX_PROPERTY_INPUT_BYTES]);
-    check_arbitrary_bytes(property);
+    check_arbitrary_bytes("fixed_map_operations", property);
 }
 
 #[test]
@@ -378,5 +384,5 @@ fn arbitrary_region_index_operations_preserve_invariants() {
     }
 
     exercise_region_index_operations(&vec![u8::MAX; MAX_PROPERTY_INPUT_BYTES]);
-    check_arbitrary_bytes(property);
+    check_arbitrary_bytes("region_index_operations", property);
 }

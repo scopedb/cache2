@@ -230,3 +230,5 @@ mod region;
 mod fixtures;
 #[cfg(test)]
 mod property_tests;
+#[cfg(test)]
+mod simulation;
