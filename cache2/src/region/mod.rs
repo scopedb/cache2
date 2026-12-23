@@ -23,13 +23,17 @@ use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::TryLockError;
 use std::sync::atomic::AtomicU8;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use crate::checksum::crc32c;
 use crate::config::runtime::CachePolicy;
 use crate::hashing::route_hash;
 use crate::io::background::BackgroundIoAttempt;
+#[cfg(test)]
+use crate::io::engine::CACHE_IO_COMPLETION_TIMEOUT;
 use crate::io::engine::IoBuffer;
 use crate::io::engine::IoEngine;
 use crate::io::engine::ReadSlot;
@@ -98,6 +102,7 @@ pub mod staging;
 
 const REGION_HEALTHY: u8 = 0;
 const REGION_MISS_ONLY: u8 = 1;
+const MAX_CONSECUTIVE_CORRUPT_RECLAIM_REGIONS: u32 = 8;
 /// One-way health fence shared by the live, frozen, and prepared-clean owners.
 /// Once a lazy index fault rejects the recovery image, no later phase may
 /// publish CLEAN from the partially trusted authority.
@@ -227,6 +232,7 @@ pub struct RegionStore {
     manager: RegionManagerLock,
     append_gates: Box<[Mutex<()>]>,
     region_generations: Box<[AtomicU64]>,
+    consecutive_corrupt_regions: AtomicU32,
     health: RegionHealthLatch,
 }
 
@@ -239,6 +245,7 @@ pub struct RegionReclaimStats {
     pub reinsert_bytes: u64,
     pub reinsert_skipped: u64,
     pub reinsert_budget_skipped: u64,
+    pub corrupt_region: bool,
 }
 
 pub struct RegionReinsertRecord<'a> {
@@ -365,6 +372,7 @@ impl RegionStore {
             manager: RegionManagerLock::new(manager, health.clone()),
             append_gates: append_gates.into_boxed_slice(),
             region_generations: region_generations.into_boxed_slice(),
+            consecutive_corrupt_regions: AtomicU32::new(0),
             health,
         })
     }
@@ -493,60 +501,54 @@ impl RegionStore {
         let raw_budget = (receipt.used_offset / divisor).saturating_sub(DIRECT_IO_ALIGNMENT as u64);
         let mut reinsert_budget = raw_budget - raw_budget % alignment;
         while offset < bytes.len() {
-            let header_end = offset.checked_add(RECORD_HEADER_SIZE).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "reclaim header offset overflow")
-            })?;
-            let header = bytes
-                .get(offset..header_end)
-                .and_then(RecordHeader::decode)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "reclaim found an invalid record header",
-                    )
-                })?;
-            let record_len = usize::try_from(header.record_len).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "reclaim record length is too large",
-                )
-            })?;
-            let record_end = offset
+            let Some(header_end) = offset.checked_add(RECORD_HEADER_SIZE) else {
+                log_corrupt_reclaim_region(receipt, offset, "header_offset_overflow", &stats);
+                stats.corrupt_region = true;
+                break;
+            };
+            let Some(header) = bytes.get(offset..header_end).and_then(RecordHeader::decode) else {
+                log_corrupt_reclaim_region(receipt, offset, "invalid_record_header", &stats);
+                stats.corrupt_region = true;
+                break;
+            };
+            let Ok(record_len) = usize::try_from(header.record_len) else {
+                log_corrupt_reclaim_region(receipt, offset, "record_len_overflow", &stats);
+                stats.corrupt_region = true;
+                break;
+            };
+            let Some(record_end) = offset
                 .checked_add(record_len)
                 .filter(|end| *end <= bytes.len())
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "reclaim record crosses the sealed prefix",
-                    )
-                })?;
-            let payload_end = header_end
+            else {
+                log_corrupt_reclaim_region(receipt, offset, "record_exceeds_sealed_prefix", &stats);
+                stats.corrupt_region = true;
+                break;
+            };
+            let Some(payload_end) = header_end
                 .checked_add(usize::from(header.key_len))
                 .and_then(|end| end.checked_add(header.value_len as usize))
                 .filter(|end| *end <= record_end)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "reclaim record payload is out of bounds",
-                    )
-                })?;
+            else {
+                log_corrupt_reclaim_region(receipt, offset, "payload_out_of_bounds", &stats);
+                stats.corrupt_region = true;
+                break;
+            };
             if header.region_generation != receipt.created_seqno {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "reclaim record belongs to another Region generation",
-                ));
+                log_corrupt_reclaim_region(receipt, offset, "region_generation_mismatch", &stats);
+                stats.corrupt_region = true;
+                break;
             }
-            let location = PackedLocation::new(
-                receipt.region_id,
-                u32::try_from(offset).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "reclaim record offset is too large",
-                    )
-                })?,
-                header.record_len,
-            )
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            let Ok(location) = u32::try_from(offset)
+                .ok()
+                .and_then(|record_offset| {
+                    PackedLocation::new(receipt.region_id, record_offset, header.record_len).ok()
+                })
+                .ok_or(())
+            else {
+                log_corrupt_reclaim_region(receipt, offset, "invalid_record_location", &stats);
+                stats.corrupt_region = true;
+                break;
+            };
             let action = self
                 .index
                 .prepare_reclaim(header.key_hash, location)
@@ -560,13 +562,17 @@ impl RegionStore {
                     let key_end = header_end + usize::from(header.key_len);
                     let key = &bytes[header_end..key_end];
                     let value = &bytes[key_end..payload_end];
-                    let rewrite_bytes = RecordHeader::aligned_len(key.len(), value.len())
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "reclaim replacement record is too large",
-                            )
-                        })?;
+                    let Some(rewrite_bytes) = RecordHeader::aligned_len(key.len(), value.len())
+                    else {
+                        log_corrupt_reclaim_region(
+                            receipt,
+                            offset,
+                            "replacement_record_len_overflow",
+                            &stats,
+                        );
+                        stats.corrupt_region = true;
+                        break;
+                    };
                     let within_budget = u64::from(rewrite_bytes) <= reinsert_budget;
                     // Once the sink stops, in-budget records will only be removed.
                     // Over-budget records still need validation because the
@@ -611,13 +617,35 @@ impl RegionStore {
             stats.records_scanned = stats.records_scanned.saturating_add(1);
             offset = record_end;
         }
-        if stats.records_scanned != receipt.physical_record_count {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "reclaim record count does not match Region metadata",
-            ));
+        if !stats.corrupt_region && stats.records_scanned != receipt.physical_record_count {
+            log_corrupt_reclaim_region(receipt, offset, "record_count_mismatch", &stats);
+            stats.corrupt_region = true;
         }
         Ok(stats)
+    }
+
+    /// Updates consecutive corrupt-Region tracking after one reclaimed Region
+    /// has been safely returned to `Free`. Escalates to `MissOnly` only after
+    /// sustained consecutive corruption.
+    pub fn record_reclaim_health(&self, corrupt_region: bool) {
+        if !corrupt_region {
+            if self.consecutive_corrupt_regions.load(Ordering::Relaxed) != 0 {
+                self.consecutive_corrupt_regions.store(0, Ordering::Release);
+            }
+            return;
+        }
+        let consecutive = self
+            .consecutive_corrupt_regions
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        if consecutive >= MAX_CONSECUTIVE_CORRUPT_RECLAIM_REGIONS {
+            let error = io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("reclaim encountered {consecutive} consecutive corrupt Regions"),
+            );
+            self.health
+                .enter_miss_only_with_error("reclaim_consecutive_corrupt_regions", &error);
+        }
     }
 
     /// Releases one fully scanned source only after every accepted replacement
@@ -768,7 +796,8 @@ impl RegionStore {
         desc: ReadDesc,
         key: &[u8],
     ) -> io::Result<Option<RegionValue>> {
-        let pending = self.submit_value_read(engine, slot, buffer, desc)?;
+        let pending =
+            self.submit_value_read(engine, slot, buffer, desc, CACHE_IO_COMPLETION_TIMEOUT)?;
         let completion = pending.wait(engine);
         self.finish_value_read(completion, key)
     }
@@ -779,8 +808,9 @@ impl RegionStore {
         slot: ReadSlot,
         buffer: BufferLease,
         desc: ReadDesc,
+        timeout: Duration,
     ) -> io::Result<PendingRead> {
-        match submit_read(engine, slot, desc, buffer) {
+        match submit_read(engine, slot, desc, buffer, timeout) {
             Ok(pending) => Ok(pending),
             Err(error) => {
                 if !is_read_pressure(&error) {
@@ -798,6 +828,8 @@ impl RegionStore {
         key: &[u8],
     ) -> io::Result<Option<RegionValue>> {
         let hash = completion.desc.hash;
+        let indexed_location = completion.desc.entry.location;
+        let expected_generation = completion.desc.region_generation;
         let buffer = match completion.result {
             Ok(buffer) => buffer,
             Err(error) => {
@@ -824,27 +856,35 @@ impl RegionStore {
             .get(..RECORD_HEADER_SIZE)
             .and_then(RecordHeader::decode)
         else {
+            self.try_heal_corrupt_index_slot(hash, indexed_location, expected_generation);
             return Ok(None);
         };
-        if header.region_generation != completion.desc.region_generation || header.key_hash != hash
-        {
+        if header.region_generation != expected_generation {
+            self.try_heal_corrupt_index_slot(hash, indexed_location, expected_generation);
             return Ok(None);
         }
-        let indexed_location = completion.desc.entry.location;
+        // A key hash mismatch may be a benign 14-bit index fingerprint
+        // collision against another valid key; do not evict that slot.
+        if header.key_hash != hash {
+            return Ok(None);
+        }
         let Ok(exact_location) = PackedLocation::new(
             indexed_location.region_id(),
             indexed_location.offset(),
             header.record_len,
         ) else {
+            self.try_heal_corrupt_index_slot(hash, indexed_location, expected_generation);
             return Ok(None);
         };
         if !indexed_location.index_equivalent(exact_location) {
+            self.try_heal_corrupt_index_slot(hash, indexed_location, expected_generation);
             return Ok(None);
         }
         let Some(record) = usize::try_from(header.record_len)
             .ok()
             .and_then(|record_len| record.get(..record_len))
         else {
+            self.try_heal_corrupt_index_slot(hash, indexed_location, expected_generation);
             return Ok(None);
         };
         let key_len = usize::from(header.key_len);
@@ -854,6 +894,7 @@ impl RegionStore {
             .and_then(|end| end.checked_add(value_len))
             .filter(|end| *end <= record.len())
         else {
+            self.try_heal_corrupt_index_slot(hash, indexed_location, expected_generation);
             return Ok(None);
         };
         let encoded_key = &record[RECORD_HEADER_SIZE..RECORD_HEADER_SIZE + key_len];
@@ -861,6 +902,7 @@ impl RegionStore {
             return Ok(None);
         }
         if crc32c(&[&record[RECORD_HEADER_SIZE..payload_end]]) != header.payload_crc {
+            self.try_heal_corrupt_index_slot(hash, indexed_location, expected_generation);
             return Ok(None);
         }
         let value_start = completion.desc.record_range.start + RECORD_HEADER_SIZE + key_len;
@@ -873,6 +915,22 @@ impl RegionStore {
             value_range: value_start..value_end,
             seqno: header.seqno,
         }))
+    }
+
+    fn try_heal_corrupt_index_slot(
+        &self,
+        hash: u64,
+        location: PackedLocation,
+        expected_generation: u64,
+    ) {
+        let same_generation = self
+            .region_generations
+            .get(location.region_id() as usize)
+            .is_some_and(|generation| generation.load(Ordering::Acquire) == expected_generation);
+        if !same_generation {
+            return;
+        }
+        let _ = self.index.try_remove_if_match(hash, location);
     }
 
     /// Preflights, reserves, and encodes one value directly into a shard's
@@ -1351,6 +1409,24 @@ pub fn runtime_fixed_memory_bytes(index_slots: usize, region_count: u32) -> io::
         .and_then(|bytes| bytes.checked_add(region_bytes))
         .and_then(|bytes| bytes.checked_add(recovery_scratch))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "memory size overflow"))
+}
+
+fn log_corrupt_reclaim_region(
+    receipt: RegionReclaimReceipt,
+    offset: usize,
+    reason: &'static str,
+    stats: &RegionReclaimStats,
+) {
+    log::warn!(
+        target: "cache2::reclaim",
+        event = "cache_reclaim_corrupt_region",
+        region_id = receipt.region_id,
+        offset,
+        reason,
+        records_scanned = stats.records_scanned,
+        expected_records = receipt.physical_record_count;
+        "skipping corrupt sealed Region tail during reclaim"
+    );
 }
 
 fn region_metadata_io_error(error: RegionMetadataError) -> io::Error {

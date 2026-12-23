@@ -28,12 +28,15 @@ pub enum StartupMode {
 pub enum CacheHealth {
     /// Reads and mutations are operating normally.
     Running,
-    /// Background I/O timed out. New fills return overload while owned requests
-    /// recover; reads and deletes retain their normal behavior.
+    /// Background I/O timed out or the foreground L2 read circuit breaker is
+    /// open. New fills pause while owned requests or read probes recover;
+    /// resident L1 reads and deletes remain available.
     Recovering,
     /// New mutations are fenced while accepted work completes.
     Draining,
-    /// Reads fail open as misses and mutations report the terminal failure.
+    /// L2 reads fail open as misses and mutations report the terminal failure;
+    /// resident L1 values remain readable and deletes still evict L1 on a
+    /// best-effort basis.
     MissOnly,
     /// Lifecycle or worker failure prevents normal cache operation.
     Failed,
@@ -117,6 +120,10 @@ pub struct CacheSnapshot {
     pub l2_read_memory_misses: u64,
     /// Immediate-mode L2 misses caused by read-lane or engine pressure.
     pub l2_read_busy_misses: u64,
+    /// Admitted L2 reads whose I/O completion deadline expired.
+    pub l2_read_timeouts: u64,
+    /// L2 misses short-circuited while the foreground read circuit breaker was open.
+    pub l2_read_circuit_misses: u64,
     /// L2 candidates rejected after bounded read waiting was enabled and its
     /// queue, memory, or deadline bound was exhausted.
     pub l2_read_overloads: u64,
@@ -225,6 +232,8 @@ pub struct CacheReclaimSnapshot {
     pub reinsert_skipped: u64,
     /// Valid referenced records dropped specifically because the byte budget was exhausted.
     pub reinsert_budget_skipped: u64,
+    /// Sealed Regions reclaimed after skipping a corrupt record tail or count mismatch.
+    pub corrupt_regions: u64,
 }
 
 /// Current L1 occupancy and fixed metadata footprint.
