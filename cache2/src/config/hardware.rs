@@ -316,9 +316,11 @@ fn parse_proc_self_cgroup_v2_path(content: &str) -> Option<&str> {
 fn parse_proc_self_cgroup_v1_path<'a>(content: &'a str, controller: &str) -> Option<&'a str> {
     for line in content.lines() {
         let mut fields = line.splitn(3, ':');
-        let _id = fields.next()?;
-        let controllers = fields.next()?;
-        let path = fields.next()?;
+        let (Some(_id), Some(controllers), Some(path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
         if controllers.split(',').any(|entry| entry == controller) {
             return Some(path.trim());
         }
@@ -400,10 +402,7 @@ MemFree:        123456789 kB
             Some("/kubepods.slice/kubepods-burstable.slice/pod123")
         );
 
-        let v1_cgroup = "\
-11:memory:/docker/abc123
-5:cpu,cpuacct:/docker/abc123
-";
+        let v1_cgroup = "\nmalformed-line-without-colons\nonly:two\n11:memory:/docker/abc123\n5:cpu,cpuacct:/docker/abc123\n";
         assert_eq!(
             parse_proc_self_cgroup_v1_path(v1_cgroup, "memory"),
             Some("/docker/abc123")

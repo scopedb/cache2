@@ -297,7 +297,10 @@ impl fmt::Display for CacheResourceBreakdown {
         writeln!(
             formatter,
             "  Storage geometry         : {} ({} x {} Regions)",
-            format_bytes(self.region_size_bytes * u64::from(self.region_count)),
+            format_bytes(
+                self.region_size_bytes
+                    .saturating_mul(u64::from(self.region_count))
+            ),
             self.region_count,
             format_bytes(self.region_size_bytes)
         )?;
@@ -396,12 +399,12 @@ impl CacheConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorOperation::BuildConfig`] with
-    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) if inputs
-    /// are invalid or the memory budget cannot hold the cache's fixed memory
-    /// requirements, or [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported)
-    /// if the requested I/O backend or mode is unavailable on this build or
-    /// target.
+    /// Returns [`ErrorOperation::BuildConfig`] or [`ErrorOperation::BuildStorage`]
+    /// with [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) if inputs
+    /// are invalid, the storage layout cannot be represented, or the memory budget
+    /// cannot hold the cache's fixed memory requirements, or
+    /// [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported) if the requested
+    /// I/O backend or mode is unavailable on this build or target.
     ///
     /// # Examples
     ///
@@ -506,7 +509,44 @@ fn plan_inner(spec: CachePlanSpec) -> Result<CachePlan, Error> {
     );
     let mut reclaim_workers = select_reclaim_workers(spec.media, effective_capacity, append_shards);
 
-    let mut base_runtime = build_runtime_options(
+    // If a tight budget cannot accommodate a second reclaimer or extra append
+    // shards (including any caller-requested L1), shrink them gracefully down
+    // to 1 before rejecting the budget.
+    if let Some(budget) = spec.memory_budget_bytes {
+        let target_l1 = spec.l1_capacity_bytes.unwrap_or(0);
+        let target_l1_usize = usize::try_from(target_l1).map_err(|_| {
+            from_io(
+                ErrorOperation::BuildConfig,
+                invalid_config("L1 capacity does not fit usize"),
+            )
+        })?;
+        let target_l1_shards = select_l1_shards(cpu_cores, target_l1);
+        let check_min = |reclaim: usize, shards: usize| -> Result<u64, Error> {
+            let probe = build_runtime_options(
+                &spec,
+                cpu_cores,
+                avg_entry_bytes,
+                region_size_bytes,
+                shards,
+                reclaim,
+                target_l1_usize,
+                target_l1_shards,
+                usize::MAX,
+            );
+            compute_memory_accounting(&storage, &probe)
+                .map(|acc| acc.minimum_memory_bytes as u64)
+                .map_err(|error| from_io(ErrorOperation::BuildConfig, error))
+        };
+        while reclaim_workers > 1 && check_min(reclaim_workers, append_shards)? > budget {
+            reclaim_workers = 1;
+        }
+        while append_shards > 1 && check_min(reclaim_workers, append_shards)? > budget {
+            append_shards -= 1;
+            reclaim_workers = reclaim_workers.min(append_shards);
+        }
+    }
+
+    let base_runtime = build_runtime_options(
         &spec,
         cpu_cores,
         avg_entry_bytes,
@@ -517,52 +557,6 @@ fn plan_inner(spec: CachePlanSpec) -> Result<CachePlan, Error> {
         1,
         usize::MAX,
     );
-
-    // If a tight budget cannot accommodate a second reclaimer or extra append
-    // shards, shrink them gracefully down to 1 before rejecting the budget.
-    if let Some(budget) = spec.memory_budget_bytes {
-        while reclaim_workers > 1 {
-            let min = compute_memory_accounting(&storage, &base_runtime)
-                .map_err(|error| from_io(ErrorOperation::BuildConfig, error))?
-                .minimum_memory_bytes;
-            if min as u64 <= budget {
-                break;
-            }
-            reclaim_workers = 1;
-            base_runtime = build_runtime_options(
-                &spec,
-                cpu_cores,
-                avg_entry_bytes,
-                region_size_bytes,
-                append_shards,
-                reclaim_workers,
-                0,
-                1,
-                usize::MAX,
-            );
-        }
-        while append_shards > 1 {
-            let min = compute_memory_accounting(&storage, &base_runtime)
-                .map_err(|error| from_io(ErrorOperation::BuildConfig, error))?
-                .minimum_memory_bytes;
-            if min as u64 <= budget {
-                break;
-            }
-            append_shards -= 1;
-            reclaim_workers = reclaim_workers.min(append_shards);
-            base_runtime = build_runtime_options(
-                &spec,
-                cpu_cores,
-                avg_entry_bytes,
-                region_size_bytes,
-                append_shards,
-                reclaim_workers,
-                0,
-                1,
-                usize::MAX,
-            );
-        }
-    }
 
     let base_accounting = compute_memory_accounting(&storage, &base_runtime)
         .map_err(|error| from_io(ErrorOperation::BuildConfig, error))?;
@@ -737,12 +731,19 @@ fn select_region_size(
     let mut region_size = preferred.max(min_required).min(MAX_PACKED_REGION_SIZE);
 
     // Ensure at least 2 Regions fit inside capacity_bytes.
+    let min_entry_aligned = avg_entry_bytes.next_multiple_of(align);
     while capacity_bytes / region_size < 2 && region_size > min_for_count {
         let next = (region_size / 2) & !(align - 1);
-        if next < min_for_count || next < avg_entry_bytes.next_multiple_of(align) {
+        if next < min_for_count || next < min_entry_aligned {
             break;
         }
         region_size = next;
+    }
+    if capacity_bytes / region_size < 2 {
+        let candidate = ((capacity_bytes / 2) & !(align - 1)).min(MAX_PACKED_REGION_SIZE);
+        if candidate >= min_for_count.max(min_entry_aligned) {
+            region_size = candidate;
+        }
     }
 
     // On very tight memory budgets, shrink Region size so minimum fixed buffers
@@ -903,7 +904,7 @@ fn build_runtime_options(
             read: IoUringPoolOptions {
                 rings: 1,
                 max_in_flight: match spec.media {
-                    StorageMedia::LocalNvme => (cpu_cores * 2).clamp(16, 128),
+                    StorageMedia::LocalNvme => cpu_cores.saturating_mul(2).clamp(16, 128),
                     StorageMedia::CloudBlockVolume | StorageMedia::BufferedFs => {
                         cpu_cores.clamp(8, 64)
                     }
@@ -991,8 +992,12 @@ fn select_l1_shards(cpu_cores: usize, l1_capacity_bytes: u64) -> usize {
     if l1_capacity_bytes == 0 {
         return 1;
     }
-    let cpu_target = cpu_cores.saturating_mul(2).next_power_of_two().clamp(4, 64);
-    let size_target = usize::try_from((l1_capacity_bytes / (2 * MIB)).max(1))
+    let cpu_target = cpu_cores
+        .min(32)
+        .saturating_mul(2)
+        .next_power_of_two()
+        .clamp(4, 64);
+    let size_target = usize::try_from((l1_capacity_bytes / (2 * MIB)).clamp(1, 64))
         .unwrap_or(64)
         .next_power_of_two()
         .clamp(1, 64);
@@ -1481,5 +1486,79 @@ mod tests {
             let err = result.unwrap_err();
             assert_eq!(err.kind(), ErrorKind::Unsupported);
         }
+    }
+
+    #[test]
+    fn extreme_cpu_cores_never_overflows_posix_or_io_uring_planning() {
+        let mut posix = CachePlanSpec::new(
+            64 * GIB,
+            WorkloadProfile::Columnar64KiB,
+            StorageMedia::LocalNvme,
+        );
+        posix.host_resources = Some(HostResources::new(usize::MAX, Some(256 * GIB)));
+        posix.cpu_cores = Some(usize::MAX);
+
+        let posix_plan = CacheConfig::plan(posix).unwrap();
+        assert_breakdown_invariants(&posix_plan);
+        assert_eq!(posix_plan.breakdown.read_workers, 32);
+        assert_eq!(posix_plan.breakdown.l1_shards, 64);
+
+        let mut uring = CachePlanSpec::new(
+            64 * GIB,
+            WorkloadProfile::Columnar64KiB,
+            StorageMedia::LocalNvme,
+        );
+        uring.host_resources = Some(HostResources::new(usize::MAX, Some(256 * GIB)));
+        uring.cpu_cores = Some(usize::MAX);
+        uring.io_backend = IoBackendPreference::IoUring;
+
+        let result = CacheConfig::plan(uring);
+        if crate::config::runtime::io_uring_unavailability().is_none() {
+            let plan = result.expect("io_uring plan should saturate without overflowing");
+            assert_breakdown_invariants(&plan);
+            assert_eq!(plan.breakdown.read_workers, 128);
+            assert_eq!(plan.breakdown.l1_shards, 64);
+        } else {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::Unsupported);
+        }
+    }
+
+    #[test]
+    fn non_power_of_two_region_size_fits_two_regions_for_large_entries() {
+        let mut spec = CachePlanSpec::new(
+            48 * MIB,
+            WorkloadProfile::Custom {
+                avg_entry_bytes: 20 * MIB,
+            },
+            StorageMedia::BufferedFs,
+        );
+        spec.host_resources = Some(HostResources::new(4, Some(4 * GIB)));
+
+        let plan = CacheConfig::plan(spec).unwrap();
+        assert_breakdown_invariants(&plan);
+        assert_eq!(plan.breakdown.region_size_bytes, 24 * MIB);
+        assert_eq!(plan.breakdown.region_count, 2);
+    }
+
+    #[test]
+    fn tight_budget_with_explicit_l1_shrinks_append_shards_to_fit() {
+        // 8 GiB / 64 KiB on 32 vCPU / LocalNvme initially picks 32 MiB Regions
+        // and 2 append shards (budget/4 = 128 MiB -> 2 * 64 MiB = 128 MiB).
+        // Adding explicit 320 MiB L1 exceeds 512 MiB with 2 shards (~540 MiB),
+        // so the shrink loop reduces append_shards down to 1 to fit cleanly.
+        let mut spec = CachePlanSpec::new(
+            8 * GIB,
+            WorkloadProfile::Columnar64KiB,
+            StorageMedia::LocalNvme,
+        );
+        spec.host_resources = Some(HostResources::new(32, Some(64 * GIB)));
+        spec.memory_budget_bytes = Some(512 * MIB);
+        spec.l1_capacity_bytes = Some(320 * MIB);
+
+        let plan = CacheConfig::plan(spec).unwrap();
+        assert_breakdown_invariants(&plan);
+        assert_eq!(plan.breakdown.append_shards, 1);
+        assert_eq!(plan.breakdown.l1_capacity_bytes, 320 * MIB);
+        assert_eq!(plan.breakdown.managed_memory_limit_bytes, 512 * MIB);
     }
 }
