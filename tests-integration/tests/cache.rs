@@ -38,11 +38,13 @@ use cache2::Cache;
 use cache2::CacheConfig;
 use cache2::CacheHealth;
 use cache2::CacheIoSnapshot;
+use cache2::CachePlanSpec;
 use cache2::CachePolicy;
 use cache2::CacheTier;
 use cache2::Error;
 use cache2::ErrorKind;
 use cache2::ErrorOperation;
+use cache2::HostResources;
 use cache2::IoEngineOptions;
 use cache2::IoOutcome;
 use cache2::IoRole;
@@ -55,8 +57,10 @@ use cache2::RequestOperation;
 use cache2::RequestOutcome;
 use cache2::RuntimeOptions;
 use cache2::StartupMode;
+use cache2::StorageMedia;
 use cache2::StorageOptions;
 use cache2::Value;
+use cache2::WorkloadProfile;
 use crc_fast::crc32_iscsi;
 use tests_integration::test_config;
 use tests_integration::test_config_with_storage;
@@ -1557,4 +1561,51 @@ async fn l1_hits_survive_l2_miss_only_and_delete_evicts_l1() {
     assert!(cache.get("l1-key").await.unwrap().is_none());
 
     cache.close_fast().await.unwrap();
+}
+
+#[tokio::test]
+async fn planned_config_opens_serves_puts_gets_and_warm_recovers() {
+    let files = TestCache::new("planned-config-e2e");
+    // Tiny container profile: 2 vCPU, 512 MiB RAM, 64 MiB disk, 16 KiB avg.
+    let mut spec = CachePlanSpec::new(
+        64 * 1024 * 1024,
+        WorkloadProfile::SmallObjects16KiB,
+        StorageMedia::BufferedFs,
+    );
+    spec.host_resources = Some(HostResources::new(2, Some(512 * 1024 * 1024)));
+
+    let plan = CacheConfig::plan(spec).unwrap();
+    assert!(plan.breakdown.managed_memory_limit_bytes <= 128 * 1024 * 1024);
+    assert!(plan.breakdown.l1_capacity_bytes > 0);
+    assert!(plan.breakdown.read_headroom_bytes > 0);
+
+    let cache = Cache::open(&files.data, plan.config.clone()).await.unwrap();
+    assert_eq!(cache.startup_mode(), StartupMode::Cold);
+
+    let payload_64k = vec![0xab_u8; 64 * 1024];
+    cache.put(b"chunk:0", b"small-value").unwrap();
+    cache.put_l2(b"chunk:64k", &payload_64k).unwrap();
+    cache.drain().await.unwrap();
+
+    let hit_small = cache.get(b"chunk:0").await.unwrap().unwrap();
+    assert_eq!(hit_small.as_ref(), b"small-value");
+    drop(hit_small);
+
+    let hit_64k = cache.get(b"chunk:64k").await.unwrap().unwrap();
+    assert_eq!(hit_64k.as_ref(), payload_64k.as_slice());
+    drop(hit_64k);
+
+    cache.close_warm().await.unwrap();
+
+    let reopened = Cache::open(&files.data, plan.config).await.unwrap();
+    assert_eq!(reopened.startup_mode(), StartupMode::Warm);
+    assert_eq!(
+        reopened.get(b"chunk:0").await.unwrap().unwrap().as_ref(),
+        b"small-value"
+    );
+    assert_eq!(
+        reopened.get(b"chunk:64k").await.unwrap().unwrap().as_ref(),
+        payload_64k.as_slice()
+    );
+    reopened.close_fast().await.unwrap();
 }

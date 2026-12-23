@@ -31,6 +31,10 @@ name = "logforth"
 path = "src/logforth.rs"
 
 [[example]]
+name = "plan"
+path = "src/plan.rs"
+
+[[example]]
 name = "stats"
 path = "src/stats.rs"
 

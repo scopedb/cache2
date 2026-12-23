@@ -1524,10 +1524,38 @@ pub fn is_read_pressure(error: &io::Error) -> bool {
         )
 }
 
-pub fn runtime_fixed_memory_bytes(index_slots: usize, region_count: u32) -> io::Result<usize> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RegionFixedMemoryBreakdown {
+    pub index_image_bytes: usize,
+    pub index_page_state_bytes: usize,
+    pub slot_heat_bytes: usize,
+    pub region_tracking_bytes: usize,
+    pub recovery_scratch_bytes: usize,
+}
+
+impl RegionFixedMemoryBreakdown {
+    pub fn total(self) -> Option<usize> {
+        self.index_image_bytes
+            .checked_add(self.index_page_state_bytes)?
+            .checked_add(self.slot_heat_bytes)?
+            .checked_add(self.region_tracking_bytes)?
+            .checked_add(self.recovery_scratch_bytes)
+    }
+
+    pub fn metadata_and_scratch_bytes(self) -> Option<usize> {
+        self.index_page_state_bytes
+            .checked_add(self.region_tracking_bytes)?
+            .checked_add(self.recovery_scratch_bytes)
+    }
+}
+
+pub fn runtime_fixed_memory_breakdown(
+    index_slots: usize,
+    region_count: u32,
+) -> io::Result<RegionFixedMemoryBreakdown> {
     let slots = u64::try_from(index_slots)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "index capacity is too large"))?;
-    let index_bytes = recovery_image_index_len(slots)
+    let index_image_bytes = recovery_image_index_len(slots)
         .and_then(|bytes| usize::try_from(bytes).ok())
         .ok_or_else(|| {
             io::Error::new(
@@ -1535,7 +1563,7 @@ pub fn runtime_fixed_memory_bytes(index_slots: usize, region_count: u32) -> io::
                 "index memory does not fit the platform",
             )
         })?;
-    let index_page_state_bytes = (index_bytes / INDEX_IMAGE_PAGE_SIZE)
+    let index_page_state_bytes = (index_image_bytes / INDEX_IMAGE_PAGE_SIZE)
         .checked_mul(size_of::<AtomicU8>())
         .ok_or_else(|| {
             io::Error::new(
@@ -1548,7 +1576,7 @@ pub fn runtime_fixed_memory_bytes(index_slots: usize, region_count: u32) -> io::
     // Manager, read-directory, shard gates, and FIFO nodes are all fixed by
     // Region count. Charge a conservative constant per Region instead of
     // exposing allocator-specific layout as a tuning surface.
-    let region_bytes = region_count_usize
+    let region_tracking_bytes = region_count_usize
         .checked_mul(256)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "memory size overflow"))?;
     let partition_ranges =
@@ -1571,21 +1599,32 @@ pub fn runtime_fixed_memory_bytes(index_slots: usize, region_count: u32) -> io::
     let scratch_buffers = WARM_IMAGE_WRITE_BATCH_BYTES
         .checked_add(max_partition_bytes.max(WARM_IMAGE_WRITE_BATCH_BYTES))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "recovery memory overflow"))?;
-    let recovery_scratch = metadata_bytes
+    let recovery_scratch_bytes = metadata_bytes
         .checked_mul(2)
         .and_then(|bytes| bytes.checked_add(scratch_buffers))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "recovery memory overflow"))?;
-    let heat_bytes = heat_memory_bytes(index_slots).ok_or_else(|| {
+    let slot_heat_bytes = heat_memory_bytes(index_slots).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "index heat memory does not fit the platform",
         )
     })?;
-    index_bytes
-        .checked_add(index_page_state_bytes)
-        .and_then(|bytes| bytes.checked_add(heat_bytes))
-        .and_then(|bytes| bytes.checked_add(region_bytes))
-        .and_then(|bytes| bytes.checked_add(recovery_scratch))
+    let breakdown = RegionFixedMemoryBreakdown {
+        index_image_bytes,
+        index_page_state_bytes,
+        slot_heat_bytes,
+        region_tracking_bytes,
+        recovery_scratch_bytes,
+    };
+    breakdown
+        .total()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "memory size overflow"))?;
+    Ok(breakdown)
+}
+
+pub fn runtime_fixed_memory_bytes(index_slots: usize, region_count: u32) -> io::Result<usize> {
+    runtime_fixed_memory_breakdown(index_slots, region_count)?
+        .total()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "memory size overflow"))
 }
 

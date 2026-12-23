@@ -41,7 +41,7 @@ const DEFAULT_REGION_SIZE: u64 = 32 * 1024 * 1024;
 const DEFAULT_EXPECTED_ENTRY_BYTES: u64 = 16 * 1024;
 pub const KEY_HASH_SEED: u64 = 0x6a09_e667_f3bc_c909;
 const MIN_INDEX_SLOTS: usize = 8;
-const STORAGE_FINGERPRINT_SCHEMA: u64 = 3;
+const STORAGE_FINGERPRINT_SCHEMA: u64 = 4;
 
 /// Inputs for a persistent L2 layout, checked by [`Self::build`].
 ///

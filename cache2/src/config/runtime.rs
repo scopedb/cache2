@@ -846,7 +846,11 @@ impl RuntimeOptions {
         Ok(())
     }
 
-    fn l1_entry_capacity(&self, geometry: DataGeometry, index_slots: usize) -> io::Result<usize> {
+    pub(crate) fn l1_entry_capacity(
+        &self,
+        geometry: DataGeometry,
+        index_slots: usize,
+    ) -> io::Result<usize> {
         if self.l1_capacity_bytes == 0 {
             return Ok(0);
         }
@@ -901,7 +905,7 @@ impl RuntimeOptions {
     }
 }
 
-fn runtime_topology_memory_bytes(options: &RuntimeOptions) -> Option<usize> {
+pub(crate) fn runtime_topology_memory_bytes(options: &RuntimeOptions) -> Option<usize> {
     let shard_count = options.append_shards as usize;
     // Reserve one stack per physical I/O thread, one possible shutdown reaper
     // per engine, and every append/reclaim worker.

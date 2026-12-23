@@ -19,6 +19,8 @@ use std::io;
 use crate::config::runtime::RuntimeOptions;
 use crate::region::recovery::DataGeometry;
 
+pub mod hardware;
+pub mod plan;
 pub mod runtime;
 pub mod storage;
 
