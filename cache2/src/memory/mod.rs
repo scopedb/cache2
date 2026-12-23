@@ -428,9 +428,8 @@ impl MemoryShard {
 
     fn take_slot(&mut self, index: usize) -> Option<MemoryValue> {
         self.slots.get(index).and_then(Option::as_ref)?;
-        let hash = self.policy_slots.get(index).map(PolicySlot::hash)?;
-        self.eviction.remove(&mut self.policy_slots, index);
-        self.remove_slot_after_policy(index, hash, false)
+        let slot = self.eviction.remove(&mut self.policy_slots, index);
+        self.remove_slot_after_policy(index, slot.hash(), false)
     }
 
     fn remove_slot_after_policy(
@@ -1112,9 +1111,10 @@ mod tests {
     use std::thread;
 
     use super::*;
+    use crate::fixtures::L1_EVICTION_POLICIES;
 
     fn store(capacity_bytes: usize, shard_count: usize) -> MemoryStore {
-        store_with_policy(capacity_bytes, shard_count, L1EvictionPolicy::Clock)
+        store_with_policy(capacity_bytes, shard_count, L1EvictionPolicy::default())
     }
 
     fn store_with_policy(
@@ -1141,8 +1141,50 @@ mod tests {
     }
 
     #[test]
+    fn explicit_clock_uses_compact_resident_order() {
+        let options = RuntimeOptions {
+            l1_capacity_bytes: 3 * memory_entry_bytes(b"a", &[]).unwrap(),
+            l1_shards: 1,
+            l1_eviction_policy: L1EvictionPolicy::Clock,
+            ..RuntimeOptions::default()
+        };
+        let store = MemoryStore::for_runtime(&options, 3).unwrap();
+        for id in 0..3_u8 {
+            assert!(store.publish(u64::from(id), &[id], &[], 1));
+        }
+        assert_hit(&store, 1, &[1]);
+        for id in 3..5_u8 {
+            assert!(store.publish(u64::from(id), &[id], &[], 1));
+        }
+        // CLOCK moves 2 into the vacated position of 0, then skips 1.
+        assert_hit(&store, 2, &[2]);
+        assert_miss(&store, 3, &[3]);
+    }
+
+    #[test]
+    fn sieve_revisits_cold_entries_while_protecting_a_reused_key() {
+        const CAPACITY: usize = 8;
+        let bytes = CAPACITY * memory_entry_bytes(b"a", &[]).unwrap();
+        let store = store_with_policy(bytes, 1, L1EvictionPolicy::Sieve);
+        for id in 0..CAPACITY as u8 {
+            assert!(store.publish(u64::from(id), &[id], &[], 1));
+        }
+        assert_hit(&store, 0, &[0]);
+        assert_hit(&store, 1, &[1]);
+        // Keep hitting 0 across multiple scans, but stop reading 1.
+        for id in CAPACITY..16 * CAPACITY {
+            if id % CAPACITY == CAPACITY / 2 {
+                assert_hit(&store, 0, &[0]);
+            }
+            assert!(store.publish(id as u64, &[id as u8], &[], 1));
+        }
+        assert_hit(&store, 0, &[0]);
+        assert_miss(&store, 1, &[1]);
+    }
+
+    #[test]
     fn recycled_eviction_rewrites_key_and_sequence_with_exact_accounting() {
-        for policy in [L1EvictionPolicy::Clock, L1EvictionPolicy::S3Fifo] {
+        for policy in L1_EVICTION_POLICIES {
             let charge = memory_entry_bytes(b"a", &[1; 128]).unwrap();
             // Exercise both byte pressure (transferred charge) and slot
             // pressure with spare byte capacity (independent new charge).
@@ -1174,7 +1216,7 @@ mod tests {
 
     #[test]
     fn recycled_replacement_preserves_caller_owned_values() {
-        for policy in [L1EvictionPolicy::Clock, L1EvictionPolicy::S3Fifo] {
+        for policy in L1_EVICTION_POLICIES {
             let charge = memory_entry_bytes(b"key", &[1; 128]).unwrap();
             let store = MemoryStore::new(2 * charge, 2, 1, policy, true).unwrap();
             assert!(store.publish(7, b"key", &[1; 128], 1));

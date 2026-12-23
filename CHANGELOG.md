@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Notable changes
+
+- L1 now defaults to SIEVE, which scans entries in insertion order and skips recently hit entries once. Set `RuntimeOptions::l1_eviction_policy` to `L1EvictionPolicy::Clock` to keep the previous policy.
+
 ### New features
 
 - Use `RuntimeOptions::high_hit_rate()` to trade additional cache work and a short L2 admission wait for fewer source reads. Set `RuntimeOptions::cache_policy` to `CachePolicy::HighHitRate` independently to keep immediate admission.

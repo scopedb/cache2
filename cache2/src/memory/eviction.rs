@@ -15,9 +15,10 @@
 //! Bounded shard-local eviction for the volatile RAM tier.
 //!
 //! Capacity accounting and key correctness stay in `memory`; this module owns
-//! the optional CLOCK or S3-FIFO metadata and chooses bounded victims.
+//! the policy metadata and chooses bounded victims.
 
 use std::io;
+use std::mem;
 
 use crate::config::runtime::L1EvictionPolicy;
 use crate::hashing::FixedPrehashedMap;
@@ -33,7 +34,7 @@ pub const MAX_POLICY_SLOT_INDEX: usize = (u32::MAX - 1) as usize;
 
 const NO_POLICY_SLOT: u32 = u32::MAX;
 const RESIDENT_BIT: u8 = 1 << 0;
-const CLOCK_VISITED_BIT: u8 = 1 << 1;
+const VISITED_BIT: u8 = 1 << 1;
 const S3FIFO_FREQUENCY_SHIFT: u8 = 1;
 const S3FIFO_FREQUENCY_MASK: u8 = 0b11 << S3FIFO_FREQUENCY_SHIFT;
 const S3FIFO_MAIN_BIT: u8 = 1 << 3;
@@ -43,7 +44,8 @@ const S3FIFO_MOVE_TO_MAIN_THRESHOLD: u8 = 2;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PolicySlot {
     hash: u64,
-    clock_position: u32,
+    // Free-list successor, CLOCK position, or SIEVE successor.
+    link: u32,
     flags: u8,
 }
 
@@ -51,32 +53,21 @@ impl PolicySlot {
     pub const fn new_free(next: u32) -> Self {
         Self {
             hash: 0,
-            clock_position: next,
+            link: next,
             flags: 0,
         }
     }
 
     pub fn free_next(&self) -> u32 {
         debug_assert!(!self.is_resident());
-        self.clock_position
+        self.link
     }
 
-    fn new_clock(hash: u64, visited: bool, position: u32) -> Self {
+    const fn new_resident(hash: u64) -> Self {
         Self {
             hash,
-            clock_position: position,
-            flags: RESIDENT_BIT | (u8::from(visited) * CLOCK_VISITED_BIT),
-        }
-    }
-
-    fn new_s3fifo(hash: u64, queue: QueueKind, frequency: u8) -> Self {
-        debug_assert!(frequency <= S3FIFO_MAX_FREQUENCY);
-        Self {
-            hash,
-            clock_position: 0,
-            flags: RESIDENT_BIT
-                | ((frequency << S3FIFO_FREQUENCY_SHIFT) & S3FIFO_FREQUENCY_MASK)
-                | (u8::from(queue == QueueKind::Main) * S3FIFO_MAIN_BIT),
+            link: NO_POLICY_SLOT,
+            flags: RESIDENT_BIT,
         }
     }
 
@@ -88,20 +79,14 @@ impl PolicySlot {
         self.flags & RESIDENT_BIT != 0
     }
 
-    const fn clock_visited(&self) -> bool {
-        self.flags & CLOCK_VISITED_BIT != 0
+    const fn visited(&self) -> bool {
+        self.flags & VISITED_BIT != 0
     }
 
-    fn set_clock_visited(&mut self, visited: bool) {
-        self.flags = (self.flags & !CLOCK_VISITED_BIT) | (u8::from(visited) * CLOCK_VISITED_BIT);
-    }
-
-    const fn clock_position(&self) -> u32 {
-        self.clock_position
-    }
-
-    fn set_clock_position(&mut self, position: u32) {
-        self.clock_position = position;
+    fn take_visited(&mut self) -> bool {
+        let visited = self.visited();
+        self.flags &= !VISITED_BIT;
+        visited
     }
 
     const fn s3fifo_queue(&self) -> QueueKind {
@@ -139,22 +124,17 @@ enum QueueKind {
     Main,
 }
 
-#[derive(Clone, Copy, Debug)]
-enum DetachedPolicyKind {
-    Clock,
-    S3Fifo { queue: QueueKind, frequency: u8 },
-}
-
+/// A slot temporarily unlinked from its shard during admission. Saving the
+/// original bits also preserves the SIEVE successor and S3-FIFO frequency.
 #[derive(Clone, Copy, Debug)]
 pub struct DetachedPolicy {
-    hash: u64,
+    slot: PolicySlot,
     weight: usize,
-    kind: DetachedPolicyKind,
 }
 
 impl DetachedPolicy {
     pub const fn hash(self) -> u64 {
-        self.hash
+        self.slot.hash()
     }
 
     pub const fn weight(self) -> usize {
@@ -165,6 +145,7 @@ impl DetachedPolicy {
 pub enum EvictionState {
     Clock(ClockState),
     S3Fifo(S3FifoState),
+    Sieve(SieveState),
 }
 
 impl EvictionState {
@@ -179,45 +160,51 @@ impl EvictionState {
                 capacity_bytes,
                 maximum_entries,
             )?)),
+            L1EvictionPolicy::Sieve => Ok(Self::Sieve(SieveState::new(maximum_entries)?)),
         }
     }
 
     pub fn allocation_bytes(policy: L1EvictionPolicy, maximum_entries: usize) -> io::Result<usize> {
         match policy {
-            L1EvictionPolicy::Clock => ClockState::allocation_bytes(maximum_entries),
+            L1EvictionPolicy::Clock | L1EvictionPolicy::Sieve => maximum_entries
+                .checked_mul(size_of::<u32>())
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "L1 policy is too large")
+                }),
             L1EvictionPolicy::S3Fifo => S3FifoState::allocation_bytes(maximum_entries),
         }
     }
 
     pub fn insert(&mut self, slots: &mut [PolicySlot], index: usize, hash: u64, weight: usize) {
         debug_assert!(!slots[index].is_resident());
+        // Only a real hit earns a second chance.
+        let slot = PolicySlot::new_resident(hash);
         match self {
-            Self::Clock(state) => {
-                // One-shot scans receive no free second chance. A real L1 hit
-                // sets the bit before this entry reaches the hand.
-                state.insert(slots, index, hash, false);
-            }
-            Self::S3Fifo(state) => {
-                state.insert(slots, index, hash, weight);
-            }
+            Self::Clock(state) => state.insert(slots, index, slot),
+            Self::S3Fifo(state) => state.insert(slots, index, slot, weight),
+            Self::Sieve(state) => state.insert(slots, index, slot),
         }
     }
 
     pub fn record_hit(&mut self, slots: &mut [PolicySlot], index: usize) {
         match self {
-            Self::Clock(_) => slots[index].set_clock_visited(true),
+            Self::Clock(_) => slots[index].flags |= VISITED_BIT,
+            Self::Sieve(state) => {
+                slots[index].flags |= VISITED_BIT;
+                state.reused = state.hand != NO_POLICY_SLOT;
+            }
             Self::S3Fifo(_) => slots[index].increment_s3fifo_frequency(),
         }
     }
 
-    pub fn remove(&mut self, slots: &mut [PolicySlot], index: usize) {
-        if !slots.get(index).is_some_and(PolicySlot::is_resident) {
-            return;
-        }
+    pub fn remove(&mut self, slots: &mut [PolicySlot], index: usize) -> PolicySlot {
+        assert!(slots[index].is_resident(), "removing an unused L1 slot");
         match self {
             Self::Clock(state) => state.remove(slots, index),
-            Self::S3Fifo(state) => state.remove(slots, index),
+            Self::S3Fifo(state) => state.remove(slots[index].s3fifo_queue(), index),
+            Self::Sieve(state) => state.remove(slots, index),
         }
+        mem::take(&mut slots[index])
     }
 
     /// Detaches a resident only from policy metadata while admission gathers
@@ -229,20 +216,15 @@ impl EvictionState {
         index: usize,
         weight: usize,
     ) -> DetachedPolicy {
-        match self {
-            Self::Clock(state) => {
-                let hash = slots[index].hash();
-                state.remove(slots, index);
-                DetachedPolicy {
-                    hash,
-                    weight,
-                    kind: DetachedPolicyKind::Clock,
-                }
-            }
-            Self::S3Fifo(state) => state.detach(slots, index, weight),
+        if let Self::S3Fifo(state) = self {
+            debug_assert_eq!(state.links[index].weight as usize, weight);
         }
+        let slot = self.remove(slots, index);
+        DetachedPolicy { slot, weight }
     }
 
+    /// Restores entries in reverse detachment order so each SIEVE successor
+    /// is already resident when its predecessor returns.
     pub fn restore_for_admission(
         &mut self,
         slots: &mut [PolicySlot],
@@ -250,35 +232,28 @@ impl EvictionState {
         detached: DetachedPolicy,
     ) {
         debug_assert!(!slots[index].is_resident());
-        match (self, detached.kind) {
-            (Self::Clock(state), DetachedPolicyKind::Clock) => {
-                // A failed admission is optional work and must not make its
-                // temporarily detached victim immediately vulnerable again.
-                state.insert(slots, index, detached.hash, true);
+        let DetachedPolicy { mut slot, weight } = detached;
+        match self {
+            Self::Clock(state) => {
+                // A failed admission must not leave its CLOCK victim
+                // immediately vulnerable again.
+                slot.flags |= VISITED_BIT;
+                state.insert(slots, index, slot);
             }
-            (Self::S3Fifo(state), DetachedPolicyKind::S3Fifo { queue, frequency }) => state
-                .restore(
-                    slots,
-                    index,
-                    detached.hash,
-                    detached.weight,
-                    queue,
-                    frequency,
-                ),
-            _ => unreachable!("detached L1 policy does not match the configured policy"),
+            Self::S3Fifo(state) => {
+                slots[index] = slot;
+                state.push_back(slot.s3fifo_queue(), index, weight);
+            }
+            Self::Sieve(state) => state.insert(slots, index, slot),
         }
     }
 
     /// Records policy history only after the associated memory victim commits.
     pub fn commit_eviction(&mut self, detached: DetachedPolicy) {
-        match (self, detached.kind) {
-            (Self::Clock(_), DetachedPolicyKind::Clock) => {}
-            (Self::S3Fifo(state), DetachedPolicyKind::S3Fifo { queue, .. }) => {
-                if queue == QueueKind::Small {
-                    state.ghost.insert(detached.hash, detached.weight);
-                }
-            }
-            _ => unreachable!("detached L1 policy does not match the configured policy"),
+        if let Self::S3Fifo(state) = self
+            && detached.slot.s3fifo_queue() == QueueKind::Small
+        {
+            state.ghost.insert(detached.hash(), detached.weight);
         }
     }
 
@@ -294,6 +269,7 @@ impl EvictionState {
         match self {
             Self::Clock(state) => state.select_victim(slots, remaining_steps, can_reclaim),
             Self::S3Fifo(state) => state.select_victim(slots, remaining_steps, can_reclaim),
+            Self::Sieve(state) => state.select_victim(slots, remaining_steps, can_reclaim),
         }
     }
 }
@@ -315,39 +291,30 @@ impl ClockState {
         Ok(Self { hand: 0, residents })
     }
 
-    fn allocation_bytes(maximum_entries: usize) -> io::Result<usize> {
-        maximum_entries
-            .checked_mul(size_of::<u32>())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "CLOCK is too large"))
-    }
-
-    fn insert(&mut self, slots: &mut [PolicySlot], index: usize, hash: u64, visited: bool) {
+    fn insert(&mut self, slots: &mut [PolicySlot], index: usize, mut slot: PolicySlot) {
         assert!(
             self.residents.len() < slots.len() && self.residents.len() < self.residents.capacity(),
             "CLOCK resident capacity exhausted"
         );
-        let position = u32::try_from(self.residents.len())
+        slot.link = u32::try_from(self.residents.len())
             .expect("validated CLOCK resident position exceeds u32");
         let packed_index =
             u32::try_from(index).expect("validated CLOCK resident index exceeds u32");
-        slots[index] = PolicySlot::new_clock(hash, visited, position);
+        slots[index] = slot;
         self.residents.push(packed_index);
     }
 
     fn remove(&mut self, slots: &mut [PolicySlot], index: usize) {
-        let position = usize::try_from(slots[index].clock_position())
-            .expect("CLOCK resident position exceeds usize");
+        let position =
+            usize::try_from(slots[index].link).expect("CLOCK resident position exceeds usize");
         let removed = self.residents.swap_remove(position);
         debug_assert_eq!(usize::try_from(removed).ok(), Some(index));
         if position < self.residents.len() {
             let moved = usize::try_from(self.residents[position])
                 .expect("CLOCK resident index exceeds usize");
-            slots[moved].set_clock_position(
-                u32::try_from(position).expect("CLOCK resident position exceeds u32"),
-            );
+            slots[moved].link =
+                u32::try_from(position).expect("CLOCK resident position exceeds u32");
         }
-        slots[index] = PolicySlot::default();
-
         if self.hand >= self.residents.len() {
             self.hand = 0;
         }
@@ -366,26 +333,138 @@ impl ClockState {
             if self.residents.is_empty() || !take_scan_step(remaining_steps) {
                 break;
             }
-            let position = if self.hand < self.residents.len() {
-                self.hand
-            } else {
-                0
-            };
-            self.hand = if position + 1 == self.residents.len() {
-                0
-            } else {
-                position + 1
-            };
+            let position = self.hand;
+            self.hand += 1;
+            if self.hand == self.residents.len() {
+                self.hand = 0;
+            }
             let index = usize::try_from(self.residents[position])
                 .expect("CLOCK resident index exceeds usize");
             let slot = &mut slots[index];
             debug_assert!(slot.is_resident());
-            if slot.clock_visited() {
-                slot.set_clock_visited(false);
-                continue;
-            }
-            if can_reclaim(index) {
+            if !slot.take_visited() && can_reclaim(index) {
                 return Some(index);
+            }
+        }
+        None
+    }
+}
+
+// The forward link lives beside the visited bit, so a scan only reads
+// policy slots. The reverse link costs one u32 per slot, like CLOCK's index.
+pub struct SieveState {
+    previous: Box<[u32]>,
+    oldest: u32,
+    newest: u32,
+    hand: u32,
+    pass_end: u32,
+    reused: bool,
+    extended: bool,
+}
+
+impl SieveState {
+    fn new(maximum_entries: usize) -> io::Result<Self> {
+        let mut previous = Vec::new();
+        previous.try_reserve_exact(maximum_entries).map_err(|_| {
+            io::Error::new(io::ErrorKind::OutOfMemory, "cannot allocate SIEVE links")
+        })?;
+        previous.resize(maximum_entries, NO_POLICY_SLOT);
+        Ok(Self {
+            previous: previous.into_boxed_slice(),
+            oldest: NO_POLICY_SLOT,
+            newest: NO_POLICY_SLOT,
+            hand: NO_POLICY_SLOT,
+            pass_end: NO_POLICY_SLOT,
+            reused: false,
+            extended: false,
+        })
+    }
+
+    fn insert(&mut self, slots: &mut [PolicySlot], index: usize, slot: PolicySlot) {
+        let packed = u32::try_from(index).expect("validated SIEVE index exceeds u32");
+        // A fresh entry has no successor and appends at the newest end.
+        let previous = if slot.link == NO_POLICY_SLOT {
+            mem::replace(&mut self.newest, packed)
+        } else {
+            debug_assert!(slots[slot.link as usize].is_resident());
+            mem::replace(&mut self.previous[slot.link as usize], packed)
+        };
+        if previous == NO_POLICY_SLOT {
+            self.oldest = packed;
+        } else {
+            slots[previous as usize].link = packed;
+        }
+        self.previous[index] = previous;
+        slots[index] = slot;
+    }
+
+    fn remove(&mut self, slots: &mut [PolicySlot], index: usize) {
+        let previous = self.previous[index];
+        let next = slots[index].link;
+        if previous == NO_POLICY_SLOT {
+            self.oldest = next;
+        } else {
+            slots[previous as usize].link = next;
+        }
+        if next == NO_POLICY_SLOT {
+            self.newest = previous;
+        } else {
+            self.previous[next as usize] = previous;
+        }
+        if self.hand as usize == index {
+            self.advance_hand(next);
+        } else if self.pass_end as usize == index {
+            // Move the boundary off the detached slot before it can be reused.
+            self.pass_end = previous;
+        }
+    }
+
+    fn advance_hand(&mut self, next: u32) {
+        if self.hand == self.pass_end {
+            self.pass_end = NO_POLICY_SLOT;
+        }
+        self.hand = next;
+        if next == NO_POLICY_SLOT {
+            self.reused = false;
+        }
+    }
+
+    fn select_victim<F>(
+        &mut self,
+        slots: &mut [PolicySlot],
+        remaining_steps: &mut usize,
+        can_reclaim: F,
+    ) -> Option<usize>
+    where
+        F: Fn(usize) -> bool,
+    {
+        // Finish any partial pass. Two full passes suffice to clear every
+        // visited bit and retry every reclaimable entry, including new ones.
+        let mut passes = 0;
+        while self.oldest != NO_POLICY_SLOT && take_scan_step(remaining_steps) {
+            if self.pass_end == NO_POLICY_SLOT {
+                // A hit earns one extension to the current tail. Hits during
+                // that extension count toward the next pass, so the hand
+                // must still return to the oldest entry.
+                if self.reused && !self.extended {
+                    self.extended = true;
+                    self.reused = false;
+                } else {
+                    self.hand = self.oldest;
+                    self.extended = false;
+                    passes += 1;
+                }
+                self.pass_end = self.newest;
+            }
+            let index = self.hand as usize;
+            let slot = &mut slots[index];
+            debug_assert!(slot.is_resident());
+            self.advance_hand(slot.link);
+            if !slot.take_visited() && can_reclaim(index) {
+                return Some(index);
+            }
+            if self.pass_end == NO_POLICY_SLOT && passes == 2 {
+                break;
             }
         }
         None
@@ -526,52 +605,28 @@ impl S3FifoState {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "S3-FIFO is too large"))
     }
 
-    fn insert(&mut self, slots: &mut [PolicySlot], index: usize, hash: u64, weight: usize) {
-        let queue = if self.ghost.take(hash) {
+    fn insert(
+        &mut self,
+        slots: &mut [PolicySlot],
+        index: usize,
+        mut slot: PolicySlot,
+        weight: usize,
+    ) {
+        let queue = if self.ghost.take(slot.hash()) {
             QueueKind::Main
         } else {
             QueueKind::Small
         };
-        slots[index] = PolicySlot::new_s3fifo(hash, queue, 0);
+        slot.set_s3fifo_queue(queue);
+        slots[index] = slot;
         self.push_back(queue, index, weight);
     }
 
-    fn remove(&mut self, slots: &mut [PolicySlot], index: usize) {
-        let queue = slots[index].s3fifo_queue();
-        self.remove_from(queue, index);
-        slots[index] = PolicySlot::default();
-    }
-
-    fn detach(
-        &mut self,
-        slots: &mut [PolicySlot],
-        index: usize,
-        expected_weight: usize,
-    ) -> DetachedPolicy {
-        let slot = slots[index];
-        let queue = slot.s3fifo_queue();
-        let frequency = slot.s3fifo_frequency();
-        let weight = self.remove_from(queue, index);
-        debug_assert_eq!(weight, expected_weight);
-        slots[index] = PolicySlot::default();
-        DetachedPolicy {
-            hash: slot.hash(),
-            weight,
-            kind: DetachedPolicyKind::S3Fifo { queue, frequency },
-        }
-    }
-
-    fn restore(
-        &mut self,
-        slots: &mut [PolicySlot],
-        index: usize,
-        hash: u64,
-        weight: usize,
-        queue: QueueKind,
-        frequency: u8,
-    ) {
-        slots[index] = PolicySlot::new_s3fifo(hash, queue, frequency);
-        self.push_back(queue, index, weight);
+    fn remove(&mut self, queue: QueueKind, index: usize) {
+        match queue {
+            QueueKind::Small => self.small.remove(&mut self.links, index),
+            QueueKind::Main => self.main.remove(&mut self.links, index),
+        };
     }
 
     fn select_victim<F>(
@@ -585,9 +640,6 @@ impl S3FifoState {
     {
         let mut prefer_small = false;
         for _ in 0..maximum_scan_steps(slots.len()) {
-            if !take_scan_step(remaining_steps) {
-                break;
-            }
             let queue = if prefer_small && !self.small.is_empty() {
                 prefer_small = false;
                 QueueKind::Small
@@ -597,6 +649,9 @@ impl S3FifoState {
                 QueueKind::Small
             };
             let index = self.queue(queue).front()?;
+            if !take_scan_step(remaining_steps) {
+                break;
+            }
             let frequency = slots[index].s3fifo_frequency();
             match queue {
                 QueueKind::Small if frequency >= S3FIFO_MOVE_TO_MAIN_THRESHOLD => {
@@ -640,14 +695,6 @@ impl S3FifoState {
         match queue {
             QueueKind::Small => self.small.push_back(links, index, weight),
             QueueKind::Main => self.main.push_back(links, index, weight),
-        }
-    }
-
-    fn remove_from(&mut self, queue: QueueKind, index: usize) -> usize {
-        let links = &mut self.links;
-        match queue {
-            QueueKind::Small => self.small.remove(links, index),
-            QueueKind::Main => self.main.remove(links, index),
         }
     }
 }
@@ -897,7 +944,7 @@ mod tests {
         policy.restore_for_admission(&mut slots, index, detached);
 
         assert_eq!(slots[index].hash(), 7);
-        assert!(slots[index].clock_visited());
+        assert!(slots[index].visited());
     }
 
     #[test]
@@ -913,6 +960,154 @@ mod tests {
             policy.select_victim(&mut slots, &mut remaining_steps, |_| true),
             Some(cold)
         );
+    }
+
+    #[test]
+    fn sieve_preserves_order_across_hits_hand_removal_and_slot_reuse() {
+        let mut policy = policy(L1EvictionPolicy::Sieve, 1024, 8);
+        let mut slots = vec![PolicySlot::default(); 8];
+        for index in [5, 1, 7, 3] {
+            policy.insert(&mut slots, index, index as u64, 1);
+        }
+        policy.record_hit(&mut slots, 5);
+        policy.record_hit(&mut slots, 5);
+        let mut steps = MAX_POLICY_SCAN_STEPS;
+        assert_eq!(
+            policy.select_victim(&mut slots, &mut steps, |_| true),
+            Some(1)
+        );
+        policy.remove(&mut slots, 1);
+
+        // Delete the hand's target and reuse its slot as the newest entry.
+        policy.remove(&mut slots, 7);
+        policy.insert(&mut slots, 7, 9, 1);
+        // The reused slot joins the next pass, after the skipped oldest entry.
+        for expected in [3, 5, 7] {
+            assert_eq!(
+                policy.select_victim(&mut slots, &mut steps, |_| true),
+                Some(expected)
+            );
+            policy.remove(&mut slots, expected);
+        }
+        assert_eq!(policy.select_victim(&mut slots, &mut steps, |_| true), None);
+    }
+
+    #[test]
+    fn sieve_pass_ends_before_a_reused_boundary_slot() {
+        let mut policy = policy(L1EvictionPolicy::Sieve, 1024, 5);
+        let mut slots = Vec::new();
+        for hash in 0..5 {
+            install(&mut policy, &mut slots, hash, 1);
+        }
+        policy.record_hit(&mut slots, 0);
+        let mut steps = MAX_POLICY_SCAN_STEPS;
+        assert_eq!(
+            policy.select_victim(&mut slots, &mut steps, |_| true),
+            Some(1)
+        );
+        policy.remove(&mut slots, 1);
+        policy.insert(&mut slots, 1, 5, 1);
+
+        // Delete the end of the pass, then delete the new end while it
+        // is also the hand. Neither reused slot should delay the wrap.
+        policy.remove(&mut slots, 4);
+        policy.insert(&mut slots, 4, 6, 1);
+        assert_eq!(
+            policy.select_victim(&mut slots, &mut steps, |_| true),
+            Some(2)
+        );
+        policy.remove(&mut slots, 2);
+        policy.remove(&mut slots, 3);
+        policy.insert(&mut slots, 3, 7, 1);
+        for expected in [0, 1, 4, 3] {
+            assert_eq!(
+                policy.select_victim(&mut slots, &mut steps, |_| true),
+                Some(expected)
+            );
+            policy.remove(&mut slots, expected);
+        }
+    }
+
+    #[test]
+    fn sieve_retries_a_visited_newcomer_when_all_older_entries_are_pinned() {
+        let mut policy = policy(L1EvictionPolicy::Sieve, 1024, 3);
+        let mut slots = Vec::new();
+        install(&mut policy, &mut slots, 0, 1);
+        install(&mut policy, &mut slots, 1, 1);
+        let mut steps = MAX_POLICY_SCAN_STEPS;
+        assert_eq!(
+            policy.select_victim(&mut slots, &mut steps, |_| true),
+            Some(0)
+        );
+        policy.remove(&mut slots, 0);
+        policy.insert(&mut slots, 0, 2, 1);
+        install(&mut policy, &mut slots, 3, 1);
+        policy.record_hit(&mut slots, 1);
+        // Skip 1 and enter the extension containing slots 0 and 2.
+        assert_eq!(
+            policy.select_victim(&mut slots, &mut steps, |_| true),
+            Some(0)
+        );
+        policy.remove(&mut slots, 0);
+        policy.insert(&mut slots, 0, 4, 1);
+        policy.record_hit(&mut slots, 0);
+        // Finish the extension, clear the newcomer's bit on the next
+        // pass, and reclaim it on the following pass.
+        assert_eq!(
+            policy.select_victim(&mut slots, &mut steps, |index| index == 0),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn sieve_resumes_after_exhausting_the_shared_scan_budget() {
+        let mut policy = policy(L1EvictionPolicy::Sieve, 1024, 4);
+        let mut slots = Vec::new();
+        for hash in 0..4 {
+            install(&mut policy, &mut slots, hash, 1);
+        }
+        policy.record_hit(&mut slots, 1);
+        let mut steps = 3;
+        assert_eq!(
+            policy.select_victim(&mut slots, &mut steps, |_| true),
+            Some(0)
+        );
+        policy.remove(&mut slots, 0);
+        assert_eq!(
+            policy.select_victim(&mut slots, &mut steps, |i| i != 2),
+            None
+        );
+        assert_eq!(steps, 0);
+        steps = 1;
+        assert_eq!(
+            policy.select_victim(&mut slots, &mut steps, |_| true),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn failed_sieve_admission_restores_fifo_order_and_visited_bits() {
+        let mut policy = policy(L1EvictionPolicy::Sieve, 1024, 4);
+        let mut slots = Vec::new();
+        for hash in 0..4 {
+            install(&mut policy, &mut slots, hash, 1);
+        }
+        policy.record_hit(&mut slots, 1);
+        let replacement = policy.detach_for_admission(&mut slots, 1, 1);
+        let first = policy.detach_for_admission(&mut slots, 0, 1);
+        let second = policy.detach_for_admission(&mut slots, 2, 1);
+        policy.restore_for_admission(&mut slots, 2, second);
+        policy.restore_for_admission(&mut slots, 0, first);
+        policy.restore_for_admission(&mut slots, 1, replacement);
+
+        let mut steps = MAX_POLICY_SCAN_STEPS;
+        for expected in [0, 2, 3, 1] {
+            assert_eq!(
+                policy.select_victim(&mut slots, &mut steps, |_| true),
+                Some(expected)
+            );
+            policy.remove(&mut slots, expected);
+        }
     }
 
     #[test]
@@ -957,6 +1152,39 @@ mod tests {
             policy.select_victim(&mut slots, &mut remaining_steps, |_| true),
             Some(hot)
         );
+    }
+
+    #[test]
+    fn saturated_s3fifo_ghost_hit_survives_rollback_and_ages_out() {
+        let mut policy = policy(L1EvictionPolicy::S3Fifo, 1024, 1);
+        let mut slots = [PolicySlot::default()];
+        for weight in [1, 128, 512] {
+            policy.insert(&mut slots, 0, 7, weight);
+            let victim = policy.detach_for_admission(&mut slots, 0, weight);
+            policy.commit_eviction(victim);
+            policy.insert(&mut slots, 0, 7, weight);
+            for _ in 0..=u8::MAX {
+                policy.record_hit(&mut slots, 0);
+            }
+            let replacement = policy.detach_for_admission(&mut slots, 0, weight);
+            policy.restore_for_admission(&mut slots, 0, replacement);
+            assert_eq!(slots[0].s3fifo_queue(), QueueKind::Main);
+            assert!(matches!(&policy, EvictionState::S3Fifo(state) if state.main.bytes == weight));
+            let mut steps = usize::from(S3FIFO_MAX_FREQUENCY);
+            assert_eq!(policy.select_victim(&mut slots, &mut steps, |_| true), None);
+            steps = 1;
+            assert_eq!(
+                policy.select_victim(&mut slots, &mut steps, |_| true),
+                Some(0)
+            );
+
+            // Main victims must not leave ghost history for the next admission.
+            let victim = policy.detach_for_admission(&mut slots, 0, weight);
+            policy.commit_eviction(victim);
+            policy.insert(&mut slots, 0, 7, weight);
+            assert_eq!(slots[0].s3fifo_queue(), QueueKind::Small);
+            policy.remove(&mut slots, 0);
+        }
     }
 
     #[test]

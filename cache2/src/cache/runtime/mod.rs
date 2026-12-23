@@ -2276,12 +2276,12 @@ mod tests {
     use super::*;
     use crate::FillControlOptions;
     use crate::FillLimits;
-    use crate::L1EvictionPolicy;
     use crate::StatsOptions;
     use crate::cache::session::CacheSession;
     use crate::config::runtime::IoEngineOptions;
     use crate::config::runtime::PosixIoOptions;
     use crate::config::runtime::ReadAdmission;
+    use crate::fixtures::L1_EVICTION_POLICIES;
     use crate::fixtures::TestDirectory;
     use crate::fixtures::TestFile;
     use crate::fixtures::eventually_admitted;
@@ -2456,7 +2456,7 @@ mod tests {
 
     #[test]
     fn served_bytes_count_the_value_returned_after_promotion() {
-        for policy in [L1EvictionPolicy::Clock, L1EvictionPolicy::S3Fifo] {
+        for policy in L1_EVICTION_POLICIES {
             for (l1_capacity, activity_counters, old_length, new_length) in [
                 (4096, true, 64, Some(128)),
                 (4096, true, 128, Some(64)),
@@ -2523,7 +2523,7 @@ mod tests {
 
     #[test]
     fn promoted_value_retains_its_bytes_and_charge_during_concurrent_replacement() {
-        for policy in [L1EvictionPolicy::Clock, L1EvictionPolicy::S3Fifo] {
+        for policy in L1_EVICTION_POLICIES {
             for activity_counters in [false, true] {
                 for (old_length, returned_length, final_length) in
                     [(0, 1, 0), (1, 0, 1), (64, 128, 128), (128, 64, 257)]
