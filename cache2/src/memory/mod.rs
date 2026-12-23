@@ -943,26 +943,16 @@ impl MemoryStore {
         true
     }
 
-    /// Best-effort exact-key cleanup regardless of sequence number, used when
-    /// L2 cannot allocate a deletion sequence (such as after entering `MissOnly`).
+    /// Exact-key cleanup regardless of sequence number, used on the cold
+    /// failure path when L2 cannot allocate a deletion sequence (such as after
+    /// entering `MissOnly` or `Failed`).
     pub fn delete_unconditional(&self, hash: u64, key: &[u8]) -> bool {
         if self.entry_capacity == 0 {
             return true;
         }
         let shard_id = self.route(hash);
-        let mut attempts = 1;
-        let mut shard = loop {
-            match self.shards[shard_id].try_lock() {
-                Ok(shard) => break shard,
-                Err(TryLockError::WouldBlock) if attempts < self.lookup_attempts => {
-                    attempts += 1;
-                    spin_loop();
-                }
-                Err(TryLockError::WouldBlock | TryLockError::Poisoned(_)) => {
-                    self.record_insert(MemoryInsertResult::bypassed(0));
-                    return false;
-                }
-            }
+        let Ok(mut shard) = self.shards[shard_id].lock() else {
+            return false;
         };
         if let Some(index) = shard.find(hash, key) {
             shard.remove_slot(index);

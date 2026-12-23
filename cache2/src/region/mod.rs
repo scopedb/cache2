@@ -629,7 +629,7 @@ impl RegionStore {
     /// sustained consecutive corruption.
     pub fn record_reclaim_health(&self, corrupt_region: bool) {
         if !corrupt_region {
-            if self.consecutive_corrupt_regions.load(Ordering::Relaxed) != 0 {
+            if self.consecutive_corrupt_regions.load(Ordering::Acquire) != 0 {
                 self.consecutive_corrupt_regions.store(0, Ordering::Release);
             }
             return;

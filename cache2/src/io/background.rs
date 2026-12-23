@@ -17,6 +17,8 @@
 
 use std::ops::Deref;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
@@ -25,11 +27,13 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use asyncband::event::ManualResetEvent;
+
 use crate::io::fill_control::FillController;
 use crate::io::fill_control::IoObservation;
 
 const SLOW_IO_CHECK_CAP: Duration = Duration::from_millis(500);
-const READ_CIRCUIT_MIN_THRESHOLD: u32 = 4;
+const READ_CIRCUIT_MIN_THRESHOLD: u32 = 1;
 const READ_CIRCUIT_MAX_THRESHOLD: u32 = 8;
 const READ_CIRCUIT_INITIAL_BACKOFF: Duration = Duration::from_secs(5);
 const READ_CIRCUIT_MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -37,6 +41,12 @@ const READ_CIRCUIT_MAX_BACKOFF_SHIFT: u32 = 3;
 
 fn nanos(duration: Duration) -> u64 {
     duration.as_nanos().min(u128::from(u64::MAX)) as u64
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn read_circuit_backoff(shift: u32) -> Duration {
@@ -71,33 +81,51 @@ pub enum ReadTimeoutOutcome {
 /// RAII probe guard for the single half-open canary read.
 ///
 /// Dropping the guard without explicitly reporting completion releases
-/// `probe_in_flight`, preventing cancelled futures or early errors from
-/// stalling future probes.
+/// `probe_in_flight` for the guard's epoch, preventing cancelled futures or
+/// early errors from stalling future probes.
 pub struct ReadCanaryGuard<C: Deref<Target = ReadHealthCircuit>> {
     circuit: Option<C>,
+    epoch: u64,
 }
 
 impl<C: Deref<Target = ReadHealthCircuit>> ReadCanaryGuard<C> {
-    const fn new(circuit: C) -> Self {
+    const fn new(circuit: C, epoch: u64) -> Self {
         Self {
             circuit: Some(circuit),
+            epoch,
         }
     }
 
-    fn disarm(&mut self) {
+    fn disarm(&mut self) -> u64 {
         self.circuit = None;
+        self.epoch
     }
 }
 
 impl<C: Deref<Target = ReadHealthCircuit>> Drop for ReadCanaryGuard<C> {
     fn drop(&mut self) {
         if let Some(circuit) = self.circuit.take() {
-            circuit.release_canary_probe();
+            circuit.release_canary_probe(self.epoch);
         }
     }
 }
 
-/// Lock-free, zero-allocation 3-state circuit breaker for stalled foreground L2 reads.
+struct ReadCircuitTransitionState {
+    epoch: u64,
+    opened_since_ns: Option<u64>,
+    open_until_ns: u64,
+    backoff_shift: u32,
+    probe_in_flight: bool,
+    holding_fill_pause: bool,
+}
+
+/// Zero-allocation 3-state circuit breaker for stalled foreground L2 reads.
+///
+/// The hot paths (`try_admit_read` while Closed or within an Open backoff
+/// window, `is_open`, and `record_success`) are lock-free atomic reads/writes.
+/// Rare state transitions (`open`, `canary_acquire`, `canary_success`,
+/// `canary_timeout`, and `FillController` pause ownership) are serialized by
+/// `transition` so multi-field updates and fill-pause refcounts remain exact.
 ///
 /// Anchored to an explicit `origin: Instant` so logical-clock simulations can
 /// drive all transitions deterministically. Timestamps are offset by `+1 ns`
@@ -106,14 +134,11 @@ pub struct ReadHealthCircuit {
     origin: Instant,
     threshold: u32,
     recovery_timeout: Option<Duration>,
-    /// `0` while Closed; `timestamp_ns(open_time)` while Open.
-    opened_since_ns: AtomicU64,
-    /// `0` while Closed; `timestamp_ns(next_probe_time)` while Open.
+    /// Fast-path mirror: `0` while Closed; `timestamp_ns(next_probe_time)` while Open.
     open_until_ns: AtomicU64,
     consecutive_timeouts: AtomicU32,
-    backoff_shift: AtomicU32,
-    probe_in_flight: AtomicBool,
-    holding_fill_pause: AtomicBool,
+    transition: Mutex<ReadCircuitTransitionState>,
+    opened_event: ManualResetEvent,
 }
 
 impl ReadHealthCircuit {
@@ -133,17 +158,27 @@ impl ReadHealthCircuit {
             origin,
             threshold,
             recovery_timeout,
-            opened_since_ns: AtomicU64::new(0),
             open_until_ns: AtomicU64::new(0),
             consecutive_timeouts: AtomicU32::new(0),
-            backoff_shift: AtomicU32::new(0),
-            probe_in_flight: AtomicBool::new(false),
-            holding_fill_pause: AtomicBool::new(false),
+            transition: Mutex::new(ReadCircuitTransitionState {
+                epoch: 0,
+                opened_since_ns: None,
+                open_until_ns: 0,
+                backoff_shift: 0,
+                probe_in_flight: false,
+                holding_fill_pause: false,
+            }),
+            opened_event: ManualResetEvent::new(),
         }
     }
 
     pub fn is_open(&self) -> bool {
         self.open_until_ns.load(Ordering::Acquire) != 0
+    }
+
+    /// Waits until the circuit is open (returns immediately if already open).
+    pub async fn wait_until_open(&self) {
+        self.opened_event.wait().await;
     }
 
     pub fn try_admit_read(circuit: &Arc<Self>, now: Instant) -> ReadCircuitDecision<Arc<Self>> {
@@ -157,7 +192,9 @@ impl ReadHealthCircuit {
 
     #[cfg(test)]
     pub fn expire_open_window_for_test(&self) {
-        if self.open_until_ns.load(Ordering::Acquire) != 0 {
+        let mut state = lock_unpoisoned(&self.transition);
+        if state.opened_since_ns.is_some() {
+            state.open_until_ns = 1;
             self.open_until_ns.store(1, Ordering::Release);
         }
     }
@@ -175,25 +212,17 @@ impl ReadHealthCircuit {
         if now_ns < open_until {
             return ReadCircuitDecision::FastMiss;
         }
-        if self
-            .probe_in_flight
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return ReadCircuitDecision::FastMiss;
-        }
-        // Recheck state after acquiring the single canary slot to close the
-        // race with a concurrent close or backoff extension.
-        let current_until = self.open_until_ns.load(Ordering::Acquire);
-        if current_until == 0 {
-            self.release_canary_probe();
+        let mut state = lock_unpoisoned(&self.transition);
+        if state.opened_since_ns.is_none() {
             return ReadCircuitDecision::Admitted;
         }
-        if now_ns < current_until || self.opened_since_ns.load(Ordering::Acquire) == 0 {
-            self.release_canary_probe();
+        if now_ns < state.open_until_ns || state.probe_in_flight {
             return ReadCircuitDecision::FastMiss;
         }
-        ReadCircuitDecision::Canary(ReadCanaryGuard::new(make_handle()))
+        state.probe_in_flight = true;
+        let epoch = state.epoch;
+        drop(state);
+        ReadCircuitDecision::Canary(ReadCanaryGuard::new(make_handle(), epoch))
     }
 
     /// Records a completed non-canary L2 read (including a benign miss where
@@ -203,10 +232,7 @@ impl ReadHealthCircuit {
             return;
         }
         if self.consecutive_timeouts.load(Ordering::Relaxed) != 0 {
-            self.consecutive_timeouts.store(0, Ordering::Relaxed);
-        }
-        if self.backoff_shift.load(Ordering::Relaxed) != 0 {
-            self.backoff_shift.store(0, Ordering::Relaxed);
+            self.consecutive_timeouts.store(0, Ordering::Release);
         }
     }
 
@@ -217,20 +243,31 @@ impl ReadHealthCircuit {
         mut guard: ReadCanaryGuard<C>,
         fill_control: Option<&FillController>,
     ) {
-        guard.disarm();
-        self.consecutive_timeouts.store(0, Ordering::Release);
-        self.backoff_shift.store(0, Ordering::Release);
-        self.opened_since_ns.store(0, Ordering::Release);
-        self.release_fill_pause(fill_control);
-        let was_open = self.open_until_ns.swap(0, Ordering::AcqRel) != 0;
-        self.release_canary_probe();
-        if was_open {
-            log::info!(
-                target: "cache2::health",
-                event = "cache_read_circuit_closed";
-                "foreground L2 read circuit closed after successful canary probe"
-            );
+        let epoch = guard.disarm();
+        let mut state = lock_unpoisoned(&self.transition);
+        if state.epoch != epoch || state.opened_since_ns.is_none() {
+            return;
         }
+        state.epoch = state.epoch.wrapping_add(1);
+        state.opened_since_ns = None;
+        state.open_until_ns = 0;
+        state.backoff_shift = 0;
+        state.probe_in_flight = false;
+        if state.holding_fill_pause {
+            state.holding_fill_pause = false;
+            if let Some(fill) = fill_control {
+                fill.release_pause();
+            }
+        }
+        self.consecutive_timeouts.store(0, Ordering::Release);
+        self.open_until_ns.store(0, Ordering::Release);
+        self.opened_event.reset();
+        drop(state);
+        log::info!(
+            target: "cache2::health",
+            event = "cache_read_circuit_closed";
+            "foreground L2 read circuit closed after successful canary probe"
+        );
     }
 
     /// Records a timeout on a non-canary foreground L2 read.
@@ -246,61 +283,86 @@ impl ReadHealthCircuit {
         if consecutive < self.threshold {
             return ReadTimeoutOutcome::Closed;
         }
+        let mut state = lock_unpoisoned(&self.transition);
+        if state.opened_since_ns.is_some() {
+            return ReadTimeoutOutcome::Open;
+        }
+        // Recheck after acquiring the transition mutex so a concurrent success
+        // that reset the streak cannot be overturned by a stale timeout.
+        let current = self.consecutive_timeouts.load(Ordering::Acquire);
+        if current < self.threshold {
+            return ReadTimeoutOutcome::Closed;
+        }
         let now_ns = self.timestamp_ns(now);
         let open_until = now_ns.saturating_add(nanos(READ_CIRCUIT_INITIAL_BACKOFF));
-        if self
-            .open_until_ns
-            .compare_exchange(0, open_until, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            self.backoff_shift.store(0, Ordering::Release);
-            self.opened_since_ns.store(now_ns, Ordering::Release);
-            self.acquire_fill_pause(fill_control);
-            log::warn!(
-                target: "cache2::health",
-                event = "cache_read_circuit_opened",
-                consecutive_timeouts = consecutive,
-                threshold = self.threshold,
-                backoff_secs = READ_CIRCUIT_INITIAL_BACKOFF.as_secs();
-                "foreground L2 reads timed out repeatedly; opening read circuit breaker"
-            );
+        state.epoch = state.epoch.wrapping_add(1);
+        state.opened_since_ns = Some(now_ns);
+        state.open_until_ns = open_until;
+        state.backoff_shift = 0;
+        state.probe_in_flight = false;
+        if !state.holding_fill_pause {
+            state.holding_fill_pause = true;
+            if let Some(fill) = fill_control {
+                fill.hold_pause();
+            }
         }
+        self.open_until_ns.store(open_until, Ordering::Release);
+        self.opened_event.set();
+        drop(state);
+        log::warn!(
+            target: "cache2::health",
+            event = "cache_read_circuit_opened",
+            consecutive_timeouts = current,
+            threshold = self.threshold,
+            backoff_secs = READ_CIRCUIT_INITIAL_BACKOFF.as_secs();
+            "foreground L2 reads timed out repeatedly; opening read circuit breaker"
+        );
         ReadTimeoutOutcome::Open
     }
 
-    /// Records a timeout on the single half-open canary probe, advancing
-    /// exponential backoff or escalating when `io_recovery_timeout` expires.
+    /// Records a timeout (or saturated-pool failure) on the single half-open
+    /// canary probe, advancing exponential backoff or escalating when
+    /// `io_recovery_timeout` expires.
     pub fn record_canary_timeout<C: Deref<Target = Self>>(
         &self,
         mut guard: ReadCanaryGuard<C>,
         now: Instant,
         fill_control: Option<&FillController>,
     ) -> ReadTimeoutOutcome {
-        guard.disarm();
+        let epoch = guard.disarm();
+        let mut state = lock_unpoisoned(&self.transition);
+        if state.epoch != epoch {
+            return if state.opened_since_ns.is_some() {
+                ReadTimeoutOutcome::Open
+            } else {
+                ReadTimeoutOutcome::Closed
+            };
+        }
+        let Some(opened_since) = state.opened_since_ns else {
+            return ReadTimeoutOutcome::Closed;
+        };
         let now_ns = self.timestamp_ns(now);
-        let opened_since = self.opened_since_ns.load(Ordering::Acquire);
         if let Some(budget) = self.recovery_timeout
-            && opened_since != 0
             && now_ns.saturating_sub(opened_since) >= nanos(budget)
         {
-            self.release_fill_pause(fill_control);
-            self.release_canary_probe();
+            state.probe_in_flight = false;
+            if state.holding_fill_pause {
+                state.holding_fill_pause = false;
+                if let Some(fill) = fill_control {
+                    fill.release_pause();
+                }
+            }
             return ReadTimeoutOutcome::RecoveryExhausted;
         }
-        let next_shift = self
+        state.backoff_shift = state
             .backoff_shift
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |shift| {
-                Some(shift.saturating_add(1).min(READ_CIRCUIT_MAX_BACKOFF_SHIFT))
-            })
-            .map_or(READ_CIRCUIT_MAX_BACKOFF_SHIFT, |previous| {
-                previous
-                    .saturating_add(1)
-                    .min(READ_CIRCUIT_MAX_BACKOFF_SHIFT)
-            });
-        let backoff = read_circuit_backoff(next_shift);
-        self.open_until_ns
-            .store(now_ns.saturating_add(nanos(backoff)), Ordering::Release);
-        self.release_canary_probe();
+            .saturating_add(1)
+            .min(READ_CIRCUIT_MAX_BACKOFF_SHIFT);
+        let backoff = read_circuit_backoff(state.backoff_shift);
+        let open_until = now_ns.saturating_add(nanos(backoff));
+        state.open_until_ns = open_until;
+        state.probe_in_flight = false;
+        self.open_until_ns.store(open_until, Ordering::Release);
         ReadTimeoutOutcome::Open
     }
 
@@ -308,23 +370,10 @@ impl ReadHealthCircuit {
         nanos(now.saturating_duration_since(self.origin)).saturating_add(1)
     }
 
-    fn release_canary_probe(&self) {
-        self.probe_in_flight.store(false, Ordering::Release);
-    }
-
-    fn acquire_fill_pause(&self, fill_control: Option<&FillController>) {
-        if !self.holding_fill_pause.swap(true, Ordering::AcqRel)
-            && let Some(fill) = fill_control
-        {
-            fill.hold_pause();
-        }
-    }
-
-    fn release_fill_pause(&self, fill_control: Option<&FillController>) {
-        if self.holding_fill_pause.swap(false, Ordering::AcqRel)
-            && let Some(fill) = fill_control
-        {
-            fill.release_pause();
+    fn release_canary_probe(&self, epoch: u64) {
+        let mut state = lock_unpoisoned(&self.transition);
+        if state.epoch == epoch {
+            state.probe_in_flight = false;
         }
     }
 }
@@ -541,9 +590,18 @@ mod tests {
     }
 
     #[test]
-    fn read_circuit_threshold_clamps_to_four_through_eight() {
+    fn read_circuit_threshold_clamps_to_one_through_eight() {
         let origin = Instant::now();
-        for (max_in_flight, expected) in [(1, 4), (3, 4), (4, 4), (6, 6), (8, 8), (64, 8)] {
+        for (max_in_flight, expected) in [
+            (0, 1),
+            (1, 1),
+            (2, 2),
+            (3, 3),
+            (4, 4),
+            (6, 6),
+            (8, 8),
+            (64, 8),
+        ] {
             let circuit = ReadHealthCircuit::with_origin(origin, max_in_flight, None);
             for _ in 0..expected - 1 {
                 assert_eq!(

@@ -29,8 +29,9 @@ pub enum CacheHealth {
     /// Reads and mutations are operating normally.
     Running,
     /// Background I/O timed out or the foreground L2 read circuit breaker is
-    /// open. New fills pause while owned requests or read probes recover;
-    /// resident L1 reads and deletes remain available.
+    /// open. Background timeout recovery pauses new fills, and an open read
+    /// circuit also pauses fills when `FillControlOptions::Adaptive` is
+    /// enabled; resident L1 reads and deletes remain available.
     Recovering,
     /// New mutations are fenced while accepted work completes.
     Draining,
