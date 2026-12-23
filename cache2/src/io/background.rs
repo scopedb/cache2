@@ -51,11 +51,10 @@ impl IoRecovery {
         self.stopped.store(true, Ordering::Release);
     }
 
-    fn next_deadline(&self, original: Instant) -> Option<Instant> {
+    fn next_deadline(&self, original: Instant, now: Instant) -> Option<Instant> {
         if self.stopped.load(Ordering::Acquire) {
             return None;
         }
-        let now = Instant::now();
         let deadline = now.checked_add(Duration::from_secs(1))?;
         let deadline = match self.timeout {
             Some(timeout) => {
@@ -142,7 +141,7 @@ impl<'a> BackgroundIoAttempt<'a> {
     /// Poll completion/admission at fixed one-second intervals, without extending
     /// a configured total budget. Shutdown also terminates unlimited recovery.
     pub fn next_deadline(&mut self, original: Instant) -> Option<Instant> {
-        let deadline = self.io_recovery.next_deadline(original)?;
+        let deadline = self.io_recovery.next_deadline(original, Instant::now())?;
         if !self.recovering {
             self.recovering = true;
             if let Some(fill) = self.fill_control {
@@ -180,6 +179,31 @@ mod tests {
     use crate::FillControlOptions;
     use crate::FillLimits;
     use crate::FillPressure;
+    use crate::simulation::Simulation;
+
+    #[test]
+    fn recovery_polls_stop_at_the_logical_timeout() {
+        let budget = Duration::from_millis(60_500);
+        let recovery = IoRecovery::new(Some(budget));
+        let original = Instant::now();
+        let mut sim = Simulation::new(64);
+        let mut polls = 0;
+        sim.after(Duration::ZERO, ());
+        sim.run(|clock, ()| {
+            let now = original + clock.now();
+            if clock.now() == budget {
+                assert_eq!(recovery.next_deadline(original, now), None);
+                return;
+            }
+            let next = recovery.next_deadline(original, now).unwrap();
+            assert!(next > now && next <= original + budget);
+            polls += 1;
+            clock.after(next - now, ());
+        });
+        // Sixty full polls followed by the final half-second remainder.
+        assert_eq!(polls, 61);
+        assert_eq!(sim.now(), budget);
+    }
 
     #[test]
     fn failed_publication_keeps_recovery_fenced_after_io_observation_ends() {

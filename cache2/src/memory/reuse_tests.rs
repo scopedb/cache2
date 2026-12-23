@@ -16,9 +16,13 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Barrier;
 use std::thread;
+use std::time::Duration;
 
 use super::*;
 use crate::fixtures::L1_EVICTION_POLICIES;
+use crate::simulation::Seed;
+use crate::simulation::Simulation;
+use crate::simulation::for_each_seed;
 
 const MIXED_OPERATIONS: u64 = 4_000;
 const CONCURRENT_OPERATIONS: usize = 12_000;
@@ -49,18 +53,6 @@ impl RetainedValueSnapshot {
         assert_eq!(self.value.as_ref(), self.bytes);
         assert_eq!(self.value.seqno(), self.seqno);
     }
-}
-
-fn next_random(state: &mut u64) -> u64 {
-    // Fixed nonzero seeds keep failures reproducible without a new dependency.
-    *state ^= *state << 13;
-    *state ^= *state >> 7;
-    *state ^= *state << 17;
-    *state
-}
-
-fn random_index(state: &mut u64, length: usize) -> usize {
-    (next_random(state) % length as u64) as usize
 }
 
 fn key_and_hash(id: usize) -> (Vec<u8>, u64) {
@@ -153,6 +145,10 @@ fn budgets(store: &MemoryStore) -> Vec<Arc<MemoryBudget>> {
 
 #[test]
 fn sieve_matches_an_ordered_list_under_slot_churn() {
+    for_each_seed("sieve_churn", &[42], simulate_sieve_churn);
+}
+
+fn simulate_sieve_churn(root: Seed) {
     struct Resident {
         id: u64,
         seqno: u64,
@@ -225,14 +221,16 @@ fn sieve_matches_an_ordered_list_under_slot_churn() {
         .unwrap();
         let mut order = Vec::<Resident>::new();
         let mut pass = Pass::default();
-        let mut random = capacity as u64;
+        let seed = root.child(capacity as u64);
+        let keys = seed.fork("keys");
+        let operations = seed.fork("operations");
         for seqno in 1..=20_000_u64 {
-            let id = random_index(&mut random, capacity * 2 + 1) as u64;
+            let id = keys.child(seqno).index(capacity * 2 + 1) as u64;
             let key = id.to_le_bytes();
             // Multiple distinct keys share each hash.
             let hash = id / 4;
             let existing = order.iter().position(|entry| entry.id == id);
-            let operation = next_random(&mut random) % 10;
+            let operation = operations.child(seqno).index(10);
             if operation < 4 {
                 match (existing, store.lookup(hash, &key)) {
                     (Some(index), MemoryLookup::Hit(value)) => {
@@ -362,77 +360,136 @@ fn pinned_entry_forces_repeated_multi_victim_rollback_until_released() {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum MemoryEvent {
+    Publish,
+    Lookup { promote: bool },
+    Promote(MemoryReadToken),
+    Delete,
+    Clone,
+    Release,
+}
+
+fn mixed_value(seed: Seed, seqno: u64) -> Vec<u8> {
+    let len = VALUE_LENGTHS[seed.child(seqno).index(VALUE_LENGTHS.len())];
+    vec![(seqno % 251) as u8; len]
+}
+
+fn simulate_memory(store: &MemoryStore, seed: Seed) -> bool {
+    let keys = seed.fork("keys");
+    let sizes = seed.fork("sizes");
+    let operations = seed.fork("operations");
+    let latency = seed.fork("latency");
+    let contention = seed.fork("contention");
+    let owners = seed.fork("owners");
+    let mut retained = Vec::<RetainedValueSnapshot>::new();
+    let mut saw_multi_victim = false;
+    let mut sim = Simulation::new(2 * MIXED_OPERATIONS as usize);
+    for seqno in 1..=MIXED_OPERATIONS {
+        let event = match operations.child(seqno).index(10) {
+            0..=4 => MemoryEvent::Publish,
+            5 => MemoryEvent::Lookup { promote: true },
+            6 => MemoryEvent::Delete,
+            7 => MemoryEvent::Clone,
+            8 => MemoryEvent::Release,
+            _ => MemoryEvent::Lookup { promote: false },
+        };
+        sim.after(Duration::from_millis(seqno), (seqno, event));
+    }
+    sim.run(|clock, (seqno, event)| {
+        let id = keys.child(seqno).index(KEY_COUNT);
+        let (key, hash) = key_and_hash(id);
+        let previous_evictions = store.metrics_snapshot().evictions;
+        let busy =
+            !matches!(event, MemoryEvent::Promote(_)) && contention.child(seqno).index(16) == 0;
+        let guard = busy.then(|| store.shards[store.route(hash)].lock().unwrap());
+        let result = match event {
+            MemoryEvent::Publish => {
+                let admitted = store.publish(hash, &key, &mixed_value(sizes, seqno), seqno);
+                assert!(!busy || !admitted);
+                None
+            }
+            MemoryEvent::Lookup { promote } => match store.lookup(hash, &key) {
+                MemoryLookup::Hit(hit) => {
+                    assert!(!busy);
+                    Some(hit)
+                }
+                MemoryLookup::Miss(token) => {
+                    if promote {
+                        let delay = Duration::from_millis(latency.child(seqno).0 % 64);
+                        clock.after(delay, (seqno, MemoryEvent::Promote(token)));
+                    }
+                    None
+                }
+            },
+            MemoryEvent::Promote(token) => {
+                // An intervening write can win while a disk read is pending.
+                let current = {
+                    let shard = store.shards[store.route(hash)].lock().unwrap();
+                    shard
+                        .find(hash, &key)
+                        .map(|slot| shard.slots[slot].as_ref().unwrap().value.seqno())
+                };
+                let result = store.promote(token, hash, &key, &mixed_value(sizes, seqno), seqno);
+                if current.is_some_and(|version| version > seqno) {
+                    assert_eq!(result.as_ref().map(MemoryValue::seqno), current);
+                }
+                result
+            }
+            MemoryEvent::Delete => {
+                assert_eq!(store.delete(hash, &key, seqno), !busy);
+                None
+            }
+            MemoryEvent::Clone | MemoryEvent::Release => {
+                if !retained.is_empty() {
+                    let index = owners.child(seqno).index(retained.len());
+                    if matches!(event, MemoryEvent::Clone) {
+                        retained.push(retained[index].clone());
+                    } else {
+                        retained.swap_remove(index);
+                    }
+                }
+                None
+            }
+        };
+        drop(guard);
+        if let Some(value) = result {
+            assert_eq!(value.key(), key);
+            assert_eq!(keys.child(value.seqno()).index(KEY_COUNT), id);
+            assert_eq!(value.as_ref(), mixed_value(sizes, value.seqno()));
+            retained.push(RetainedValueSnapshot::new(value));
+        }
+        saw_multi_victim |= store.metrics_snapshot().evictions - previous_evictions > 1;
+        if retained.len() > 24 {
+            retained.remove(0);
+        }
+        assert_accounting(store, &retained);
+    });
+    retained.clear();
+    assert_accounting(store, &retained);
+    saw_multi_victim
+}
+
 #[test]
 fn mixed_sizes_and_retained_owners_have_exact_charges() {
     for policy in L1_EVICTION_POLICIES {
         let mut saw_multi_victim = false;
-        // Cover byte pressure, slot pressure, and uneven per-shard budgets.
+        // Replay the same workload under byte, slot and uneven shard pressure.
         for (capacity, slots, shards) in [(4096, 40, 1), (8192, 7, 3), (8192, 80, 3)] {
-            for seed in [1, 42, 777] {
+            for_each_seed("l1_mixed", &[1, 42, 777], |seed| {
+                eprintln!("{policy:?} capacity={capacity} slots={slots} shards={shards}");
                 let store = MemoryStore::new(capacity, slots, shards, policy, true).unwrap();
-                let mut retained: Vec<RetainedValueSnapshot> = Vec::new();
-                let mut random = seed;
-                for seqno in 1..=MIXED_OPERATIONS {
-                    let (key, hash) = key_and_hash(random_index(&mut random, KEY_COUNT));
-                    let value_len = VALUE_LENGTHS[random_index(&mut random, VALUE_LENGTHS.len())];
-                    let value = vec![(seqno % 251) as u8; value_len];
-                    let previous_evictions = store.metrics_snapshot().evictions;
-                    match next_random(&mut random) % 10 {
-                        0..=4 => {
-                            store.publish(hash, &key, &value, seqno);
-                        }
-                        5 => {
-                            let result = match store.lookup(hash, &key) {
-                                MemoryLookup::Hit(value) => Some(value),
-                                MemoryLookup::Miss(token) => {
-                                    store.promote(token, hash, &key, &value, seqno)
-                                }
-                            };
-                            if let Some(value) = result {
-                                assert_eq!(value.key(), key);
-                                retained.push(RetainedValueSnapshot::new(value));
-                            }
-                        }
-                        6 => {
-                            store.delete(hash, &key, seqno);
-                        }
-                        7 => {
-                            if !retained.is_empty() {
-                                let index = random_index(&mut random, retained.len());
-                                retained.push(retained[index].clone());
-                            }
-                        }
-                        8 => {
-                            if !retained.is_empty() {
-                                let index = random_index(&mut random, retained.len());
-                                retained.swap_remove(index);
-                            }
-                        }
-                        _ => {
-                            if let MemoryLookup::Hit(value) = store.lookup(hash, &key) {
-                                assert_eq!(value.key(), key);
-                                retained.push(RetainedValueSnapshot::new(value));
-                            }
-                        }
-                    }
-                    saw_multi_victim |= store.metrics_snapshot().evictions - previous_evictions > 1;
-                    if retained.len() > 24 {
-                        retained.remove(0);
-                    }
-                    assert_accounting(&store, &retained);
-                }
-                retained.clear();
-                assert_accounting(&store, &retained);
+                saw_multi_victim |= simulate_memory(&store, seed);
                 let budgets = budgets(&store);
                 drop(store);
                 for budget in budgets {
                     assert_eq!(budget.used_bytes(), 0);
                 }
-            }
+            });
         }
         assert!(
             saw_multi_victim,
-            "each policy must transfer charges from multiple victims"
+            "{policy:?} must transfer charges from multiple victims"
         );
     }
 }
@@ -461,11 +518,12 @@ fn concurrent_publication_clone_and_drop_preserve_old_values() {
                 };
                 let initial = RetainedValueSnapshot::new(value);
                 workers.push(thread::spawn(move || {
-                    let mut random = worker as u64 + 1;
+                    let seed = Seed(worker as u64);
                     let mut retained: Vec<RetainedValueSnapshot> = Vec::new();
                     start.wait();
                     for iteration in 0..CONCURRENT_OPERATIONS {
-                        let (key, hash) = key_and_hash(random_index(&mut random, KEY_COUNT));
+                        let step = seed.child(iteration as u64);
+                        let (key, hash) = key_and_hash(step.index(KEY_COUNT));
                         let seqno = sequence.fetch_add(1, Ordering::Relaxed);
                         if worker < CONCURRENT_WORKERS / 2 {
                             let value =
@@ -480,7 +538,7 @@ fn concurrent_publication_clone_and_drop_preserve_old_values() {
                             retained.push(RetainedValueSnapshot::new(value));
                         }
                         if !retained.is_empty() && iteration % 3 == 0 {
-                            let index = random_index(&mut random, retained.len());
+                            let index = step.fork("clone").index(retained.len());
                             retained.push(retained[index].clone());
                         }
                         initial.assert_unchanged();
@@ -488,7 +546,10 @@ fn concurrent_publication_clone_and_drop_preserve_old_values() {
                             value.assert_unchanged();
                         }
                         while retained.len() > 12 {
-                            let index = random_index(&mut random, retained.len());
+                            let index = step
+                                .fork("drop")
+                                .child(retained.len() as u64)
+                                .index(retained.len());
                             retained.swap_remove(index);
                         }
                         if iteration % 31 == 0 {

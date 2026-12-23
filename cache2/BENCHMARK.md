@@ -220,7 +220,25 @@ Measure cold open, warm image publication, warm recovery, and RSS at a chosen in
 cargo +1.98.0 x bench --locked --bench recovery_scale
 ```
 
-Run the 10,000-case property tests for persistent decoders, record round trips, and the two bounded index state machines:
+## Deterministic tests
+
+Run `cargo x test` for the default seed sets, including extended recovery checks. To replay a failure, use the last `CACHE2_SIM_SEED` printed by the failing test and its Rust test name. A comma-separated list of decimal `u64` roots replaces that test's default seeds. Each root runs all cases for that scenario, including 10,000 inputs per QuickCheck property.
+
+```sh
+CACHE2_SIM_SEED=42 cargo test --package cache2 --lib mixed_sizes_and_retained
+CACHE2_SIM_SEED=0,42,18446744073709551615 cargo test --package cache2 --lib -- seeded_ sieve_matches_an_ordered
+CACHE2_SIM_SEED=42 cargo test --package cache2 --lib --all-features every_prepublication -- --ignored
+```
+
+By default, `CACHE2_SIM_SPEED=max` skips idle time entirely. Set a positive integer to pace logical events against elapsed time. At `1000`, the 60.5-second recovery scenario targets 60.5 milliseconds. Use `--nocapture` to see both durations. CPU work, OS scheduling and physical I/O can limit the achieved rate. The multiplier leaves logical deadlines, event order and production clocks unchanged.
+
+```sh
+CACHE2_SIM_SPEED=1000 cargo test --package cache2 --lib recovery_polls_stop_at_the_logical_timeout -- --nocapture
+```
+
+[The simulator](src/simulation.rs) derives independent choices by scenario, named stream and operation number. Logical time jumps to the next event and breaks ties in insertion order. Each run bounds the event count and reports recent events on panic. L1 schedules delayed promotions against writes, deletes and busy shards. Fill tests exercise timed pressure, cancellation and refill boundaries. Region tests complete physical I/O before scheduling delivery, combining short transfers with corruption or timeout. Recovery tests inject failures across image writes, rename, sync and cleanup. Real thread scheduling and device timing remain outside the replay guarantee.
+
+Run the property tests for persistent decoders, record round trips and the two bounded index state machines with the same checkout and dependency versions.
 
 ```sh
 cargo test --package cache2 --lib property_tests::

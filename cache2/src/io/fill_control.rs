@@ -449,9 +449,13 @@ impl Drop for IoObservation<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::collections::BTreeSet;
     use std::thread;
 
     use super::*;
+    use crate::simulation::Simulation;
+    use crate::simulation::for_each_seed;
 
     fn control(enforcing: bool) -> FillController {
         let limits = FillLimits::new(64_000, 100);
@@ -482,6 +486,7 @@ mod tests {
     #[test]
     fn foreground_admit_ignores_flush_budget() {
         let control = control(true);
+        freeze_refill(&control);
         for _ in 0..10 {
             assert!(control.try_acquire_flush_budget(64, 1, false).is_some());
         }
@@ -492,6 +497,7 @@ mod tests {
     #[test]
     fn record_budget_paces_nonessential_flush() {
         let control = control(true);
+        freeze_refill(&control);
         for _ in 0..10 {
             assert!(control.try_acquire_flush_budget(64, 1, false).is_some());
         }
@@ -504,6 +510,7 @@ mod tests {
     #[test]
     fn byte_budget_paces_nonessential_flush() {
         let control = control(true);
+        freeze_refill(&control);
         assert!(control.try_acquire_flush_budget(4096, 1, false).is_some());
         assert!(control.try_acquire_flush_budget(4096, 1, false).is_none());
         assert!(control.try_acquire_flush_budget(64, 1, false).is_some());
@@ -662,7 +669,7 @@ mod tests {
     fn concurrent_pause_holders_resume_when_all_release() {
         let control = control(true);
         thread::scope(|scope| {
-            for _ in 0..8 {
+            for _ in 0..control.slots.len() {
                 let control = &control;
                 scope.spawn(move || {
                     let mut pending = control.observe_io(64).unwrap();
@@ -675,6 +682,68 @@ mod tests {
         assert_eq!(control.snapshot().pressure, FillPressure::Healthy);
         assert_eq!(control.pause_holders.load(Ordering::Acquire), 0);
         assert!(control.try_admit_fill());
+    }
+
+    #[test]
+    fn seeded_slow_and_cancelled_io_release_pressure_and_observation_slots() {
+        #[derive(Clone, Copy, Debug)]
+        enum Event {
+            Start,
+            Checkpoint,
+            Complete,
+        }
+
+        const REQUESTS: usize = 1_000;
+        for_each_seed("fill_pressure", &[1, 42], |seed| {
+            let control = control(true);
+            let mut sim = Simulation::new(REQUESTS * 3);
+            let mut pending = BTreeMap::new();
+            let mut completed = 0;
+            let mut dropped = 0;
+            let mut slow = BTreeSet::new();
+            for id in 0..REQUESTS as u64 {
+                sim.after(Duration::from_millis(id), (id, Event::Start));
+            }
+            sim.run(|clock, (id, event)| {
+                match event {
+                    Event::Start => {
+                        if let Some(observation) = control.observe_io(64) {
+                            assert!(pending.len() < control.slots.len());
+                            pending.insert(id, observation);
+                            let delay = seed.fork("latency").child(id).0 % 16;
+                            clock.after(Duration::from_millis(4), (id, Event::Checkpoint));
+                            clock.after(Duration::from_millis(delay), (id, Event::Complete));
+                        } else {
+                            assert_eq!(pending.len(), control.slots.len());
+                            dropped += 1;
+                        }
+                    }
+                    Event::Checkpoint => {
+                        // A fast request may have already returned its slot.
+                        if let Some(observation) = pending.get_mut(&id) {
+                            observation.note_slow();
+                            slow.insert(id);
+                        }
+                    }
+                    Event::Complete => {
+                        let observation = pending.remove(&id).unwrap();
+                        slow.remove(&id);
+                        if seed.fork("cancel").child(id).index(4) != 0 {
+                            observation.finish();
+                            completed += 64;
+                        }
+                    }
+                }
+                let snapshot = control.snapshot();
+                assert_eq!(snapshot.outstanding_operations, pending.len() as u64);
+                assert_eq!(snapshot.outstanding_bytes, pending.len() as u64 * 64);
+                assert_eq!(snapshot.dropped_observations, dropped);
+                assert_eq!(control.completed_bytes.load(Ordering::Relaxed), completed);
+                assert_eq!(control.try_admit_fill(), slow.is_empty());
+            });
+            assert!(pending.is_empty());
+            assert!(control.try_admit_fill());
+        });
     }
 
     #[test]
@@ -739,16 +808,28 @@ mod tests {
             let control = FillController::new(FillControlOptions::Adaptive(limits), 2, 4096)
                 .unwrap()
                 .unwrap();
+            let mut sim = Simulation::new(40);
             control.credit.store(0, Ordering::Relaxed);
-            // Two workers retry every 100 ms with a 50 ms offset.
             for tick in 1..=10 {
-                control.refill(nanos(Duration::from_millis(tick * 100 - 50)));
-                let partial = control.credit.load(Ordering::Relaxed);
-                assert!(packed_records(partial) == 0 || packed_byte_units(partial) == 0);
-                control.refill(nanos(Duration::from_millis(tick * 100)));
-                let available = control.credit.swap(0, Ordering::Relaxed);
-                assert!(packed_records(available) > 0 && packed_byte_units(available) > 0);
+                let deadline = Duration::from_millis(tick * 100);
+                // Stagger two workers and race a retry at the refill boundary.
+                sim.after(deadline - Duration::from_millis(50), false);
+                sim.after(deadline - Duration::from_nanos(1), false);
+                sim.after(deadline, true);
+                sim.after(deadline, false);
             }
+            sim.run(|clock, consume| {
+                control.refill(nanos(clock.now()));
+                let credit = if consume {
+                    control.credit.swap(0, Ordering::Relaxed)
+                } else {
+                    control.credit.load(Ordering::Relaxed)
+                };
+                assert_eq!(
+                    packed_records(credit) > 0 && packed_byte_units(credit) > 0,
+                    consume
+                );
+            });
         }
     }
 
