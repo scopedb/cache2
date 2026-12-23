@@ -182,7 +182,17 @@ pub fn verify_supported_attributes(_file: &File) -> io::Result<()> {
     Ok(())
 }
 
-pub fn verify_preallocated(_file: &File, _len: u64) -> io::Result<()> {
+pub fn verify_preallocated(file: &File, len: u64) -> io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let allocated = file.metadata()?.blocks().saturating_mul(512);
+    if allocated < len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unix physical preallocation is missing required extent",
+        ));
+    }
     Ok(())
 }
 
@@ -219,6 +229,23 @@ pub fn is_read_resource_exhaustion(error: &io::Error) -> bool {
 
 pub fn read_file_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
     file.read_at(buffer, offset)
+}
+
+pub fn advise_file_dontneed(file: &File, offset: u64, len: usize) {
+    #[cfg(target_os = "linux")]
+    {
+        if let (Ok(offset), Ok(len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) {
+            // SAFETY: `file` owns a valid file descriptor and `posix_fadvise`
+            // is an advisory hint that does not dereference user pointers.
+            let _ = unsafe {
+                libc::posix_fadvise(file.as_raw_fd(), offset, len, libc::POSIX_FADV_DONTNEED)
+            };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, offset, len);
+    }
 }
 
 pub fn write_file_at(file: &File, buffer: &[u8], offset: u64) -> io::Result<usize> {

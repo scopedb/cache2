@@ -93,8 +93,18 @@ impl TestCache {
         for path in [
             self.data.clone(),
             self.sidecar(".state"),
+            self.sidecar(".journal"),
+            self.sidecar(".journal.next"),
+            self.sidecar(".journal.0"),
+            self.sidecar(".journal.1"),
+            self.sidecar(".journal.0.next"),
+            self.sidecar(".journal.1.next"),
             self.sidecar(".image"),
             self.sidecar(".image.next"),
+            self.sidecar(".image.0"),
+            self.sidecar(".image.1"),
+            self.sidecar(".image.0.next"),
+            self.sidecar(".image.1.next"),
         ] {
             assert!(!path.exists(), "unexpected cache file: {}", path.display());
         }
@@ -106,8 +116,18 @@ impl Drop for TestCache {
         for path in [
             self.data.clone(),
             self.sidecar(".state"),
+            self.sidecar(".journal"),
+            self.sidecar(".journal.next"),
+            self.sidecar(".journal.0"),
+            self.sidecar(".journal.1"),
+            self.sidecar(".journal.0.next"),
+            self.sidecar(".journal.1.next"),
             self.sidecar(".image"),
             self.sidecar(".image.next"),
+            self.sidecar(".image.0"),
+            self.sidecar(".image.1"),
+            self.sidecar(".image.0.next"),
+            self.sidecar(".image.1.next"),
         ] {
             let _ = fs::remove_file(path);
         }
@@ -976,12 +996,13 @@ async fn reported_peak_disk_bytes_covers_atomic_warm_publication() {
     assert_eq!(peak_disk_bytes, static_peak);
     files.assert_absent();
 
+    let region_count = config.storage().region_count();
     let cache = Cache::open(&files.data, config).await.unwrap();
     cache.put("key", vec![7_u8; 16 * 1024]).unwrap();
     cache.close_warm().await.unwrap();
 
-    let image = files.sidecar(".image");
-    let temporary = files.sidecar(".image.next");
+    let image = files.sidecar(".image.0");
+    let temporary = files.sidecar(".image.1");
     fs::copy(&image, &temporary).unwrap();
     let logical_bytes = [
         files.data.clone(),
@@ -992,8 +1013,9 @@ async fn reported_peak_disk_bytes_covers_atomic_warm_publication() {
     .into_iter()
     .map(|path| fs::metadata(path).unwrap().len())
     .sum::<u64>();
+    let journal_headroom = (u64::from(region_count) + 64) * 32 * 2;
 
-    assert_eq!(logical_bytes, peak_disk_bytes);
+    assert_eq!(logical_bytes + journal_headroom, peak_disk_bytes);
 }
 
 #[tokio::test]
@@ -1292,7 +1314,7 @@ async fn unsupported_cache_format_versions_cold_start_empty() {
                 rewrite_page_version(&files.sidecar(".state"), 0, 99);
                 rewrite_page_version(&files.sidecar(".state"), 4096, 99);
             }
-            "image" => rewrite_page_version(&files.sidecar(".image"), 0, 99),
+            "image" => rewrite_page_version(&files.sidecar(".image.0"), 0, 99),
             _ => unreachable!(),
         }
 

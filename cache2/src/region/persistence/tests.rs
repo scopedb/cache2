@@ -100,7 +100,7 @@ use crate::snapshot::CacheSnapshot;
 use crate::snapshot::DetailedCacheSnapshot;
 use crate::snapshot::StartupMode;
 
-impl CacheSession {
+impl<F: FileSystem> CacheSession<F> {
     fn put_value(&self, key: &[u8], value: &[u8]) -> io::Result<u64> {
         self.runtime()?.put(key, value)
     }
@@ -175,10 +175,11 @@ impl FileSystem for FaultFileSystem {
     }
 
     fn remove_file(&self, path: &Path) -> io::Result<()> {
-        if path
-            .extension()
-            .is_some_and(|extension| extension == "image")
-        {
+        let is_slot_image = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".image.0") || name.ends_with(".image.1"));
+        if is_slot_image {
             return self
                 .io
                 .inject(FaultEvent::RemoveImage, || OsFileSystem.remove_file(path));
@@ -292,16 +293,17 @@ fn external_process_kill_recovery_contract() {
         );
 
         let mut reopened = CacheSession::for_test(directory.paths.clone(), data, 4096).unwrap();
+        assert_eq!(reopened.startup(), StartupMode::Warm, "{case}");
         if expect_clean {
-            assert_eq!(reopened.startup(), StartupMode::Warm, "{case}");
             assert_eq!(
                 reopened.get_value(b"survivor").unwrap().unwrap().value(),
                 b"old",
                 "{case}",
             );
         } else {
-            assert_eq!(reopened.startup(), StartupMode::Cold, "{case}");
-            assert!(reopened.get_value(b"survivor").unwrap().is_none(), "{case}",);
+            // Crash recovery resets Active Regions from the previous image
+            // while preserving all untouched Sealed Regions.
+            assert!(reopened.get_value(b"survivor").unwrap().is_none(), "{case}");
         }
         reopened.close_fast().unwrap();
     }
@@ -1723,11 +1725,12 @@ fn append_shard_growth_without_free_regions_cold_starts_safely() {
 }
 
 #[test]
-fn dirty_cold_start_discards_stale_region_bytes_without_scanning() {
+fn dirty_cold_start_rotates_identity_without_truncating_matching_extent() {
     let directory = TestDirectory::new("region");
     let index_slots = 8;
     let data = test_data_superblock();
     let mut first = CacheSession::for_test(directory.paths.clone(), data, index_slots).unwrap();
+    let first_superblock = first.data_superblock().unwrap();
     first.close_fast().unwrap();
 
     let stale_offset = 2 * RECOVERY_PAGE_SIZE as u64;
@@ -1740,13 +1743,38 @@ fn dirty_cold_start_discards_stale_region_bytes_without_scanning() {
     file.sync_data().unwrap();
     drop(file);
 
-    let mut cold = CacheSession::for_test(directory.paths.clone(), data, index_slots).unwrap();
+    let (file_system, faults) = FaultFileSystem::new();
+    let mut cold = CacheSession::for_test_with_file_system(
+        directory.paths.clone(),
+        data,
+        index_slots,
+        file_system,
+    )
+    .unwrap();
     assert_eq!(cold.startup(), StartupMode::Cold);
-    let mut observed = [0xff_u8; 12];
-    let inspect = File::open(&directory.paths.data).unwrap();
-    read_exact_file_at(&inspect, &mut observed, stale_offset).unwrap();
-    drop(inspect);
-    assert_eq!(observed, [0; 12]);
+    assert!(
+        !faults
+            .events()
+            .contains(&FaultEvent::Sync(SyncPoint::FormatTruncate)),
+        "matching-geometry cold reset must skip ftruncate(0) and preallocate"
+    );
+    let second_superblock = cold.data_superblock().unwrap();
+    assert_eq!(
+        second_superblock.generation,
+        first_superblock.generation + 1
+    );
+    assert_ne!(
+        second_superblock.data_identity,
+        first_superblock.data_identity
+    );
+    assert_ne!(second_superblock.hash_seed, first_superblock.hash_seed);
+    assert!(
+        cold.runtime()
+            .unwrap()
+            .get(b"stale-record")
+            .unwrap()
+            .is_none()
+    );
     cold.close_fast().unwrap();
 }
 
@@ -1788,7 +1816,7 @@ fn complete_warm_image_maps_without_rebuilding_index_slots() {
         .write_slot(index_slots - 1, value)
         .unwrap();
     first.close_warm().unwrap();
-    assert!(directory.paths.image.exists());
+    assert!(directory.paths.image_slot_path(0).exists());
     first.close_warm().unwrap();
     first.close_fast().unwrap();
     assert_eq!(
@@ -1823,7 +1851,7 @@ fn corrupt_region_metadata_rejects_the_complete_clean_image() {
     let image = File::options()
         .read(true)
         .write(true)
-        .open(&directory.paths.image)
+        .open(directory.paths.image_slot_path(0))
         .unwrap();
     let mut page = [0_u8; RECOVERY_PAGE_SIZE];
     read_exact_file_at(&image, &mut page, 0).unwrap();
@@ -1845,13 +1873,23 @@ fn one_corrupt_lazy_index_page_rejects_all_pages() {
     let directory = TestDirectory::new("region");
     let index_slots = INDEX_IMAGE_SLOTS_PER_PAGE + 8;
     let data = test_data_superblock_with_regions(REGION_SHARDS + 1);
-    let mut first = CacheSession::for_test(directory.paths.clone(), data, index_slots).unwrap();
+    let options = RuntimeOptions {
+        checkpoint: crate::config::runtime::CheckpointOptions::disabled(),
+        ..RuntimeOptions::default()
+    };
+    let mut first = CacheSession::for_test_with_options(
+        directory.paths.clone(),
+        data,
+        index_slots,
+        options.clone(),
+    )
+    .unwrap();
     first.close_warm().unwrap();
 
     let image = File::options()
         .read(true)
         .write(true)
-        .open(&directory.paths.image)
+        .open(directory.paths.image_slot_path(0))
         .unwrap();
     write_all_file_at(
         &image,
@@ -1862,7 +1900,13 @@ fn one_corrupt_lazy_index_page_rejects_all_pages() {
     image.sync_data().unwrap();
     drop(image);
 
-    let mut recovered = CacheSession::for_test(directory.paths.clone(), data, index_slots).unwrap();
+    let mut recovered = CacheSession::for_test_with_options(
+        directory.paths.clone(),
+        data,
+        index_slots,
+        options.clone(),
+    )
+    .unwrap();
     assert_eq!(recovered.startup(), StartupMode::Warm);
     let runtime = recovered.regions().unwrap();
     assert_eq!(runtime.lookup_snapshot(0), None);
@@ -1873,7 +1917,9 @@ fn one_corrupt_lazy_index_page_rejects_all_pages() {
     assert_eq!(runtime.lookup_snapshot(0), None);
     assert!(recovered.close_warm().is_err());
 
-    let mut cold = CacheSession::for_test(directory.paths.clone(), data, index_slots).unwrap();
+    let mut cold =
+        CacheSession::for_test_with_options(directory.paths.clone(), data, index_slots, options)
+            .unwrap();
     assert_eq!(cold.startup(), StartupMode::Cold);
     assert_eq!(cold.regions().unwrap().lookup_snapshot(1), None);
     cold.close_fast().unwrap();
@@ -2223,7 +2269,7 @@ fn format_empty_data_checks_supported_attributes_before_truncating() {
         set_len_calls: std::sync::atomic::AtomicUsize::new(0),
     };
 
-    let error = format_empty_data(&data, &state, test_data_superblock()).unwrap_err();
+    let error = format_empty_data(&data, &state, test_data_superblock(), false).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Unsupported);
     assert_eq!(
         data.set_len_calls.load(std::sync::atomic::Ordering::SeqCst),
@@ -2358,4 +2404,1122 @@ fn consecutive_corrupt_reclaim_regions_reset_on_clean_and_escalate_at_eight() {
     }
     regions.record_reclaim_health(true);
     assert!(!regions.is_healthy());
+}
+
+#[test]
+fn zero_sigbus_on_image_truncation_transitions_cleanly_to_miss_only() {
+    let directory = TestDirectory::new("zero-sigbus-cache");
+    let data = test_data_superblock_with_regions(REGION_SHARDS + 2);
+    let options = RuntimeOptions {
+        l1_capacity_bytes: 0,
+        checkpoint: crate::config::runtime::CheckpointOptions::disabled(),
+        ..RuntimeOptions::default()
+    };
+
+    let mut initial = CacheSession::for_test_with_options(
+        directory.paths.clone(),
+        data,
+        INDEX_IMAGE_SLOTS_PER_PAGE * 2,
+        options.clone(),
+    )
+    .unwrap();
+    eventually_admitted(|| initial.put_value(b"alpha", b"payload-alpha"));
+    initial.drain().unwrap();
+    initial.close_warm().unwrap();
+
+    let image_path = directory.paths.image_slot_path(0);
+    assert!(image_path.exists());
+
+    let mut reopened = CacheSession::for_test_with_options(
+        directory.paths.clone(),
+        data,
+        INDEX_IMAGE_SLOTS_PER_PAGE * 2,
+        options,
+    )
+    .unwrap();
+    assert_eq!(reopened.startup(), StartupMode::Warm);
+    assert!(reopened.regions().unwrap().is_healthy());
+
+    // Truncate the active image file to 0 bytes while the cache is open.
+    // Because index pages use anonymous virtual memory + demand pread,
+    // touching an untouched page must never raise SIGBUS.
+    let truncated = File::options().write(true).open(&image_path).unwrap();
+    truncated.set_len(0).unwrap();
+    truncated.sync_all().unwrap();
+    drop(truncated);
+
+    assert!(reopened.get_value(b"alpha").unwrap().is_none());
+    assert!(!reopened.regions().unwrap().is_healthy());
+    assert!(reopened.close_warm().is_err());
+}
+
+#[test]
+fn crash_recovery_with_torn_journal_and_double_crash_preserves_sealed_regions() {
+    let directory = TestDirectory::new("crash-recovery-matrix");
+    let region_size = 64 * 1024;
+    let region_count = 16;
+    let data = DataSuperblock {
+        generation: 1,
+        cache_uuid: persistent_id(41),
+        data_identity: persistent_id(42),
+        geometry: DataGeometry {
+            data_file_len: DataGeometry::expected_file_len(region_size, region_count).unwrap(),
+            region_size,
+            region_count,
+        },
+        hash_seed: 43,
+        storage_fingerprint: 44,
+    };
+    let options = RuntimeOptions {
+        append_shards: 2,
+        l1_capacity_bytes: 0,
+        write_flush_threshold_bytes: 4 * 1024,
+        checkpoint: crate::config::runtime::CheckpointOptions {
+            enabled: true,
+            interval: Duration::from_secs(300),
+            rotation_threshold: 1024,
+            max_bytes_per_second: 256 << 20,
+        },
+        ..RuntimeOptions::default()
+    };
+
+    let payload = vec![0xab_u8; 20 * 1024];
+
+    // Phase 1: Populate enough values to rotate and seal several Regions.
+    let session = CacheSession::for_test_with_options(
+        directory.paths.clone(),
+        data,
+        INDEX_IMAGE_SLOTS_PER_PAGE * 2,
+        options.clone(),
+    )
+    .unwrap();
+    assert_eq!(session.startup(), StartupMode::Cold);
+
+    let wait_reclaim_quiescent = |regions: &RegionStore| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while regions.reclaim_needed().unwrap()
+            || regions.region_snapshot().unwrap().reclaiming_region_count != 0
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reclaim worker did not quiesce before snapshot"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
+
+    let mut pre_ckpt_keys = Vec::new();
+    for idx in 0_u32..24 {
+        let key = format!("pre-ckpt-{idx:04}").into_bytes();
+        let mut value = payload.clone();
+        value[..4].copy_from_slice(&idx.to_le_bytes());
+        eventually_admitted(|| session.put_value(&key, &value));
+        pre_ckpt_keys.push((key, value));
+    }
+    session.drain().unwrap();
+    wait_reclaim_quiescent(session.regions().unwrap());
+
+    // Record which Regions are Sealed (with their exact generation) right before checkpoint.
+    let sealed_before_ckpt: Vec<(u32, u64)> = {
+        let mgr = session.regions().unwrap().lock_manager_for_test();
+        mgr.sealed_regions()
+            .iter()
+            .copied()
+            .map(|id| (id, mgr.regions()[id as usize].created_seqno))
+            .collect()
+    };
+    assert!(
+        sealed_before_ckpt.len() >= 4,
+        "expected at least 4 sealed Regions before checkpoint, got {}",
+        sealed_before_ckpt.len()
+    );
+
+    // Map each pre-checkpoint key to the Region it landed in.
+    let mut key_regions = BTreeMap::new();
+    for (key, _) in &pre_ckpt_keys {
+        let hash = hash_key(session.data_superblock().unwrap().hash_seed, key);
+        if let Some(candidate) = session.regions().unwrap().begin_point_read(hash) {
+            key_regions.insert(key.clone(), candidate.entry.location.region_id());
+        }
+    }
+
+    // Phase 2: Trigger non-blocking fuzzy checkpoint -> commits to .image.0.
+    assert!(session.checkpoint_now().unwrap());
+    assert!(directory.paths.image_slot_path(0).exists());
+    assert!(directory.paths.journal_slot_path(0).exists());
+
+    // Phase 3: Write and rotate MORE Regions (also triggering reclamation of
+    // oldest Sealed Regions once free capacity runs low).
+    let mut post_ckpt_keys = Vec::new();
+    for idx in 0_u32..16 {
+        let key = format!("post-ckpt-{idx:04}").into_bytes();
+        let mut value = payload.clone();
+        value[..4].copy_from_slice(&(1000 + idx).to_le_bytes());
+        eventually_admitted(|| session.put_value(&key, &value));
+        post_ckpt_keys.push((key, value));
+    }
+    session.drain().unwrap();
+    wait_reclaim_quiescent(session.regions().unwrap());
+
+    // Phase 4: Simulate SIGKILL, and snapshot which Regions remained truly
+    // untouched Sealed vs reclaimed/reused AFTER all workers (including
+    // reclaim_worker) have joined so no background reclaim can race the snapshot.
+    let (untouched_sealed, reused_sealed): (Vec<u32>, Vec<u32>) = session
+        .crash_without_close_and_inspect(|regions| {
+            let mgr = regions.lock_manager_for_test();
+            let untouched = sealed_before_ckpt
+                .iter()
+                .copied()
+                .filter(|&(id, gen_before)| {
+                    mgr.sealed_regions().contains(&id)
+                        && mgr.regions()[id as usize].created_seqno == gen_before
+                })
+                .map(|(id, _)| id)
+                .collect();
+            let reused = sealed_before_ckpt
+                .iter()
+                .copied()
+                .filter(|&(id, gen_before)| {
+                    !mgr.sealed_regions().contains(&id)
+                        || mgr.regions()[id as usize].created_seqno != gen_before
+                })
+                .map(|(id, _)| id)
+                .collect();
+            (untouched, reused)
+        });
+    assert!(
+        !untouched_sealed.is_empty(),
+        "expected at least one untouched sealed Region to survive crash"
+    );
+    assert!(
+        !reused_sealed.is_empty(),
+        "expected at least one sealed Region to be reclaimed/reused after checkpoint"
+    );
+
+    // Append 17 torn bytes to .journal.0.
+    {
+        let mut journal = File::options()
+            .append(true)
+            .open(directory.paths.journal_slot_path(0))
+            .unwrap();
+        journal
+            .write_all(&[
+                0x43, 0x52, 0x4a, 0x4c, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+            ])
+            .unwrap();
+        journal.sync_data().unwrap();
+    }
+    // Corrupt the lower-generation .state slot so only the latest RUNNING(C) survives.
+    {
+        let state_file = File::options()
+            .read(true)
+            .write(true)
+            .open(&directory.paths.state)
+            .unwrap();
+        let mut s0 = [0_u8; RECOVERY_PAGE_SIZE];
+        let mut s1 = [0_u8; RECOVERY_PAGE_SIZE];
+        read_exact_file_at(&state_file, &mut s0, 0).unwrap();
+        read_exact_file_at(&state_file, &mut s1, RECOVERY_PAGE_SIZE as u64).unwrap();
+        let selected = latest_state([&s0, &s1]).unwrap().unwrap();
+        let corrupt_slot = 1 - selected.slot;
+        write_all_file_at(
+            &state_file,
+            &[0xff; 64],
+            u64::from(corrupt_slot) * RECOVERY_PAGE_SIZE as u64,
+        )
+        .unwrap();
+        state_file.sync_data().unwrap();
+    }
+
+    // Phase 5: Reopen #1 -> near-O(1) warm crash recovery!
+    let reopened1 = CacheSession::for_test_with_options(
+        directory.paths.clone(),
+        data,
+        INDEX_IMAGE_SLOTS_PER_PAGE * 2,
+        options.clone(),
+    )
+    .unwrap();
+    assert_eq!(reopened1.startup(), StartupMode::Warm);
+
+    let mut surviving_sealed = Vec::new();
+    for (key, expected_value) in &pre_ckpt_keys {
+        if let Some(&region_id) = key_regions.get(key) {
+            if untouched_sealed.contains(&region_id) {
+                let got = reopened1
+                    .get_value(key)
+                    .unwrap()
+                    .expect("untouched sealed Region key must hit after crash recovery");
+                assert_eq!(got.value(), expected_value.as_slice());
+                surviving_sealed.push((key.clone(), expected_value.clone()));
+            } else if reused_sealed.contains(&region_id) {
+                assert!(
+                    reopened1.get_value(key).unwrap().is_none(),
+                    "reclaimed/reused Region key must be tainted and return None after crash"
+                );
+            }
+        }
+    }
+    assert!(
+        !surviving_sealed.is_empty(),
+        "must verify at least one surviving sealed key"
+    );
+    // Keys written after checkpoint C were in tainted Regions and must NOT hit.
+    for (key, _) in &post_ckpt_keys {
+        assert!(
+            reopened1.get_value(key).unwrap().is_none(),
+            "post-checkpoint tainted key must not survive crash"
+        );
+    }
+
+    // Phase 6: Write wave 2 (rotating more Regions) WITHOUT checkpointing,
+    // then simulate a second crash!
+    let mut wave2_keys = Vec::new();
+    let mut last_seqno_wave2 = 0_u64;
+    for idx in 0_u32..8 {
+        let key = format!("wave2-{idx:04}").into_bytes();
+        let mut value = payload.clone();
+        value[..4].copy_from_slice(&(2000 + idx).to_le_bytes());
+        last_seqno_wave2 = eventually_admitted(|| reopened1.put_value(&key, &value));
+        wave2_keys.push((key, value));
+    }
+    reopened1.drain().unwrap();
+    reopened1.crash_without_close();
+
+    // Phase 7: Reopen #2 -> Double-crash recovery (T1 U T2) with monotonic seqno!
+    let mut reopened2 = CacheSession::for_test_with_options(
+        directory.paths.clone(),
+        data,
+        INDEX_IMAGE_SLOTS_PER_PAGE * 2,
+        options.clone(),
+    )
+    .unwrap();
+    assert_eq!(reopened2.startup(), StartupMode::Warm);
+
+    for (key, expected_value) in &surviving_sealed {
+        let got = reopened2
+            .get_value(key)
+            .unwrap()
+            .expect("untouched sealed key must still hit after 2nd crash");
+        assert_eq!(got.value(), expected_value.as_slice());
+    }
+    for (key, _) in post_ckpt_keys.iter().chain(wave2_keys.iter()) {
+        assert!(
+            reopened2.get_value(key).unwrap().is_none(),
+            "key from T1 U T2 must not produce a stale or wrong-key hit"
+        );
+    }
+
+    let final_seqno = eventually_admitted(|| reopened2.put_value(b"final-key", b"final-val"));
+    assert!(
+        final_seqno > last_seqno_wave2,
+        "seqno after 2nd crash ({final_seqno}) must be strictly greater than pre-crash seqno ({last_seqno_wave2})"
+    );
+    reopened2.drain().unwrap();
+    reopened2.close_warm().unwrap();
+
+    // After clean close_warm, .journal.{0,1} are removed and the opposite A/B slot (.image.1) is
+    // active.
+    assert!(!directory.paths.journal_slot_path(0).exists());
+    assert!(!directory.paths.journal_slot_path(1).exists());
+    assert!(directory.paths.image_slot_path(1).exists());
+
+    // Phase 8: Reopen #3 -> Clean warm open!
+    let mut reopened3 = CacheSession::for_test_with_options(
+        directory.paths.clone(),
+        data,
+        INDEX_IMAGE_SLOTS_PER_PAGE * 2,
+        options,
+    )
+    .unwrap();
+    assert_eq!(reopened3.startup(), StartupMode::Warm);
+    assert_eq!(
+        reopened3.get_value(b"final-key").unwrap().unwrap().value(),
+        b"final-val"
+    );
+    for (key, expected_value) in &surviving_sealed {
+        assert_eq!(
+            reopened3.get_value(key).unwrap().unwrap().value(),
+            expected_value.as_slice()
+        );
+    }
+    reopened3.close_fast().unwrap();
+}
+
+#[test]
+fn zero_truncate_cold_reset_skips_truncate_and_preallocate_on_matching_geometry() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingStorageFile {
+        inner: crate::io::file::CacheFile,
+        set_len_calls: AtomicUsize,
+        preallocate_calls: AtomicUsize,
+    }
+
+    impl PositionedIo for CountingStorageFile {
+        fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+            self.inner.read_at(buffer, offset)
+        }
+
+        fn write_at(&self, point: WritePoint, buffer: &[u8], offset: u64) -> io::Result<usize> {
+            self.inner.write_at(point, buffer, offset)
+        }
+    }
+
+    impl StorageFile for CountingStorageFile {
+        fn len(&self) -> io::Result<u64> {
+            self.inner.len()
+        }
+
+        fn set_len(&self, len: u64) -> io::Result<()> {
+            self.set_len_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.set_len(len)
+        }
+
+        fn preallocate(&self, len: u64) -> io::Result<()> {
+            self.preallocate_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.preallocate(len)
+        }
+
+        fn sync(&self, point: SyncPoint, mode: SyncMode) -> io::Result<()> {
+            self.inner.sync(point, mode)
+        }
+
+        fn try_lock_exclusive(&self) -> io::Result<()> {
+            self.inner.try_lock_exclusive()
+        }
+
+        fn unlock(&self) -> io::Result<()> {
+            self.inner.unlock()
+        }
+
+        fn try_clone_mapping_file(&self) -> io::Result<File> {
+            self.inner.try_clone_mapping_file()
+        }
+
+        fn try_clone_data_handles(&self) -> io::Result<DataFileHandles> {
+            self.inner.try_clone_data_handles()
+        }
+
+        fn verify_preallocated(&self, len: u64) -> io::Result<()> {
+            self.inner.verify_preallocated(len)
+        }
+
+        fn identity(&self) -> io::Result<FileIdentity> {
+            self.inner.identity()
+        }
+    }
+
+    let directory = TestDirectory::new("zero-truncate-reset");
+    let superblock = test_data_superblock();
+    let data_file = CountingStorageFile {
+        inner: crate::io::file::CacheFile::open(&directory.paths.data).unwrap(),
+        set_len_calls: AtomicUsize::new(0),
+        preallocate_calls: AtomicUsize::new(0),
+    };
+    let state_file = crate::io::file::CacheFile::open(&directory.paths.state).unwrap();
+
+    // First format on empty file: MUST call set_len(0) + preallocate(data_file_len).
+    format_empty_data(&data_file, &state_file, superblock, false).unwrap();
+    assert_eq!(
+        data_file
+            .set_len_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        data_file
+            .preallocate_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    // Matching-geometry cold reset with valid superblock: MUST skip both set_len(0) and
+    // preallocate!
+    let rotated = rotate_cold_superblock(superblock);
+    assert_eq!(rotated.generation, superblock.generation + 1);
+    assert_ne!(rotated.data_identity, superblock.data_identity);
+    assert_ne!(rotated.hash_seed, superblock.hash_seed);
+    format_empty_data(&data_file, &state_file, rotated, true).unwrap();
+    assert_eq!(
+        data_file
+            .set_len_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        data_file
+            .preallocate_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    // Mismatched-geometry cold reset: MUST call set_len(0) + preallocate(new_len).
+    let larger = test_data_superblock_with_regions(REGION_SHARDS + 3);
+    format_empty_data(&data_file, &state_file, larger, true).unwrap();
+    assert_eq!(
+        data_file
+            .set_len_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+    assert_eq!(
+        data_file
+            .preallocate_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+}
+
+#[test]
+fn checkpoint_step7_failure_preserves_old_ab_slot_and_latches_miss_only() {
+    let directory = TestDirectory::new("checkpoint-step7-fail");
+    let region_size = 8192_u64;
+    let data = crate::fixtures::test_data_superblock(region_size, 8);
+    let options = RuntimeOptions {
+        append_shards: 1,
+        l1_capacity_bytes: 0,
+        checkpoint: crate::config::runtime::CheckpointOptions {
+            enabled: true,
+            interval: Duration::from_secs(3600),
+            rotation_threshold: 100_000,
+            max_bytes_per_second: 256 << 20,
+        },
+        io_engine: IoEngineOptions::Posix(PosixIoOptions {
+            read_workers: 1,
+            write_workers: 1,
+            reclaim_workers: 1,
+        }),
+        ..RuntimeOptions::default()
+    };
+    let (file_system, faults) = FaultFileSystem::new();
+    let session = CacheSession::for_test_with_options_and_file_system(
+        directory.paths.clone(),
+        data,
+        INDEX_IMAGE_SLOTS_PER_PAGE * 2,
+        options.clone(),
+        file_system,
+    )
+    .unwrap();
+
+    // Populate several Regions so Sealed Regions exist, then commit checkpoint #1
+    // to slot 0 (.image.0 + .journal.0).
+    let payload = vec![0x3a_u8; 3000];
+    let mut keys = Vec::new();
+    for idx in 0_u32..8 {
+        let key = format!("step7-key-{idx:02}").into_bytes();
+        let mut value = payload.clone();
+        value[..4].copy_from_slice(&idx.to_le_bytes());
+        eventually_admitted(|| session.put_value(&key, &value));
+        keys.push((key, value));
+    }
+    session.drain().unwrap();
+    assert!(session.checkpoint_now().unwrap());
+    assert!(directory.paths.image_slot_path(0).exists());
+    assert!(directory.paths.journal_slot_path(0).exists());
+
+    let sealed_before: Vec<u32> = session
+        .regions()
+        .unwrap()
+        .lock_manager_for_test()
+        .sealed_regions()
+        .iter()
+        .copied()
+        .collect();
+    assert!(!sealed_before.is_empty());
+    let mut surviving_keys = Vec::new();
+    for (key, value) in &keys {
+        let hash = hash_key(session.data_superblock().unwrap().hash_seed, key);
+        if let Some(candidate) = session.regions().unwrap().begin_point_read(hash)
+            && sealed_before.contains(&candidate.entry.location.region_id())
+        {
+            surviving_keys.push((key.clone(), value.clone()));
+        }
+    }
+    assert!(!surviving_keys.is_empty());
+
+    // First verify pre-Step-7 failure (RecoveryImage sync fails): leaves cache healthy
+    // and advances image generation monotonically on the next attempt.
+    faults.arm(
+        FaultEvent::Sync(SyncPoint::RecoveryImage),
+        1,
+        FaultAction::Error(5),
+    );
+    let pre_step7_err = session.checkpoint_now().unwrap_err();
+    assert_eq!(pre_step7_err.raw_os_error(), Some(5));
+    assert!(session.regions().unwrap().is_healthy());
+    assert!(!directory.paths.image_slot_path(1).exists());
+    assert!(directory.paths.image_slot_path(0).exists());
+    assert!(directory.paths.journal_slot_path(0).exists());
+
+    // Now inject Step 7 state-sync failure after Step 6 wrote .journal.1.
+    // The paired old slot (.image.0 + .journal.0) must remain completely intact,
+    // and the live cache must fail-closed into MissOnly.
+    faults.arm(
+        FaultEvent::Sync(SyncPoint::RunningState),
+        1,
+        FaultAction::Error(5),
+    );
+    let step7_err = session.checkpoint_now().unwrap_err();
+    assert_eq!(step7_err.raw_os_error(), Some(5));
+    assert!(
+        !session.regions().unwrap().is_healthy(),
+        "Step 7 state sync failure must latch MissOnly fail-closed"
+    );
+    assert!(directory.paths.image_slot_path(0).exists());
+    assert!(directory.paths.journal_slot_path(0).exists());
+    assert!(directory.paths.journal_slot_path(1).exists());
+
+    // Simulate crash right after Step 7 failed: reopen MUST recover Warm from C_old (.image.0 +
+    // .journal.0).
+    session.crash_without_close();
+    let mut reopened = CacheSession::for_test_with_options(
+        directory.paths.clone(),
+        data,
+        INDEX_IMAGE_SLOTS_PER_PAGE * 2,
+        options,
+    )
+    .unwrap();
+    assert_eq!(reopened.startup(), StartupMode::Warm);
+    for (key, value) in &surviving_keys {
+        let got = reopened
+            .get_value(key)
+            .unwrap()
+            .expect("old checkpoint sealed key must survive Step 6/7 crash");
+        assert_eq!(got.value(), value.as_slice());
+    }
+    reopened.close_fast().unwrap();
+}
+
+#[test]
+fn journal_epoch_mismatch_re_fences_rotate_shard_and_begin_reclaim() {
+    use std::sync::Mutex;
+
+    type SyncHook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+    struct HookJournalFile {
+        inner: crate::io::file::CacheFile,
+        on_sync: SyncHook,
+    }
+
+    impl PositionedIo for HookJournalFile {
+        fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+            self.inner.read_at(buffer, offset)
+        }
+
+        fn write_at(&self, point: WritePoint, buffer: &[u8], offset: u64) -> io::Result<usize> {
+            self.inner.write_at(point, buffer, offset)
+        }
+    }
+
+    impl StorageFile for HookJournalFile {
+        fn len(&self) -> io::Result<u64> {
+            self.inner.len()
+        }
+
+        fn set_len(&self, len: u64) -> io::Result<()> {
+            self.inner.set_len(len)
+        }
+
+        fn preallocate(&self, len: u64) -> io::Result<()> {
+            self.inner.preallocate(len)
+        }
+
+        fn verify_supported_attributes(&self) -> io::Result<()> {
+            self.inner.verify_supported_attributes()
+        }
+
+        fn verify_preallocated(&self, len: u64) -> io::Result<()> {
+            self.inner.verify_preallocated(len)
+        }
+
+        fn sync(&self, point: SyncPoint, mode: SyncMode) -> io::Result<()> {
+            self.inner.sync(point, mode)?;
+            if point == SyncPoint::Journal
+                && let Some(hook) = self.on_sync.lock().unwrap().take()
+            {
+                hook();
+            }
+            Ok(())
+        }
+
+        fn try_lock_exclusive(&self) -> io::Result<()> {
+            self.inner.try_lock_exclusive()
+        }
+
+        fn unlock(&self) -> io::Result<()> {
+            self.inner.unlock()
+        }
+
+        fn try_clone_mapping_file(&self) -> io::Result<File> {
+            self.inner.try_clone_mapping_file()
+        }
+
+        fn try_clone_data_handles(&self) -> io::Result<DataFileHandles> {
+            self.inner.try_clone_data_handles()
+        }
+
+        fn identity(&self) -> io::Result<FileIdentity> {
+            self.inner.identity()
+        }
+    }
+
+    #[derive(Clone)]
+    struct HookFileSystem {
+        on_sync: SyncHook,
+    }
+
+    impl FileSystem for HookFileSystem {
+        type File = HookJournalFile;
+
+        fn open(&self, path: &Path, create: bool, mode: IoMode) -> io::Result<Self::File> {
+            Ok(HookJournalFile {
+                inner: OsFileSystem.open(path, create, mode)?,
+                on_sync: Arc::clone(&self.on_sync),
+            })
+        }
+
+        fn create_new(&self, path: &Path) -> io::Result<Self::File> {
+            Ok(HookJournalFile {
+                inner: OsFileSystem.create_new(path)?,
+                on_sync: Arc::clone(&self.on_sync),
+            })
+        }
+
+        fn remove_file(&self, path: &Path) -> io::Result<()> {
+            OsFileSystem.remove_file(path)
+        }
+
+        fn rename(&self, source: &Path, destination: &Path) -> io::Result<()> {
+            OsFileSystem.rename(source, destination)
+        }
+
+        fn sync_parent(&self, path: &Path) -> io::Result<()> {
+            OsFileSystem.sync_parent(path)
+        }
+    }
+
+    let directory = TestDirectory::new("journal-epoch-aba");
+    let region_size = 8192_u64;
+    let data = crate::fixtures::test_data_superblock(region_size, 4);
+    let on_sync: SyncHook = Arc::new(Mutex::new(None));
+    let mut persistence = RegionPersistence::new(
+        directory.paths.clone(),
+        data,
+        HookFileSystem {
+            on_sync: Arc::clone(&on_sync),
+        },
+    );
+    persistence.acquire_exclusive(IoMode::Buffered).unwrap();
+    let (regions, _) = persistence
+        .open_regions(INDEX_IMAGE_SLOTS_PER_PAGE, 1)
+        .unwrap();
+    let regions = Arc::new(regions);
+    let coordinator = persistence
+        .publish_running_and_start_journal(&regions)
+        .unwrap();
+    let stop = CheckpointStop::new();
+    assert!(
+        coordinator
+            .run_fuzzy_checkpoint(&regions, 256 << 20, &stop)
+            .unwrap()
+    );
+    let epoch_before = regions.lock_manager_for_test().journal_epoch();
+    {
+        let mut mgr = regions.lock_manager_for_test();
+        let receipt = mgr.reserve_append(0, 4096).unwrap();
+        mgr.stage_reservation(receipt).unwrap();
+        let span = mgr.seal_write_span(0).unwrap();
+        mgr.complete_write_span(span).unwrap();
+        assert!(mgr.request_rotation_for_append(0, 6000).unwrap());
+    }
+
+    let offset_before_rotate = coordinator.journal_offset();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    *on_sync.lock().unwrap() = Some(Box::new(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    }));
+
+    let worker_regions = Arc::clone(&regions);
+    let handle = thread::spawn(move || worker_regions.rotate_shard(0));
+    entered_rx.recv().unwrap();
+    {
+        // Hold manager.lock() before releasing the journal sync so the worker
+        // blocks right before its post-fence epoch check, then advance epoch.
+        let mut mgr = regions.lock_manager_for_test();
+        release_tx.send(()).unwrap();
+        thread::sleep(Duration::from_millis(10));
+        mgr.set_journal_epoch(epoch_before + 1);
+        coordinator.reset_epoch_for_test(epoch_before + 1);
+    }
+    assert_eq!(handle.join().unwrap().unwrap(), RegionRotation::Rotated);
+    assert_eq!(
+        coordinator.journal_offset() - offset_before_rotate,
+        (crate::region::recovery::journal::JOURNAL_RECORD_SIZE * 2) as u64,
+        "rotate_shard must re-fence and append a second Activate record after epoch mismatch"
+    );
+
+    // Case 2: Preempt begin_reclaim between fence_begin_reclaim and manager.lock().
+    // Seal Regions until Free == 0 so reclaim has a victim.
+    {
+        let mut mgr = regions.lock_manager_for_test();
+        while mgr.peek_reclaim_victim().is_none() {
+            let receipt = mgr.reserve_append(0, 4096).unwrap();
+            mgr.stage_reservation(receipt).unwrap();
+            let span = mgr.seal_write_span(0).unwrap();
+            mgr.complete_write_span(span).unwrap();
+            assert!(mgr.request_rotation_for_append(0, 6000).unwrap());
+            let _ = mgr.rotate_shard(0).unwrap();
+        }
+    }
+    let epoch_before_reclaim = regions.lock_manager_for_test().journal_epoch();
+    coordinator.reset_epoch_for_test(epoch_before_reclaim);
+    let offset_before_reclaim = coordinator.journal_offset();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    *on_sync.lock().unwrap() = Some(Box::new(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    }));
+
+    let worker_regions = Arc::clone(&regions);
+    let handle = thread::spawn(move || worker_regions.begin_reclaim());
+    entered_rx.recv().unwrap();
+    {
+        let mut mgr = regions.lock_manager_for_test();
+        release_tx.send(()).unwrap();
+        thread::sleep(Duration::from_millis(10));
+        mgr.set_journal_epoch(epoch_before_reclaim + 1);
+        coordinator.reset_epoch_for_test(epoch_before_reclaim + 1);
+    }
+    assert!(handle.join().unwrap().unwrap().is_some());
+    assert_eq!(
+        coordinator.journal_offset() - offset_before_reclaim,
+        (crate::region::recovery::journal::JOURNAL_RECORD_SIZE * 2) as u64,
+        "begin_reclaim must re-fence and append a second BeginReclaim record after epoch mismatch"
+    );
+
+    regions.release_index_backing();
+    persistence.release_exclusive().unwrap();
+}
+
+#[test]
+fn mid_journal_corruption_falls_back_to_cold_while_zero_tail_recovers_warm() {
+    let region_size = 8192_u64;
+    let data = crate::fixtures::test_data_superblock(region_size, 8);
+    let options = RuntimeOptions {
+        append_shards: 1,
+        l1_capacity_bytes: 0,
+        checkpoint: crate::config::runtime::CheckpointOptions {
+            enabled: true,
+            interval: Duration::from_secs(3600),
+            rotation_threshold: 100_000,
+            max_bytes_per_second: 256 << 20,
+        },
+        io_engine: IoEngineOptions::Posix(PosixIoOptions {
+            read_workers: 1,
+            write_workers: 1,
+            reclaim_workers: 1,
+        }),
+        ..RuntimeOptions::default()
+    };
+
+    for corrupt_mid in [false, true] {
+        let directory = TestDirectory::new("mid-journal-corrupt");
+        let session = CacheSession::for_test_with_options(
+            directory.paths.clone(),
+            data,
+            INDEX_IMAGE_SLOTS_PER_PAGE * 2,
+            options.clone(),
+        )
+        .unwrap();
+        let payload = vec![0x5c_u8; 3000];
+        for idx in 0_u32..8 {
+            let key = format!("mj-key-{idx:02}").into_bytes();
+            eventually_admitted(|| session.put_value(&key, &payload));
+        }
+        session.drain().unwrap();
+        assert!(session.checkpoint_now().unwrap());
+        // Write one more Region after checkpoint so `.journal.0` has >= 2 records.
+        for idx in 8_u32..12 {
+            let key = format!("mj-key-{idx:02}").into_bytes();
+            eventually_admitted(|| session.put_value(&key, &payload));
+        }
+        session.drain().unwrap();
+        session.crash_without_close();
+
+        let journal_path = directory.paths.journal_slot_path(0);
+        if corrupt_mid {
+            // Corrupt a byte inside record 0 while subsequent valid records exist.
+            let file = File::options()
+                .read(true)
+                .write(true)
+                .open(&journal_path)
+                .unwrap();
+            assert!(
+                file.metadata().unwrap().len()
+                    >= (crate::region::recovery::journal::JOURNAL_RECORD_SIZE * 2) as u64
+            );
+            write_all_file_at(&file, &[0xff], 8).unwrap();
+            file.sync_data().unwrap();
+        } else {
+            // Append an all-zero full record + torn partial tail.
+            let mut file = File::options().append(true).open(&journal_path).unwrap();
+            file.write_all(&[0_u8; 43]).unwrap();
+            file.sync_data().unwrap();
+        }
+
+        let mut reopened = CacheSession::for_test_with_options(
+            directory.paths.clone(),
+            data,
+            INDEX_IMAGE_SLOTS_PER_PAGE * 2,
+            options.clone(),
+        )
+        .unwrap();
+        let expected = if corrupt_mid {
+            StartupMode::Cold
+        } else {
+            StartupMode::Warm
+        };
+        assert_eq!(reopened.startup(), expected);
+        reopened.close_fast().unwrap();
+    }
+}
+
+#[test]
+fn journal_tainted_bitmap_deduplicates_repeated_region_transitions_within_epoch() {
+    let directory = TestDirectory::new("journal-taint-dedup");
+    let region_size = 8192_u64;
+    let region_count = 4_u32;
+    let data = crate::fixtures::test_data_superblock(region_size, region_count);
+    let options = RuntimeOptions {
+        append_shards: 1,
+        l1_capacity_bytes: 0,
+        checkpoint: crate::config::runtime::CheckpointOptions {
+            enabled: true,
+            interval: Duration::from_secs(3600),
+            rotation_threshold: 100_000,
+            max_bytes_per_second: 256 << 20,
+        },
+        io_engine: IoEngineOptions::Posix(PosixIoOptions {
+            read_workers: 1,
+            write_workers: 1,
+            reclaim_workers: 1,
+        }),
+        ..RuntimeOptions::default()
+    };
+    let mut session = CacheSession::for_test_with_options(
+        directory.paths.clone(),
+        data,
+        INDEX_IMAGE_SLOTS_PER_PAGE,
+        options,
+    )
+    .unwrap();
+    assert!(session.checkpoint_now().unwrap());
+    let journal = Arc::clone(session.regions().unwrap().journal_for_test().unwrap());
+
+    // Drive far more rotations than `region_count` within a single checkpoint epoch.
+    let payload = vec![0x77_u8; 6000];
+    for idx in 0_u32..24 {
+        let key = format!("dedup-{idx:03}").into_bytes();
+        eventually_admitted(|| session.put_value(&key, &payload));
+        session.drain().unwrap();
+    }
+
+    let offset_after_turnover = journal.journal_offset();
+    // Bounded strictly by at most one SeqnoLease + one record per Region in this epoch!
+    let max_expected = (u64::from(region_count) + 1)
+        * crate::region::recovery::journal::JOURNAL_RECORD_SIZE as u64;
+    assert!(
+        offset_after_turnover <= max_expected,
+        "journal grew to {offset_after_turnover} bytes, exceeding deduplicated bound {max_expected}"
+    );
+
+    // Repeating fence_activate / fence_begin_reclaim on an already-tainted Region
+    // must append zero bytes.
+    let _ = journal.fence_activate(0, 1).unwrap();
+    let _ = journal.fence_begin_reclaim(0).unwrap();
+    assert_eq!(journal.journal_offset(), offset_after_turnover);
+    session.close_fast().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn sparse_data_file_with_matching_length_still_preallocates_on_cold_reset() {
+    use std::os::unix::fs::MetadataExt;
+
+    let directory = TestDirectory::new("sparse-data-prealloc");
+    // Use a 4 MiB extent so filesystems like macOS APFS that eagerly allocate
+    // tiny extents still create a genuinely sparse tail on `set_len`.
+    let data = crate::fixtures::test_data_superblock(1024 * 1024, 4);
+    // Create a sparse `.data` file with a valid 4 KiB superblock at offset 0
+    // and matching `data_file_len`, but zero physical blocks in the tail.
+    {
+        let file = File::create(&directory.paths.data).unwrap();
+        let encoded = data.encode().unwrap();
+        write_all_file_at(&file, &encoded, 0).unwrap();
+        file.set_len(data.geometry.data_file_len).unwrap();
+        file.sync_all().unwrap();
+        let allocated = file.metadata().unwrap().blocks().saturating_mul(512);
+        if allocated >= data.geometry.data_file_len {
+            // Host filesystem eagerly allocates physical blocks on `set_len`;
+            // sparse-extent cold-reset recovery cannot be triggered here.
+            return;
+        }
+    }
+
+    let options = RuntimeOptions {
+        append_shards: 1,
+        l1_capacity_bytes: 0,
+        ..RuntimeOptions::default()
+    };
+    let mut session =
+        CacheSession::for_test_with_options(directory.paths.clone(), data, 8, options).unwrap();
+    assert_eq!(session.startup(), StartupMode::Cold);
+    let allocated_after = fs::metadata(&directory.paths.data)
+        .unwrap()
+        .blocks()
+        .saturating_mul(512);
+    assert!(
+        allocated_after >= data.geometry.data_file_len,
+        "cold reset on sparse file must physically preallocate full extent ({allocated_after} >= {})",
+        data.geometry.data_file_len
+    );
+    session.close_fast().unwrap();
+}
+
+#[test]
+fn close_warm_invalidates_corrupt_image_discovered_during_freeze() {
+    let directory = TestDirectory::new("close-warm-corrupt-invalidate");
+    let data = test_data_superblock();
+    let options = RuntimeOptions {
+        append_shards: 1,
+        l1_capacity_bytes: 0,
+        checkpoint: crate::config::runtime::CheckpointOptions::disabled(),
+        ..RuntimeOptions::default()
+    };
+
+    // Session 1: write keys and close_warm cleanly across 2 index pages.
+    let mut session1 = CacheSession::for_test_with_options(
+        directory.paths.clone(),
+        data,
+        INDEX_IMAGE_SLOTS_PER_PAGE * 2,
+        options.clone(),
+    )
+    .unwrap();
+    eventually_admitted(|| session1.put_value(b"k1", b"v1"));
+    session1.drain().unwrap();
+    session1.close_warm().unwrap();
+    assert!(directory.paths.image_slot_path(0).exists());
+
+    // Session 2: open Warm (warmer is disabled so index pages remain UNCHECKED),
+    // corrupt page 1 on disk, then call close_warm().
+    let mut session2 = CacheSession::for_test_with_options(
+        directory.paths.clone(),
+        data,
+        INDEX_IMAGE_SLOTS_PER_PAGE * 2,
+        options.clone(),
+    )
+    .unwrap();
+    assert_eq!(session2.startup(), StartupMode::Warm);
+    {
+        let image = File::options()
+            .write(true)
+            .open(directory.paths.image_slot_path(0))
+            .unwrap();
+        let page1_offset = RECOVERY_IMAGE_INDEX_OFFSET + RECOVERY_PAGE_SIZE as u64;
+        write_all_file_at(&image, &[0xff; 64], page1_offset).unwrap();
+        image.sync_all().unwrap();
+    }
+    assert!(session2.close_warm().is_err());
+
+    // Session 3: because close_warm invalidated the corrupt image, reopen must
+    // cleanly start Cold instead of crash-looping on the corrupt image.
+    let mut session3 = CacheSession::for_test_with_options(
+        directory.paths.clone(),
+        data,
+        INDEX_IMAGE_SLOTS_PER_PAGE * 2,
+        options,
+    )
+    .unwrap();
+    assert_eq!(session3.startup(), StartupMode::Cold);
+    session3.close_fast().unwrap();
+}
+
+#[test]
+fn seqno_lease_io_failure_latches_miss_only_and_delete_still_evicts_l1() {
+    let directory = TestDirectory::new("seqno-lease-io-fail");
+    let data = crate::fixtures::test_data_superblock(8192, 6);
+    let options = RuntimeOptions {
+        append_shards: 1,
+        l1_capacity_bytes: 256 * 1024,
+        checkpoint: crate::config::runtime::CheckpointOptions {
+            enabled: true,
+            interval: Duration::from_secs(3600),
+            rotation_threshold: 100_000,
+            max_bytes_per_second: 256 << 20,
+        },
+        io_engine: IoEngineOptions::Posix(PosixIoOptions {
+            read_workers: 1,
+            write_workers: 1,
+            reclaim_workers: 1,
+        }),
+        ..RuntimeOptions::default()
+    };
+    let (file_system, faults) = FaultFileSystem::new();
+    let mut session = CacheSession::for_test_with_options_and_file_system(
+        directory.paths.clone(),
+        data,
+        INDEX_IMAGE_SLOTS_PER_PAGE,
+        options,
+        file_system,
+    )
+    .unwrap();
+
+    eventually_admitted(|| session.put_value(b"l1-survivor", b"cached-value"));
+    session.drain().unwrap();
+    assert!(session.checkpoint_now().unwrap());
+    assert_eq!(
+        session.get_value(b"l1-survivor").unwrap().unwrap().value(),
+        b"cached-value"
+    );
+
+    // Exhaust the current seqno lease ceiling so the next allocate_seqno() inside
+    // try_delete_value() must call journal.extend_seqno_lease(), and inject EIO.
+    {
+        let mut mgr = session.regions().unwrap().lock_manager_for_test();
+        let current = mgr.current_next_seqno();
+        let exhausted = current.saturating_sub(1);
+        mgr.set_durable_seqno_high_water(exhausted);
+        session
+            .regions()
+            .unwrap()
+            .journal_for_test()
+            .unwrap()
+            .set_durable_seqno_high_water_for_test(exhausted);
+    }
+    faults.arm(
+        FaultEvent::Sync(SyncPoint::Journal),
+        1,
+        FaultAction::Error(5),
+    );
+
+    let err = session
+        .runtime()
+        .unwrap()
+        .delete(b"l1-survivor")
+        .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(5));
+    assert!(
+        !session.regions().unwrap().is_healthy(),
+        "extend_seqno_lease I/O failure must latch MissOnly"
+    );
+    assert!(
+        session.get_value(b"l1-survivor").unwrap().is_none(),
+        "delete must still evict exact key from L1 even when seqno lease I/O fails"
+    );
+    session.close_fast().unwrap();
 }

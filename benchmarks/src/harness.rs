@@ -117,12 +117,22 @@ impl BenchFiles {
         self.logical_bytes()
     }
 
-    fn paths(&self) -> [PathBuf; 4] {
+    fn paths(&self) -> [PathBuf; 14] {
         [
             self.data.clone(),
             sidecar(&self.data, ".state"),
+            sidecar(&self.data, ".journal"),
+            sidecar(&self.data, ".journal.next"),
+            sidecar(&self.data, ".journal.0"),
+            sidecar(&self.data, ".journal.1"),
+            sidecar(&self.data, ".journal.0.next"),
+            sidecar(&self.data, ".journal.1.next"),
             sidecar(&self.data, ".image"),
             sidecar(&self.data, ".image.next"),
+            sidecar(&self.data, ".image.0"),
+            sidecar(&self.data, ".image.1"),
+            sidecar(&self.data, ".image.0.next"),
+            sidecar(&self.data, ".image.1.next"),
         ]
     }
 }

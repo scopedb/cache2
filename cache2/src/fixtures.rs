@@ -74,6 +74,11 @@ pub fn assert_golden(actual: &[u8], fixture: &str) -> Vec<u8> {
 }
 
 #[track_caller]
+pub fn sparse_golden_bytes(input: &str) -> Vec<u8> {
+    sparse_golden(input)
+}
+
+#[track_caller]
 fn sparse_golden(input: &str) -> Vec<u8> {
     let mut output: Option<Vec<u8>> = None;
     for raw_line in input.lines() {

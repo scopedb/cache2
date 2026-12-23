@@ -164,6 +164,7 @@ fn assert_close_with_blocked_read(submit_before_close: bool, drain_failure: Opti
     let thread = thread::spawn(move || {
         let result = stop_workers(RuntimeWorkers {
             state,
+            checkpoint_worker: None,
             append_workers: vec![],
             reclaim_workers: vec![],
         });

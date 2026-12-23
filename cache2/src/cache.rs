@@ -56,7 +56,6 @@ use crate::region::index::storage::WARM_INDEX_BACKING_NAME;
 use crate::region::persistence::RegionPaths;
 use crate::region::recovery::DataSuperblock;
 use crate::region::recovery::PersistentId;
-use crate::region::recovery::RECOVERY_IMAGE_INDEX_OFFSET;
 use crate::region::recovery::recovery_image_index_len;
 use crate::snapshot::CacheSnapshot;
 use crate::snapshot::DetailedCacheSnapshot;
@@ -604,14 +603,8 @@ fn index_validation_name(startup: StartupMode) -> &'static str {
     }
 }
 
-fn index_mapping_bytes(startup: StartupMode, index_bytes: u64) -> u64 {
-    match startup {
-        StartupMode::Cold => index_bytes,
-        StartupMode::Warm if INDEX_COPY_ON_WRITE => {
-            RECOVERY_IMAGE_INDEX_OFFSET.saturating_add(index_bytes)
-        }
-        StartupMode::Warm => index_bytes,
-    }
+fn index_mapping_bytes(_startup: StartupMode, index_bytes: u64) -> u64 {
+    index_bytes
 }
 
 fn elapsed_micros(elapsed: Duration) -> u64 {
