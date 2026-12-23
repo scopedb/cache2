@@ -60,7 +60,7 @@ Collect these quantities before choosing values:
 | Concurrent foreground writers and hash skew                   | Sizes append shards and write execution.                                              |
 | Write burst bytes and acceptable retry policy                 | Determines whether existing Region buffers are sufficient.                            |
 | Logical cache turns per unit time                             | Indicates reclaim pressure and whether capacity is large enough.                      |
-| Reuse distribution                                            | Chooses L1 capacity and CLOCK versus S3-FIFO.                                         |
+| Reuse distribution                                            | Guides L1 sizing and the choice of CLOCK, S3-FIFO, or SIEVE.                          |
 | Cost of a cache miss versus overload                          | Chooses immediate read admission or bounded waiting.                                  |
 
 Tune persistent geometry before runtime topology. Region size and index size are part of the on-disk identity; changing either makes existing cache contents ineligible for warm recovery. Most `RuntimeOptions` values may be changed at each open, although append-shard growth can also cause a cold start when the recovered topology has too few Free Regions.
@@ -143,13 +143,15 @@ Use `StorageLayout::peak_disk_bytes()` when planning the data file, state file, 
 
 ### L1 capacity, shards, and eviction policy
 
-These three controls should be tuned together:
+Tune L1 capacity, shard count, and eviction policy together.
 
-| Control                    | Increase when                                          | Cost or failure mode                                                               |
+| Control                    | When to use or increase                                | Cost or failure mode                                                               |
 | -------------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------- |
 | `l1_capacity_bytes`        | A reusable working set can avoid expensive L2 reads    | Retained bytes and fixed entry metadata consume managed memory                     |
 | `l1_shards`                | L1 try-lock contention causes bypass or promotion loss | More directory, policy, and runtime-control accounting; tiny shards waste capacity |
+| `L1EvictionPolicy::Clock`  | Prefer a compact array of resident slots               | Removing a resident can change the scan order                                      |
 | `L1EvictionPolicy::S3Fifo` | Reuse is skewed or scans create one-hit pollution      | More fixed policy metadata than CLOCK                                              |
+| `L1EvictionPolicy::Sieve`  | One hit should earn a skip in insertion order          | Hot entries can exhaust the bounded scan and cause an L1 bypass                    |
 
 Use a power-of-two shard count for the cheapest routing path. Do not scale shards directly from total request concurrency: first observe L1 bypasses and contention under the intended capacity. A small L1 split into thousands of shards can have more metadata and less useful capacity without reducing meaningful contention.
 
@@ -157,7 +159,7 @@ Increasing L1 capacity can be cheaper than increasing L2 read capacity because i
 
 A complete entry charge includes the key, value and ownership overhead. The default limit is 256 KiB, so a 256 KiB payload alone exceeds it. With `CachePolicy::HighHitRate`, divide the average shard capacity by 16 and clamp the result to 256 KiB through 1 MiB. For example, 256 MiB across 32 shards gives a 512 KiB limit. Larger copies can hold a shard lock longer. Entries must still fit the shard.
 
-Start with CLOCK when metadata and minimal hit-path work matter. Try S3-FIFO when the workload has a stable reused set mixed with scans or one-hit entries. Compare hit rate and bypasses at the same L1 byte budget.
+SIEVE is the default. It preserves insertion order across evictions with the same metadata budget as CLOCK. Multiple hits before the hand reaches an entry still earn just one skip. Try S3-FIFO when the workload has a stable reused set mixed with scans or one-hit entries. Compare hit rate and bypasses at the same L1 byte budget.
 
 ### Read execution, waiting, and memory
 
@@ -308,7 +310,7 @@ For low overhead start with counters and, if needed, full L2 lookup and I/O late
 - Size the index from the measured live-key count with moderate headroom, commonly `E = 2N` before workload validation.
 - Keep Region size at 24 or 32 MiB unless objects or memory require otherwise.
 - With POSIX, start with four append shards, four read workers, four write workers, and one reclaimer.
-- Use CLOCK and a nonzero L1 sized for the most valuable reusable working set.
+- Use the default SIEVE policy and a nonzero L1 sized for the most valuable reusable working set.
 - Keep immediate reads until the application explicitly chooses overload and latency semantics for waiting.
 
 ### Hit-rate oriented
@@ -327,7 +329,7 @@ runtime.cache_policy = CachePolicy::HighHitRate;
 `CachePolicy::HighHitRate` allows additional attempts on busy L1 shards and L2 partitions, a single retry after Region reuse, larger entries in roomy L1 shards, deeper index placement and more hot-record rewrites when space permits. Repeated contention can still produce a miss. A second L2 read never queues. Measure source requests and bytes, application p99, cache CPU and SSD write volume before adopting this policy.
 
 - Spend index memory on `E = 4N` or, after measurement, `8N`.
-- Give L1 enough bytes for the reused working set and compare S3-FIFO against CLOCK under scan pollution.
+- Give L1 enough bytes for the reused working set and compare S3-FIFO against SIEVE under scan pollution.
 - Size read execution near peak concurrent L2 demand. Tune the wait against end-to-end latency and source request rate.
 - Increase the managed-memory limit for both fixed index growth and concurrent read buffers.
 - Keep reclaim conservative; extra concurrency does not inherently preserve hot records.

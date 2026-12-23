@@ -207,12 +207,14 @@ pub fn parse_cache_policy(name: &str) -> io::Result<CachePolicy> {
     }
 }
 
-/// Reads an L1 eviction policy setting (`clock` or `s3-fifo`, default `clock`).
+/// Reads an L1 eviction policy setting (`clock`, `s3-fifo`, or `sieve`, default `sieve`).
 pub fn parse_l1_eviction_policy(name: &str) -> io::Result<L1EvictionPolicy> {
-    match setting::<String>(name)?.as_deref().unwrap_or("clock") {
-        "clock" => Ok(L1EvictionPolicy::Clock),
-        "s3-fifo" => Ok(L1EvictionPolicy::S3Fifo),
-        value => Err(invalid(format!("unsupported L1 eviction policy: {value}"))),
+    match setting::<String>(name)?.as_deref() {
+        None => Ok(L1EvictionPolicy::default()),
+        Some("clock") => Ok(L1EvictionPolicy::Clock),
+        Some("s3-fifo") => Ok(L1EvictionPolicy::S3Fifo),
+        Some("sieve") => Ok(L1EvictionPolicy::Sieve),
+        Some(value) => Err(invalid(format!("unsupported L1 eviction policy: {value}"))),
     }
 }
 

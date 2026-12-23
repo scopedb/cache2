@@ -1112,9 +1112,10 @@ mod tests {
     use std::thread;
 
     use super::*;
+    use crate::fixtures::L1_EVICTION_POLICIES;
 
     fn store(capacity_bytes: usize, shard_count: usize) -> MemoryStore {
-        store_with_policy(capacity_bytes, shard_count, L1EvictionPolicy::Clock)
+        store_with_policy(capacity_bytes, shard_count, L1EvictionPolicy::default())
     }
 
     fn store_with_policy(
@@ -1142,7 +1143,7 @@ mod tests {
 
     #[test]
     fn recycled_eviction_rewrites_key_and_sequence_with_exact_accounting() {
-        for policy in [L1EvictionPolicy::Clock, L1EvictionPolicy::S3Fifo] {
+        for policy in L1_EVICTION_POLICIES {
             let charge = memory_entry_bytes(b"a", &[1; 128]).unwrap();
             // Exercise both byte pressure (transferred charge) and slot
             // pressure with spare byte capacity (independent new charge).
@@ -1174,7 +1175,7 @@ mod tests {
 
     #[test]
     fn recycled_replacement_preserves_caller_owned_values() {
-        for policy in [L1EvictionPolicy::Clock, L1EvictionPolicy::S3Fifo] {
+        for policy in L1_EVICTION_POLICIES {
             let charge = memory_entry_bytes(b"key", &[1; 128]).unwrap();
             let store = MemoryStore::new(2 * charge, 2, 1, policy, true).unwrap();
             assert!(store.publish(7, b"key", &[1; 128], 1));

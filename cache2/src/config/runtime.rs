@@ -354,10 +354,13 @@ pub enum CachePolicy {
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum L1EvictionPolicy {
     /// One-bit shard-local CLOCK with bounded victim scans.
-    #[default]
     Clock,
     /// Three static FIFO queues: small, main, and a metadata-only ghost queue.
     S3Fifo,
+    /// SIEVE marks hits without reordering entries. A bounded hand scans in
+    /// insertion order, clearing visited bits and skipping those entries once.
+    #[default]
+    Sieve,
 }
 
 /// Admission after an L2 index candidate has been selected.
@@ -472,8 +475,7 @@ pub struct RuntimeOptions {
     /// Defaults to 256 MiB; zero disables L1. Fixed L1 metadata is charged
     /// separately.
     pub l1_capacity_bytes: usize,
-    /// Bounded L1 eviction policy (defaults to CLOCK; S3-FIFO adds ghost
-    /// metadata).
+    /// Bounded L1 eviction policy, defaulting to [`L1EvictionPolicy::Sieve`].
     pub l1_eviction_policy: L1EvictionPolicy,
     /// Aggregate cache-managed memory limit, defaulting to 1 GiB.
     ///
@@ -511,7 +513,7 @@ impl Default for RuntimeOptions {
             fill_control: FillControlOptions::Disabled,
             append_shards: DEFAULT_APPEND_SHARDS,
             l1_capacity_bytes: DEFAULT_L1_CAPACITY_BYTES,
-            l1_eviction_policy: L1EvictionPolicy::Clock,
+            l1_eviction_policy: L1EvictionPolicy::default(),
             managed_memory_limit_bytes: 1024 * 1024 * 1024,
             l1_shards: DEFAULT_L1_SHARDS,
             write_flush_threshold_bytes: MAX_WRITE_FLUSH_THRESHOLD_BYTES,

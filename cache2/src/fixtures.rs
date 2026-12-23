@@ -44,12 +44,19 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+use crate::L1EvictionPolicy;
 use crate::io::file::CacheFile;
 use crate::io::file::PositionedIo;
 use crate::region::persistence::RegionPaths;
 use crate::region::recovery::DataGeometry;
 use crate::region::recovery::DataSuperblock;
 use crate::region::recovery::PersistentId;
+
+pub const L1_EVICTION_POLICIES: [L1EvictionPolicy; 3] = [
+    L1EvictionPolicy::Clock,
+    L1EvictionPolicy::S3Fifo,
+    L1EvictionPolicy::Sieve,
+];
 
 /// Checks every byte, including zero padding, and returns the committed bytes
 /// for decoder compatibility checks.

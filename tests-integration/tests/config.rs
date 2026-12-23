@@ -113,7 +113,12 @@ fn storage_rejects_unrepresentable_inputs() {
 fn large_layout_memory_floor_includes_each_l1_policy() {
     const GIB: usize = 1024 * 1024 * 1024;
     let storage = StorageOptions::new(4_u64 << 40).build().unwrap();
-    for policy in [L1EvictionPolicy::Clock, L1EvictionPolicy::S3Fifo] {
+    let [clock, s3fifo, sieve] = [
+        L1EvictionPolicy::Clock,
+        L1EvictionPolicy::S3Fifo,
+        L1EvictionPolicy::Sieve,
+    ]
+    .map(|policy| {
         let mut io = PosixIoOptions::default();
         io.reclaim_workers = 2;
         let mut runtime = RuntimeOptions::default();
@@ -131,7 +136,10 @@ fn large_layout_memory_floor_includes_each_l1_policy() {
         let error = CacheConfig::new(storage.clone(), runtime).unwrap_err();
         assert_eq!(error.operation(), ErrorOperation::BuildConfig);
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
-    }
+        floor
+    });
+    assert_eq!(clock, sieve);
+    assert!(s3fifo > sieve);
 }
 
 #[test]

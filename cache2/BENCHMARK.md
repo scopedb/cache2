@@ -78,7 +78,7 @@ The main controls are grouped below. See `benchmarks/cache/main.rs` for defaults
 | Capacity     | `CACHE_BENCH_CAPACITY_MIB`, `CACHE_BENCH_L1_CAPACITY_MIB`, `CACHE_BENCH_MANAGED_MEMORY_LIMIT_MIB`                                                                                                                                                                     |
 | Concurrency  | `CACHE_BENCH_CLIENTS`, `CACHE_BENCH_WRITE_CLIENTS`, `CACHE_BENCH_APPEND_SHARDS`, `CACHE_BENCH_POSIX_READ_WORKERS`, `CACHE_BENCH_READ_IO_WAIT_CAPACITY`, `CACHE_BENCH_READ_IO_WAIT_TIMEOUT_US`, `CACHE_BENCH_POSIX_WRITE_WORKERS`, `CACHE_BENCH_POSIX_RECLAIM_WORKERS` |
 | I/O path     | `CACHE_BENCH_IO_ENGINE`, `CACHE_BENCH_IO_MODE`, `CACHE_BENCH_DIR`                                                                                                                                                                                                     |
-| Cache policy | `CACHE_BENCH_L1_EVICTION` (`clock` or `s3-fifo`), `CACHE_BENCH_HOT_ENTRIES`, `CACHE_BENCH_HOT_READ_INTERVAL`                                                                                                                                                          |
+| Cache policy | `CACHE_BENCH_L1_EVICTION` (`sieve` by default, `clock`, or `s3-fifo`), `CACHE_BENCH_HOT_ENTRIES`, `CACHE_BENCH_HOT_READ_INTERVAL`                                                                                                                                     |
 | Batching     | `CACHE_BENCH_WRITE_FLUSH_THRESHOLD_BYTES` (defaults to the library threshold; the effective byte value is printed)                                                                                                                                                    |
 | Measurement  | `CACHE_BENCH_READ_LATENCY_SAMPLE_INTERVAL` (default 16; zero disables), `CACHE_BENCH_ACTIVITY_COUNTERS` (default false), `CACHE_BENCH_WRITE_ROUNDS` (default 0), `CACHE_BENCH_WRITE_WARMUP_ROUNDS` (default 2), `CACHE_BENCH_WRITE_ONLY` (default false)              |
 | Gates        | `CACHE_BENCH_MIN_PUT_OPS`, `CACHE_BENCH_MIN_RESIDENT_L1_OPS`, `CACHE_BENCH_MIN_L2_OPS`, `CACHE_BENCH_MAX_WARM_CLOSE_MS`                                                                                                                                               |
@@ -146,7 +146,26 @@ For concurrent 16 KiB turnover, compare eight writers and four readers with `CAC
 
 The I/O topology uses the shared backend-specific controls below, with `CACHE_SOAK` as the prefix.
 
-Repeat sizes in `CACHE_SOAK_VALUE_BYTES` to weight a production distribution. Use a short matrix rather than one oversized run: small-capacity turnover, high-cardinality mixed sizes, read-heavy reinsertion, and CLOCK/S3-FIFO A/B. Longer soaks are optional follow-up evidence, not a default gate.
+Repeat sizes in `CACHE_SOAK_VALUE_BYTES` to weight a production distribution. Include small-capacity turnover, high-cardinality mixed sizes, and read-heavy reinsertion. Compare `CACHE_SOAK_L1_EVICTION` settings `clock`, `s3-fifo`, and `sieve` at the same L1 capacity. Longer soaks are optional follow-up evidence, not a default gate.
+
+For a short L1 stress test, mix values around the 32 KiB shard budget and the 256 KiB entry limit. Each value incurs another 89 bytes for the generated key and L1 overhead. The larger values exercise bypass while smaller values compete for slots.
+
+```sh
+(
+  for policy in clock s3-fifo sieve; do
+    CACHE_SOAK_L1_EVICTION="$policy" CACHE_SOAK_L1_CAPACITY_MIB=1 \
+    CACHE_SOAK_CAPACITY_MIB=256 CACHE_SOAK_APPEND_SHARDS=2 \
+    CACHE_SOAK_SECONDS=12 CACHE_SOAK_SAMPLE_SECONDS=4 CACHE_SOAK_KEYS=4096 \
+    CACHE_SOAK_READERS=4 CACHE_SOAK_WRITERS=4 \
+    CACHE_SOAK_VALUE_BYTES=16,17,255,4096,32678,32679,32680,262055,262056 \
+    CACHE_SOAK_WARM_REOPEN=true CACHE_SOAK_FINAL_WARM_VERIFY=true \
+    CACHE_SOAK_REQUIRE_PATH_COVERAGE=true \
+    cargo x bench --bench cache_soak --locked || exit 1
+  done
+)
+```
+
+Reducing L2 to 128 MiB leaves only four Regions for two append shards. Reclaim can empty the index just before shutdown. In that case a successful warm reopen still fails the coverage check because verification requires at least one hit.
 
 ## Shared I/O and capacity controls
 

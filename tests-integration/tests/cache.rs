@@ -472,6 +472,90 @@ async fn l1_bypass_may_remain_stale_after_region_completion() {
 }
 
 #[tokio::test]
+async fn l1_policy_controls_which_entries_fall_back_to_l2() {
+    for (policy, resident, evicted) in [
+        (None, "b", "c"),
+        (Some(L1EvictionPolicy::Clock), "c", "d"),
+        (Some(L1EvictionPolicy::S3Fifo), "c", "b"),
+    ] {
+        let files = TestCache::new("l1-eviction");
+        let mut runtime = test_runtime_options(1, 1);
+        runtime.l1_shards = 1;
+        if let Some(policy) = policy {
+            runtime.l1_eviction_policy = policy;
+        }
+        runtime.l1_capacity_bytes = 3584;
+        let config = CacheConfig::new(test_storage(), runtime).unwrap();
+        let cache = Cache::open(&files.data, config).await.unwrap();
+
+        // Three values fit. One hit earns a skip with the default SIEVE policy
+        // but does not promote the second entry out of the S3-FIFO small queue.
+        for key in ["a", "b", "c"] {
+            eventually_admitted(|| cache.put(key, [1; 1024]));
+        }
+        assert_eq!(cache.get("b").await.unwrap().unwrap().tier(), CacheTier::L1);
+        for key in ["d", "e"] {
+            eventually_admitted(|| cache.put(key, [1; 1024]));
+        }
+        cache.drain().await.unwrap();
+        assert_eq!(cache.snapshot().unwrap().l1_evictions, 2);
+        assert_eq!(
+            cache.get(resident).await.unwrap().unwrap().tier(),
+            CacheTier::L1
+        );
+        assert_eq!(
+            cache.get(evicted).await.unwrap().unwrap().tier(),
+            CacheTier::L2
+        );
+        cache.close_fast().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn pinned_l1_bypasses_preserve_l2_across_policy_changes() {
+    const KEYS: u8 = 128;
+    let files = TestCache::new("pinned-l1-warm");
+    let mut runtime = test_runtime_options(1, 1);
+    runtime.l1_shards = 1;
+    runtime.l1_capacity_bytes = 1536;
+    let config = CacheConfig::new(test_storage(), runtime.clone()).unwrap();
+    let cache = Cache::open(&files.data, config).await.unwrap();
+    // All keys fit in a single L2 Region, but L1 can hold only one value.
+    for key in 0..KEYS {
+        eventually_admitted(|| cache.put([key], [key; 1024]));
+    }
+    cache.close_warm().await.unwrap();
+
+    for policy in [
+        L1EvictionPolicy::S3Fifo,
+        L1EvictionPolicy::Clock,
+        L1EvictionPolicy::Sieve,
+    ] {
+        runtime.l1_eviction_policy = policy;
+        let config = CacheConfig::new(test_storage(), runtime.clone()).unwrap();
+        let cache = Cache::open(&files.data, config).await.unwrap();
+        assert_eq!(cache.startup_mode(), StartupMode::Warm);
+        let held = cache.get([0]).await.unwrap().unwrap();
+        for key in 1..KEYS {
+            let value = cache.get([key]).await.unwrap().unwrap();
+            assert_eq!(value.tier(), CacheTier::L2);
+            assert_eq!(value.as_ref(), &[key; 1024]);
+        }
+        assert_eq!(held.as_ref(), &[0; 1024]);
+        let snapshot = cache.snapshot().unwrap();
+        assert_eq!(snapshot.l1_promotions, 1);
+        assert_eq!(snapshot.l1_bypasses, u64::from(KEYS - 1));
+        assert_eq!(snapshot.l1_evictions, 0);
+
+        drop(held);
+        assert_eq!(cache.get([1]).await.unwrap().unwrap().tier(), CacheTier::L2);
+        assert_eq!(cache.get([1]).await.unwrap().unwrap().tier(), CacheTier::L1);
+        assert_eq!(cache.snapshot().unwrap().l1_evictions, 1);
+        cache.close_warm().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn latest_put_survives_warm_recovery() {
     let files = TestCache::new("latest-warm-recovery");
     let cache = Cache::open(&files.data, test_config(3)).await.unwrap();
