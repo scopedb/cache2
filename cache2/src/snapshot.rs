@@ -109,7 +109,8 @@ pub struct CacheSnapshot {
     pub l1_hits: u64,
     /// Gets not satisfied by L1. These overlap the L2 outcome counters.
     pub l1_misses: u64,
-    /// Gets satisfied by a validated Region value.
+    /// Gets satisfied by a validated Region value or an unflushed volatile
+    /// MemTable entry.
     pub l2_hits: u64,
     /// Gets not satisfied by L2 after an L1 miss.
     pub l2_misses: u64,

@@ -10,7 +10,7 @@ A validated hit may be stale, and pressure may produce a miss or overload. Use v
 
 ```toml
 [dependencies]
-cache2 = "0.6"
+cache2 = "0.7"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 ```
 

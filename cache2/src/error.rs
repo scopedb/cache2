@@ -74,7 +74,8 @@ impl fmt::Display for ErrorKind {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ErrorOperation {
-    /// [`CacheConfig::new`](crate::CacheConfig::new).
+    /// [`CacheConfig::new`](crate::CacheConfig::new) or
+    /// [`CacheConfig::plan`](crate::CacheConfig::plan).
     BuildConfig,
     /// [`StorageOptions::build`](crate::StorageOptions::build).
     BuildStorage,

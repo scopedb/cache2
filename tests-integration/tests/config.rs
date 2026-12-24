@@ -27,10 +27,10 @@ use std::io;
 use std::time::Duration;
 
 use cache2::CacheConfig;
+use cache2::CachePolicy;
 use cache2::ErrorKind;
 use cache2::ErrorOperation;
 use cache2::IoEngineOptions;
-#[cfg(not(target_os = "linux"))]
 use cache2::IoMode;
 #[cfg(not(all(
     feature = "io-uring",
@@ -49,6 +49,7 @@ use cache2::LatencyMode;
 use cache2::PosixIoOptions;
 use cache2::ReadAdmission;
 use cache2::RuntimeOptions;
+use cache2::SizingOptions;
 use cache2::StorageOptions;
 #[cfg(not(all(
     feature = "io-uring",
@@ -363,4 +364,71 @@ fn unavailable_direct_io_is_rejected_when_building_configuration() {
     assert_eq!(error.kind(), ErrorKind::Unsupported);
     assert_eq!(error.operation(), ErrorOperation::BuildConfig);
     assert_eq!(error.io_kind(), io::ErrorKind::Unsupported);
+}
+
+#[test]
+fn storage_with_entry_size_uses_format_v2_physical_density() {
+    let layout = StorageOptions::with_entry_size(1024 * 1024 * 1024, 32, 64 * 1024)
+        .build()
+        .unwrap();
+    // 32 MiB Regions hold 481 Format v2 page-aligned 64 KiB records (vs 512 naive).
+    assert_eq!(layout.region_count(), 32);
+    assert_eq!(layout.index_slots(), 32 * 481 * 2);
+}
+
+#[test]
+fn config_plan_satisfies_budgets_across_small_and_multi_tb_matrix() {
+    const MIB: usize = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const GIB_USIZE: usize = 1024 * 1024 * 1024;
+    const TIB: u64 = 1024 * GIB;
+
+    let matrix = [
+        SizingOptions::new(512 * 1024 * 1024, 32 * MIB).io_mode(IoMode::Buffered),
+        SizingOptions::new(10 * GIB, 32 * MIB).io_mode(IoMode::Buffered),
+        SizingOptions::new(500 * GIB, GIB_USIZE)
+            .avg_value_bytes(16 * 1024)
+            .io_mode(IoMode::Buffered),
+        SizingOptions::new(TIB, 2 * GIB_USIZE)
+            .avg_value_bytes(64 * 1024)
+            .io_mode(IoMode::Buffered),
+        SizingOptions::new(4 * TIB, 4 * GIB_USIZE)
+            .avg_value_bytes(256 * 1024)
+            .without_l1()
+            .io_mode(IoMode::Buffered),
+        SizingOptions::new(4 * TIB, 8 * GIB_USIZE)
+            .avg_value_bytes(256 * 1024)
+            .io_mode(IoMode::Buffered),
+        SizingOptions::new(10 * TIB, 8 * GIB_USIZE)
+            .avg_value_bytes(64 * 1024)
+            .concurrency(32)
+            .io_mode(IoMode::Buffered),
+    ];
+
+    for sizing in matrix {
+        let config = CacheConfig::plan(sizing).unwrap();
+        assert!(config.storage().peak_disk_bytes() <= sizing.disk_budget_bytes);
+        assert!(config.runtime().managed_memory_limit_bytes <= sizing.memory_budget_bytes);
+        assert!(config.minimum_memory_bytes() <= config.runtime().managed_memory_limit_bytes);
+        assert_eq!(config, CacheConfig::plan(sizing).unwrap());
+    }
+
+    let large_with_l1 = CacheConfig::plan(
+        SizingOptions::new(4 * TIB, 8 * GIB_USIZE)
+            .avg_value_bytes(256 * 1024)
+            .io_mode(IoMode::Buffered),
+    )
+    .unwrap();
+    assert_eq!(
+        large_with_l1.runtime().cache_policy,
+        CachePolicy::HighHitRate
+    );
+    assert!(large_with_l1.runtime().l1_capacity_bytes > 0);
+
+    let below_floor = CacheConfig::plan(
+        SizingOptions::new(512 * 1024 * 1024, 10 * MIB).io_mode(IoMode::Buffered),
+    )
+    .unwrap_err();
+    assert_eq!(below_floor.kind(), ErrorKind::InvalidInput);
+    assert_eq!(below_floor.operation(), ErrorOperation::BuildConfig);
 }

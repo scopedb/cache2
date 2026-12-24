@@ -1,0 +1,916 @@
+// Copyright 2026 ScopeDB, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Pure deterministic configuration sizing from explicit resource budgets.
+
+use std::io;
+use std::time::Duration;
+
+use crate::config::CacheConfig;
+use crate::config::StorageLayout;
+use crate::config::invalid_config;
+use crate::config::runtime::CachePolicy;
+use crate::config::runtime::IoEngineOptions;
+use crate::config::runtime::IoMode;
+use crate::config::runtime::MAX_WRITE_FLUSH_THRESHOLD_BYTES;
+use crate::config::runtime::PosixIoOptions;
+use crate::config::runtime::ReadAdmission;
+use crate::config::runtime::RuntimeOptions;
+use crate::config::storage::DEFAULT_AVG_KEY_BYTES;
+use crate::config::storage::DEFAULT_AVG_VALUE_BYTES;
+use crate::config::storage::MIN_INDEX_SLOTS;
+use crate::config::storage::estimate_region_entries;
+use crate::config::storage::format_v2_record_stride;
+use crate::error::Error;
+use crate::error::ErrorOperation;
+use crate::error::from_io;
+use crate::managed_memory::BUFFER_ALIGNMENT;
+use crate::memory::DEFAULT_L1_ENTRY_LIMIT;
+use crate::memory::HIGH_HIT_RATE_L1_ENTRY_LIMIT;
+use crate::memory::MEMORY_ENTRY_OVERHEAD_BYTES;
+use crate::region::index::packed::MAX_PACKED_REGION_COUNT;
+use crate::region::index::packed::MAX_PACKED_REGION_SIZE;
+
+const MIB: usize = 1024 * 1024;
+const TIB: u64 = 1024 * 1024 * 1024 * 1024;
+const DEFAULT_CONCURRENCY: usize = 16;
+const TIGHT_MEMORY_THRESHOLD_BYTES: usize = 128 * MIB;
+const MULTI_RECLAIM_DISK_THRESHOLD_BYTES: u64 = 4 * TIB;
+const MAX_L1_MEMORY_PERCENT: u8 = 80;
+const DEFAULT_L1_MEMORY_PERCENT: u8 = 25;
+const MAX_PLANNED_L1_SHARDS: usize = 64;
+const TARGET_L1_SHARD_BYTES: usize = 8 * MIB;
+const MIN_AUTO_L1_ENTRIES: usize = 16;
+const PLANNED_READ_WAIT_TIMEOUT: Duration = Duration::from_millis(2);
+const PLANNED_READ_MAX_WAITERS: usize = 16;
+
+const REGION_SIZE_LADDER: [u64; 5] = [
+    32 * 1024 * 1024,
+    16 * 1024 * 1024,
+    8 * 1024 * 1024,
+    4 * 1024 * 1024,
+    2 * 1024 * 1024,
+];
+
+/// Explicit resource budgets and workload parameters for [`CacheConfig::plan`].
+///
+/// Sizing is purely deterministic from these inputs and never inspects host
+/// hardware, `/proc`, cgroups, or the filesystem. Start with [`Self::new`] and
+/// customize with chainable setters or public fields.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SizingOptions {
+    /// Maximum total cache-owned disk usage in bytes, covering the data file,
+    /// state file, and both recovery images
+    /// ([`StorageLayout::peak_disk_bytes`]).
+    pub disk_budget_bytes: u64,
+    /// Maximum cache-managed memory limit in bytes
+    /// ([`RuntimeOptions::managed_memory_limit_bytes`]).
+    pub memory_budget_bytes: usize,
+    /// Expected average key size in bytes (at most 4 KiB). Defaults to 32.
+    pub avg_key_bytes: usize,
+    /// Expected average value size in bytes. Defaults to 16 KiB.
+    pub avg_value_bytes: usize,
+    /// Expected peak concurrent L2 operations. Defaults to 16.
+    pub concurrency: usize,
+    /// Record I/O mode. Defaults to [`IoMode::Direct`] on Linux and
+    /// [`IoMode::Buffered`] on other platforms.
+    pub io_mode: IoMode,
+    /// Optional target percentage of [`Self::memory_budget_bytes`] allocated to
+    /// L1 retained bytes (`0..=80`). `Some(0)` disables L1; `None` selects an
+    /// automatic share and disables L1 under tight memory or oversized entries.
+    pub l1_memory_percent: Option<u8>,
+}
+
+impl SizingOptions {
+    /// Creates sizing inputs with explicit disk and managed-memory budgets.
+    pub const fn new(disk_budget_bytes: u64, memory_budget_bytes: usize) -> Self {
+        Self {
+            disk_budget_bytes,
+            memory_budget_bytes,
+            avg_key_bytes: DEFAULT_AVG_KEY_BYTES,
+            avg_value_bytes: DEFAULT_AVG_VALUE_BYTES,
+            concurrency: DEFAULT_CONCURRENCY,
+            io_mode: default_sizing_io_mode(),
+            l1_memory_percent: None,
+        }
+    }
+
+    /// Sets the expected average key size in bytes (at most 4 KiB).
+    pub const fn avg_key_bytes(mut self, bytes: usize) -> Self {
+        self.avg_key_bytes = bytes;
+        self
+    }
+
+    /// Sets the expected average value size in bytes.
+    pub const fn avg_value_bytes(mut self, bytes: usize) -> Self {
+        self.avg_value_bytes = bytes;
+        self
+    }
+
+    /// Sets the expected peak concurrent L2 operations.
+    pub const fn concurrency(mut self, concurrency: usize) -> Self {
+        self.concurrency = concurrency;
+        self
+    }
+
+    /// Selects buffered or direct record I/O.
+    pub const fn io_mode(mut self, io_mode: IoMode) -> Self {
+        self.io_mode = io_mode;
+        self
+    }
+
+    /// Disables the in-memory L1 tier (`l1_capacity_bytes = 0`) for a pure L2
+    /// NVMe block cache backed by lock-free volatile MemTables for unflushed
+    /// reads.
+    pub const fn without_l1(mut self) -> Self {
+        self.l1_memory_percent = Some(0);
+        self
+    }
+
+    /// Sets the target percentage of [`Self::memory_budget_bytes`] reserved for
+    /// L1 retained bytes (`0..=80`).
+    pub const fn l1_memory_percent(mut self, percent: u8) -> Self {
+        self.l1_memory_percent = Some(percent);
+        self
+    }
+}
+
+const fn default_sizing_io_mode() -> IoMode {
+    if cfg!(target_os = "linux") {
+        IoMode::Direct
+    } else {
+        IoMode::Buffered
+    }
+}
+
+impl CacheConfig {
+    /// Computes a validated configuration purely from explicit disk, memory,
+    /// and workload inputs without inspecting host hardware or opening files.
+    ///
+    /// Every returned configuration satisfies both:
+    /// - `config.storage().peak_disk_bytes() <= sizing.disk_budget_bytes`
+    /// - `config.minimum_memory_bytes() <= config.runtime().managed_memory_limit_bytes <=
+    ///   sizing.memory_budget_bytes`
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorOperation::BuildConfig`] with
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) when the inputs are invalid
+    /// or the budgets fall below the physical minimum, or
+    /// [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported) when [`IoMode::Direct`] is
+    /// requested on a non-Linux platform.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), cache2::Error> {
+    /// use cache2::Cache;
+    /// use cache2::CacheConfig;
+    /// use cache2::SizingOptions;
+    ///
+    /// let sizing = SizingOptions::new(500 * 1024 * 1024 * 1024, 1024 * 1024 * 1024)
+    ///     .avg_value_bytes(64 * 1024)
+    ///     .concurrency(16);
+    /// let config = CacheConfig::plan(sizing)?;
+    /// let cache = Cache::open("cache.data", config).await?;
+    /// # cache.close_fast().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn plan(sizing: SizingOptions) -> Result<Self, Error> {
+        plan_inner(sizing).map_err(|error| from_io(ErrorOperation::BuildConfig, error))
+    }
+}
+
+fn plan_inner(sizing: SizingOptions) -> io::Result<CacheConfig> {
+    if sizing.disk_budget_bytes == 0 {
+        return Err(invalid_config("disk budget must be non-zero"));
+    }
+    if sizing.memory_budget_bytes == 0 {
+        return Err(invalid_config("memory budget must be non-zero"));
+    }
+    if sizing.concurrency == 0 {
+        return Err(invalid_config("concurrency must be non-zero"));
+    }
+    if let Some(percent) = sizing.l1_memory_percent
+        && percent > MAX_L1_MEMORY_PERCENT
+    {
+        return Err(invalid_config("L1 memory percent must be in 0..=80"));
+    }
+    if sizing.io_mode == IoMode::Direct && cfg!(not(target_os = "linux")) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "direct I/O is unavailable on this platform",
+        ));
+    }
+
+    let (record_bytes, data_stride) =
+        format_v2_record_stride(sizing.avg_key_bytes, sizing.avg_value_bytes)?;
+    if record_bytes > MAX_PACKED_REGION_SIZE {
+        return Err(invalid_config(
+            "average encoded record exceeds the 32 MiB maximum Region size",
+        ));
+    }
+
+    let min_region_size = if data_stride.saturating_mul(2) <= MAX_PACKED_REGION_SIZE {
+        data_stride.saturating_mul(2)
+    } else {
+        record_bytes
+    };
+
+    let tight = sizing.memory_budget_bytes <= TIGHT_MEMORY_THRESHOLD_BYTES;
+    let smallest_fitting_region = REGION_SIZE_LADDER
+        .into_iter()
+        .rev()
+        .find(|&size| size >= min_region_size)
+        .unwrap_or(MAX_PACKED_REGION_SIZE);
+    let max_preferred_region =
+        ((sizing.memory_budget_bytes as u64) / 8).max(smallest_fitting_region);
+    let preferred_headroom = if tight {
+        (4 * MIB).min(sizing.memory_budget_bytes / 8)
+    } else {
+        0
+    };
+
+    // Pass 1: full Format v2 index density with balanced Region size and preferred headroom.
+    if let Some(config) = search_candidates(
+        sizing,
+        record_bytes,
+        data_stride,
+        min_region_size,
+        max_preferred_region,
+        tight,
+        preferred_headroom,
+        false,
+    ) {
+        return Ok(config);
+    }
+
+    // Pass 2: full Format v2 index density without Region cap or extra headroom floor.
+    if let Some(config) = search_candidates(
+        sizing,
+        record_bytes,
+        data_stride,
+        min_region_size,
+        MAX_PACKED_REGION_SIZE,
+        tight,
+        0,
+        false,
+    ) {
+        return Ok(config);
+    }
+
+    // Pass 3: step down to tight worker counts while keeping full index density.
+    if !tight
+        && let Some(config) = search_candidates(
+            sizing,
+            record_bytes,
+            data_stride,
+            min_region_size,
+            MAX_PACKED_REGION_SIZE,
+            true,
+            0,
+            false,
+        )
+    {
+        return Ok(config);
+    }
+
+    // Pass 4: cap index slots to the available memory budget when RAM/disk ratio is extreme.
+    if let Some(config) = search_candidates(
+        sizing,
+        record_bytes,
+        data_stride,
+        min_region_size,
+        max_preferred_region,
+        tight,
+        0,
+        true,
+    ) {
+        return Ok(config);
+    }
+    if !tight
+        && let Some(config) = search_candidates(
+            sizing,
+            record_bytes,
+            data_stride,
+            min_region_size,
+            MAX_PACKED_REGION_SIZE,
+            true,
+            0,
+            true,
+        )
+    {
+        return Ok(config);
+    }
+
+    Err(invalid_config(
+        "disk and memory budgets are below the minimum viable cache footprint",
+    ))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal pure search helper keeps pass bounds explicit"
+)]
+fn search_candidates(
+    sizing: SizingOptions,
+    record_bytes: u64,
+    data_stride: u64,
+    min_region_size: u64,
+    max_region_size: u64,
+    tight_topology: bool,
+    min_spare_bytes: usize,
+    allow_index_shrink: bool,
+) -> Option<CacheConfig> {
+    let (target_read, target_write, target_reclaim, shard_ladder, read_admission) =
+        if tight_topology {
+            (
+                2_usize,
+                1_usize,
+                1_usize,
+                shard_candidates(4),
+                ReadAdmission::Immediate,
+            )
+        } else {
+            let read_workers = sizing.concurrency.clamp(4, 32);
+            let write_workers = (sizing.concurrency / 4).clamp(2, 8);
+            let reclaim_workers = if sizing.disk_budget_bytes >= MULTI_RECLAIM_DISK_THRESHOLD_BYTES
+            {
+                2
+            } else {
+                1
+            };
+            let target_shards = (sizing.concurrency / 4).clamp(1, 8).max(reclaim_workers) as u32;
+            (
+                read_workers,
+                write_workers,
+                reclaim_workers,
+                shard_candidates(target_shards),
+                ReadAdmission::Wait {
+                    timeout: PLANNED_READ_WAIT_TIMEOUT,
+                    max_waiters: Some(PLANNED_READ_MAX_WAITERS),
+                },
+            )
+        };
+
+    for region_size in REGION_SIZE_LADDER {
+        if region_size < min_region_size || region_size > max_region_size {
+            continue;
+        }
+        let entries_per_region = estimate_region_entries(region_size, record_bytes, data_stride);
+        if entries_per_region == 0 {
+            continue;
+        }
+        for &append_shards in &shard_ladder {
+            if append_shards == 0 {
+                continue;
+            }
+            let posix = PosixIoOptions {
+                read_workers: target_read,
+                write_workers: target_write,
+                reclaim_workers: target_reclaim.min(append_shards as usize),
+            };
+            if let Some(config) = try_build_candidate(
+                sizing,
+                region_size,
+                entries_per_region,
+                data_stride,
+                append_shards,
+                posix,
+                read_admission,
+                tight_topology,
+                min_spare_bytes,
+                allow_index_shrink,
+            ) {
+                return Some(config);
+            }
+        }
+    }
+    None
+}
+
+const fn shard_candidates(target: u32) -> [u32; 4] {
+    let s1 = target;
+    let s2 = if target > 4 {
+        4
+    } else if target > 2 {
+        2
+    } else if target > 1 {
+        1
+    } else {
+        0
+    };
+    let s3 = if s2 > 2 {
+        2
+    } else if s2 > 1 {
+        1
+    } else {
+        0
+    };
+    let s4 = if s3 > 1 { 1 } else { 0 };
+    [s1, s2, s3, s4]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal pure sizing helper keeps candidate parameters explicit"
+)]
+fn try_build_candidate(
+    sizing: SizingOptions,
+    region_size: u64,
+    entries_per_region: u64,
+    data_stride: u64,
+    append_shards: u32,
+    posix: PosixIoOptions,
+    read_admission: ReadAdmission,
+    tight_topology: bool,
+    min_spare_bytes: usize,
+    allow_index_shrink: bool,
+) -> Option<CacheConfig> {
+    let min_regions = append_shards.checked_add(1)?.max(2);
+    let max_regions = u32::try_from(
+        (sizing.disk_budget_bytes / region_size).min(u64::from(MAX_PACKED_REGION_COUNT)),
+    )
+    .ok()?;
+    if max_regions < min_regions {
+        return None;
+    }
+
+    let write_flush_threshold_bytes =
+        ((region_size as usize) / 2).clamp(BUFFER_ALIGNMENT, MAX_WRITE_FLUSH_THRESHOLD_BYTES);
+    let base_runtime = RuntimeOptions {
+        io_engine: IoEngineOptions::Posix(posix),
+        io_mode: sizing.io_mode,
+        read_admission,
+        cache_policy: CachePolicy::LowLatency,
+        append_shards,
+        l1_capacity_bytes: 0,
+        l1_shards: 1,
+        managed_memory_limit_bytes: sizing.memory_budget_bytes,
+        write_flush_threshold_bytes,
+        ..RuntimeOptions::default()
+    };
+
+    let (storage, base_config) = if !allow_index_shrink {
+        let storage = max_storage_for_disk(
+            sizing.disk_budget_bytes,
+            region_size,
+            min_regions,
+            max_regions,
+            entries_per_region,
+            None,
+        )?;
+        let config = CacheConfig::new(storage.clone(), base_runtime.clone()).ok()?;
+        (storage, config)
+    } else {
+        let full_entries =
+            usize::try_from(u64::from(max_regions).saturating_mul(entries_per_region))
+                .unwrap_or(usize::MAX / 2)
+                .min(usize::MAX / 2);
+        let max_slots = full_entries.saturating_mul(2).max(MIN_INDEX_SLOTS);
+        fit_shrunk_index_for_budgets(
+            sizing.disk_budget_bytes,
+            region_size,
+            min_regions,
+            max_regions,
+            entries_per_region,
+            max_slots,
+            &base_runtime,
+        )?
+    };
+
+    let base_floor = base_config.minimum_memory_bytes();
+    let spare_memory = sizing.memory_budget_bytes.saturating_sub(base_floor);
+    if spare_memory < min_spare_bytes {
+        return None;
+    }
+
+    Some(attach_l1(
+        sizing,
+        storage,
+        base_runtime,
+        base_config,
+        region_size,
+        data_stride,
+        posix.read_workers,
+        tight_topology,
+    ))
+}
+
+fn max_storage_for_disk(
+    disk_budget_bytes: u64,
+    region_size: u64,
+    min_regions: u32,
+    max_regions: u32,
+    entries_per_region: u64,
+    slot_cap: Option<usize>,
+) -> Option<StorageLayout> {
+    let mut lo = min_regions;
+    let mut hi = max_regions;
+    let mut best: Option<StorageLayout> = None;
+
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let candidate = build_storage_for_regions(region_size, mid, entries_per_region, slot_cap);
+        match candidate {
+            Some(layout) if layout.peak_disk_bytes() <= disk_budget_bytes => {
+                best = Some(layout);
+                if mid == u32::MAX {
+                    break;
+                }
+                lo = mid + 1;
+            }
+            _ => {
+                if mid == 0 {
+                    break;
+                }
+                hi = mid - 1;
+            }
+        }
+    }
+    best
+}
+
+fn build_storage_for_regions(
+    region_size: u64,
+    region_count: u32,
+    entries_per_region: u64,
+    slot_cap: Option<usize>,
+) -> Option<StorageLayout> {
+    let capacity_bytes = region_size.checked_mul(u64::from(region_count))?;
+    let natural_entries = u64::from(region_count).checked_mul(entries_per_region)?;
+    let natural_slots = usize::try_from(natural_entries.checked_mul(2)?)
+        .ok()
+        .map(|slots| slots.max(MIN_INDEX_SLOTS));
+    let index_slots = match (natural_slots, slot_cap) {
+        (Some(natural), Some(cap)) => natural.min(cap).max(MIN_INDEX_SLOTS),
+        (Some(natural), None) => natural,
+        (None, Some(cap)) => cap.max(MIN_INDEX_SLOTS),
+        (None, None) => return None,
+    };
+    StorageLayout::new(capacity_bytes, region_size, index_slots).ok()
+}
+
+fn fit_shrunk_index_for_budgets(
+    disk_budget_bytes: u64,
+    region_size: u64,
+    min_regions: u32,
+    max_regions: u32,
+    entries_per_region: u64,
+    max_slots: usize,
+    base_runtime: &RuntimeOptions,
+) -> Option<(StorageLayout, CacheConfig)> {
+    // Verify the smallest index can fit both budgets before searching upward.
+    let min_storage = max_storage_for_disk(
+        disk_budget_bytes,
+        region_size,
+        min_regions,
+        max_regions,
+        entries_per_region,
+        Some(MIN_INDEX_SLOTS),
+    )?;
+    let min_config = CacheConfig::new(min_storage.clone(), base_runtime.clone()).ok()?;
+
+    let mut lo = MIN_INDEX_SLOTS;
+    let mut hi = max_slots.max(MIN_INDEX_SLOTS);
+    let mut best = (min_storage, min_config);
+
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        if let Some(storage) = max_storage_for_disk(
+            disk_budget_bytes,
+            region_size,
+            min_regions,
+            max_regions,
+            entries_per_region,
+            Some(mid),
+        ) && let Ok(config) = CacheConfig::new(storage.clone(), base_runtime.clone())
+        {
+            best = (storage, config);
+            if mid == usize::MAX {
+                break;
+            }
+            lo = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        }
+    }
+
+    Some(best)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal pure L1 sizing helper keeps budget inputs explicit"
+)]
+fn attach_l1(
+    sizing: SizingOptions,
+    storage: StorageLayout,
+    base_runtime: RuntimeOptions,
+    base_config: CacheConfig,
+    region_size: u64,
+    data_stride: u64,
+    read_workers: usize,
+    tight_topology: bool,
+) -> CacheConfig {
+    let spare_memory = sizing
+        .memory_budget_bytes
+        .saturating_sub(base_config.minimum_memory_bytes());
+    let expected_l1_entry_bytes = sizing
+        .avg_key_bytes
+        .saturating_add(sizing.avg_value_bytes)
+        .saturating_add(MEMORY_ENTRY_OVERHEAD_BYTES);
+
+    let per_read_buf = usize::try_from(data_stride)
+        .unwrap_or(usize::MAX)
+        .max(BUFFER_ALIGNMENT)
+        .next_multiple_of(BUFFER_ALIGNMENT);
+    let extra_read_headroom = read_workers
+        .saturating_mul(per_read_buf)
+        .saturating_sub(region_size as usize);
+    let dynamic_headroom = extra_read_headroom
+        .max(spare_memory / 5)
+        .min(spare_memory / 2);
+
+    let (target_l1, min_l1_floor) = match sizing.l1_memory_percent {
+        Some(0) => return base_config,
+        Some(percent) => {
+            let requested = (u128::from(sizing.memory_budget_bytes as u64) * u128::from(percent)
+                / 100) as usize;
+            let cap = spare_memory.saturating_sub(spare_memory / 16);
+            (requested.min(cap), expected_l1_entry_bytes)
+        }
+        None => {
+            if tight_topology || expected_l1_entry_bytes > HIGH_HIT_RATE_L1_ENTRY_LIMIT {
+                return base_config;
+            }
+            let min_admissible = expected_l1_entry_bytes.saturating_mul(MIN_AUTO_L1_ENTRIES);
+            let desired = (u128::from(sizing.memory_budget_bytes as u64)
+                * u128::from(DEFAULT_L1_MEMORY_PERCENT)
+                / 100) as usize;
+            let available = spare_memory.saturating_sub(dynamic_headroom);
+            (desired.min(available), min_admissible)
+        }
+    };
+
+    let mut l1_bytes = align_down(target_l1, BUFFER_ALIGNMENT);
+    if l1_bytes < min_l1_floor {
+        return base_config;
+    }
+
+    let need_high_hit_rate = sizing.avg_value_bytes >= DEFAULT_L1_ENTRY_LIMIT
+        || expected_l1_entry_bytes > DEFAULT_L1_ENTRY_LIMIT;
+
+    for _ in 0..8 {
+        if l1_bytes < min_l1_floor {
+            return base_config;
+        }
+        let l1_shards = choose_l1_shards(l1_bytes, expected_l1_entry_bytes, need_high_hit_rate);
+        let mut runtime = base_runtime.clone();
+        runtime.l1_capacity_bytes = l1_bytes;
+        runtime.l1_shards = l1_shards;
+        runtime.cache_policy = if need_high_hit_rate {
+            CachePolicy::HighHitRate
+        } else {
+            CachePolicy::LowLatency
+        };
+
+        if let Ok(config) = CacheConfig::new(storage.clone(), runtime) {
+            return config;
+        }
+        // Account for L1 slot/policy metadata by stepping down retained bytes.
+        let step = (l1_bytes / 10).max(BUFFER_ALIGNMENT);
+        l1_bytes = align_down(l1_bytes.saturating_sub(step), BUFFER_ALIGNMENT);
+    }
+
+    base_config
+}
+
+fn choose_l1_shards(
+    l1_bytes: usize,
+    expected_l1_entry_bytes: usize,
+    need_high_hit_rate: bool,
+) -> usize {
+    let desired = (l1_bytes / TARGET_L1_SHARD_BYTES).clamp(1, MAX_PLANNED_L1_SHARDS);
+    let max_by_entry = if need_high_hit_rate {
+        let entry_target =
+            expected_l1_entry_bytes.clamp(DEFAULT_L1_ENTRY_LIMIT, HIGH_HIT_RATE_L1_ENTRY_LIMIT);
+        let min_shard_bytes = entry_target.saturating_mul(16).max(1);
+        (l1_bytes / min_shard_bytes).max(1)
+    } else {
+        let min_shard_bytes = expected_l1_entry_bytes.max(BUFFER_ALIGNMENT);
+        (l1_bytes / min_shard_bytes).max(1)
+    };
+    prev_power_of_two(desired.min(max_by_entry).clamp(1, MAX_PLANNED_L1_SHARDS))
+}
+
+const fn align_down(value: usize, align: usize) -> usize {
+    (value / align) * align
+}
+
+const fn prev_power_of_two(value: usize) -> usize {
+    if value <= 1 {
+        1
+    } else {
+        1_usize << (usize::BITS - 1 - value.leading_zeros())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ErrorKind;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const GIB_USIZE: usize = 1024 * 1024 * 1024;
+
+    fn assert_invariants(sizing: SizingOptions, config: &CacheConfig) {
+        assert!(
+            config.storage().peak_disk_bytes() <= sizing.disk_budget_bytes,
+            "peak_disk_bytes {} exceeded disk_budget_bytes {}",
+            config.storage().peak_disk_bytes(),
+            sizing.disk_budget_bytes
+        );
+        assert!(
+            config.runtime().managed_memory_limit_bytes <= sizing.memory_budget_bytes,
+            "managed_memory_limit_bytes {} exceeded memory_budget_bytes {}",
+            config.runtime().managed_memory_limit_bytes,
+            sizing.memory_budget_bytes
+        );
+        assert!(
+            config.minimum_memory_bytes() <= config.runtime().managed_memory_limit_bytes,
+            "minimum_memory_bytes {} exceeded limit {}",
+            config.minimum_memory_bytes(),
+            config.runtime().managed_memory_limit_bytes
+        );
+        assert_eq!(config.runtime().io_mode, sizing.io_mode);
+    }
+
+    #[test]
+    fn tight_container_budgets_step_down_cleanly() {
+        for (disk, mem) in [
+            (512 * 1024 * 1024_u64, 32 * MIB),
+            (10 * GIB, 32 * MIB),
+            (2 * GIB, 64 * MIB),
+            (10 * GIB, 128 * MIB),
+        ] {
+            let sizing = SizingOptions::new(disk, mem).io_mode(IoMode::Buffered);
+            let config = CacheConfig::plan(sizing).unwrap();
+            assert_invariants(sizing, &config);
+            assert_eq!(config.runtime().l1_capacity_bytes, 0);
+            assert!(config.storage().region_size_bytes() <= 16 * 1024 * 1024);
+            assert!(config.runtime().append_shards <= 4);
+            assert_eq!(
+                config.runtime().io_engine,
+                IoEngineOptions::Posix(PosixIoOptions {
+                    read_workers: 2,
+                    write_workers: 1,
+                    reclaim_workers: 1,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn standard_and_multi_tb_matrix_satisfies_both_hard_bounds() {
+        let cases = [
+            (
+                "500GiB_16KiB_1GiB",
+                SizingOptions::new(500 * GIB, GIB_USIZE).avg_value_bytes(16 * 1024),
+            ),
+            (
+                "1TiB_64KiB_2GiB",
+                SizingOptions::new(TIB, 2 * GIB_USIZE).avg_value_bytes(64 * 1024),
+            ),
+            (
+                "4TiB_256KiB_4GiB_no_l1",
+                SizingOptions::new(4 * TIB, 4 * GIB_USIZE)
+                    .avg_value_bytes(256 * 1024)
+                    .without_l1(),
+            ),
+            (
+                "4TiB_256KiB_8GiB_with_l1",
+                SizingOptions::new(4 * TIB, 8 * GIB_USIZE).avg_value_bytes(256 * 1024),
+            ),
+            (
+                "4TiB_4MiB_4GiB",
+                SizingOptions::new(4 * TIB, 4 * GIB_USIZE).avg_value_bytes(4 * 1024 * 1024),
+            ),
+            (
+                "10TiB_64KiB_8GiB",
+                SizingOptions::new(10 * TIB, 8 * GIB_USIZE)
+                    .avg_value_bytes(64 * 1024)
+                    .concurrency(32),
+            ),
+            (
+                "10TiB_64KiB_2GiB_extreme_ratio",
+                SizingOptions::new(10 * TIB, 2 * GIB_USIZE).avg_value_bytes(64 * 1024),
+            ),
+        ];
+
+        for (name, sizing) in cases {
+            let sizing = sizing.io_mode(IoMode::Buffered);
+            let config = CacheConfig::plan(sizing)
+                .unwrap_or_else(|error| panic!("case {name} failed: {error}"));
+            assert_invariants(sizing, &config);
+            assert_eq!(config, CacheConfig::plan(sizing).unwrap(), "{name}");
+        }
+    }
+
+    #[test]
+    fn four_tb_256k_l1_and_without_l1_modes_behave_as_designed() {
+        let no_l1 = SizingOptions::new(4 * TIB, 4 * GIB_USIZE)
+            .avg_value_bytes(256 * 1024)
+            .io_mode(IoMode::Buffered)
+            .without_l1();
+        let cfg_no_l1 = CacheConfig::plan(no_l1).unwrap();
+        assert_invariants(no_l1, &cfg_no_l1);
+        assert_eq!(cfg_no_l1.runtime().l1_capacity_bytes, 0);
+        assert_eq!(
+            cfg_no_l1.runtime().io_engine,
+            IoEngineOptions::Posix(PosixIoOptions {
+                read_workers: 16,
+                write_workers: 4,
+                reclaim_workers: 2,
+            })
+        );
+        assert_eq!(
+            cfg_no_l1.runtime().read_admission,
+            ReadAdmission::Wait {
+                timeout: Duration::from_millis(2),
+                max_waiters: Some(16),
+            }
+        );
+
+        let with_l1 = SizingOptions::new(4 * TIB, 8 * GIB_USIZE)
+            .avg_value_bytes(256 * 1024)
+            .io_mode(IoMode::Buffered);
+        let cfg_with_l1 = CacheConfig::plan(with_l1).unwrap();
+        assert_invariants(with_l1, &cfg_with_l1);
+        assert!(cfg_with_l1.runtime().l1_capacity_bytes > 0);
+        assert_eq!(cfg_with_l1.runtime().cache_policy, CachePolicy::HighHitRate);
+        let shard_bytes = cfg_with_l1.runtime().l1_capacity_bytes / cfg_with_l1.runtime().l1_shards;
+        assert!(shard_bytes / 16 >= 256 * 1024 + 32 + MEMORY_ENTRY_OVERHEAD_BYTES);
+
+        // Oversized (> 1 MiB) average chunks automatically disable L1.
+        let huge_chunks = SizingOptions::new(4 * TIB, 8 * GIB_USIZE)
+            .avg_value_bytes(4 * 1024 * 1024)
+            .io_mode(IoMode::Buffered);
+        let cfg_huge = CacheConfig::plan(huge_chunks).unwrap();
+        assert_invariants(huge_chunks, &cfg_huge);
+        assert_eq!(cfg_huge.runtime().l1_capacity_bytes, 0);
+    }
+
+    #[test]
+    fn automatic_l1_disables_when_below_minimum_admissible_floor() {
+        // 512 KiB values need at least 16 * (512 KiB + 32 + 64) > 8 MiB of L1.
+        // With 256 MiB RAM and ~500 GiB/64KiB-equivalent or tight spare RAM,
+        // ensure an undersized L1 never allocates unusable memory.
+        let sizing = SizingOptions::new(200 * GIB, 200 * MIB)
+            .avg_value_bytes(512 * 1024)
+            .io_mode(IoMode::Buffered);
+        let config = CacheConfig::plan(sizing).unwrap();
+        assert_invariants(sizing, &config);
+        if config.runtime().l1_capacity_bytes > 0 {
+            let entry_bytes = 512 * 1024 + 32 + MEMORY_ENTRY_OVERHEAD_BYTES;
+            let shard_bytes = config.runtime().l1_capacity_bytes / config.runtime().l1_shards;
+            assert!(shard_bytes / 16 >= entry_bytes);
+        }
+    }
+
+    #[test]
+    fn budgets_below_physical_floor_return_invalid_input() {
+        let invalid_cases = [
+            SizingOptions::new(0, 64 * MIB),
+            SizingOptions::new(512 * 1024 * 1024, 0),
+            SizingOptions::new(512 * 1024 * 1024, 8 * MIB),
+            SizingOptions::new(512 * 1024 * 1024, 11 * MIB),
+            SizingOptions::new(1024 * 1024, 64 * MIB),
+            SizingOptions::new(512 * 1024 * 1024, 64 * MIB).concurrency(0),
+            SizingOptions::new(512 * 1024 * 1024, 64 * MIB).avg_key_bytes(4097),
+            SizingOptions::new(512 * 1024 * 1024, 64 * MIB).avg_value_bytes(32 * 1024 * 1024),
+            SizingOptions::new(512 * 1024 * 1024, 64 * MIB).l1_memory_percent(81),
+        ];
+        for sizing in invalid_cases {
+            let error = CacheConfig::plan(sizing.io_mode(IoMode::Buffered)).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{sizing:?}");
+            assert_eq!(error.operation(), ErrorOperation::BuildConfig, "{sizing:?}");
+        }
+    }
+}

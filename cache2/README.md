@@ -10,7 +10,7 @@ Add the cache and a Tokio runtime to your application:
 
 ```toml
 [dependencies]
-cache2 = "0.6"
+cache2 = "0.7"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 ```
 
@@ -55,9 +55,9 @@ async fn main() -> Result<(), Error> {
 - Keys and values are bytes. Keys may be at most 4 KiB, and each encoded key/value record must fit in one Region. Use keys that identify the version of the source data when freshness matters.
 - Misses, eviction, L1 bypass, and overload are normal cache outcomes. Keep the authoritative path available and bound retries. See [Error handling](ERRORS.md) for the complete policy.
 - When the source is expensive, try [`RuntimeOptions::high_hit_rate()`](CONFIGURATION.md#hit-rate-oriented). It enables extra bounded work and a short L2 queue. Handle explicit overload and measure end-to-end latency.
-- Successful `put` and `put_l2` calls admit work into bounded memory. `drain` waits for accepted Region writes and L2 publication; it does not publish a restart image.
+- Successful `put` (including with `l1_capacity_bytes = 0`) and `put_l2` calls write into the shard's active/flushing volatile MemTables and become immediately readable lock-free with zero disk I/O (reported as `CacheTier::L2` and `l2_hits`). `drain` is a storage-flush and L2 index-publication barrier rather than a read-visibility prerequisite, and does not publish a restart image.
 - `close_warm` publishes a clean recovery image. `close_fast`, drop, and an unclean exit make the next open a cold start. Prefer explicit async close because drop can block. See [Operating a cache](OPERATIONS.md#shutdown-and-restart).
-- Configuration construction performs no file access and needs no runtime. Inspect `StorageLayout::peak_disk_bytes()` and `CacheConfig::minimum_memory_bytes()` before opening, then leave memory headroom for concurrent reads and retained values. See [Configuration](CONFIGURATION.md).
+- Configuration construction performs no file access and needs no runtime. Use `CacheConfig::plan(SizingOptions)` for deterministic sizing from explicit disk and memory budgets, or inspect `StorageLayout::peak_disk_bytes()` and `CacheConfig::minimum_memory_bytes()` before opening and leave memory headroom for concurrent reads and retained values. See [Configuration](CONFIGURATION.md).
 
 ## Platform support
 

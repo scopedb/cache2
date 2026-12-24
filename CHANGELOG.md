@@ -12,14 +12,22 @@
 
 ### New features
 
+- Add pure deterministic `CacheConfig::plan(SizingOptions)` sizing from explicit disk and managed-memory budgets without host probing, enforcing both `StorageLayout::peak_disk_bytes()` and `RuntimeOptions::managed_memory_limit_bytes`, supporting tight container step-down, multi-TB NVMe defaults, and `SizingOptions::without_l1()` pure NVMe block-cache mode.
+- Add `StorageOptions::with_entry_size(capacity_bytes, avg_key_bytes, avg_value_bytes)` and use exact Format v2 physical record density (including 4 KiB page alignment at `>= 64 KiB`, 16-byte footer entries, 64-byte footer trailers, and single-record footerless Regions) when `StorageOptions::expected_entries` is `None`.
 - Use `RuntimeOptions::high_hit_rate()` to trade additional cache work and a short L2 admission wait for fewer source reads. Set `RuntimeOptions::cache_policy` to `CachePolicy::HighHitRate` independently to keep immediate admission.
-- Unflushed `put` and `put_l2` entries are immediately readable via lock-free per-shard volatile MemTable lookups, and `delete` appends volatile tombstones so reads stay linearizable across active, flushing, and indexed states.
+- Unflushed `put` (including with `l1_capacity_bytes = 0`) and `put_l2` entries are immediately readable lock-free via active and flushing per-shard volatile MemTables with zero disk I/O (counted as `CacheTier::L2` / `l2_hits`), and `delete` appends volatile tombstones so reads stay linearizable across active, flushing, and indexed states; `drain()` is now a storage-flush and L2 index-publication barrier rather than a read-visibility prerequisite.
+
+### Improvements
+
+- Guard hot-record reinsertion under the canonical append shard gate so reclaim never resurrects a value superseded by a newer `put` or `delete`, backed by mechanized Lean 4 protocol proofs and trace verification (`Cache2Protocol`).
 
 ### Performance improvements
 
 - Replace full-Region sequential reclaim scans with checksummed Region footers (`CRFTR`) so reclaiming cold sealed Regions performs a single footer read and zero payload disk reads, reading only sorted, gap-coalesced point spans for hot records eligible for reinsertion.
 - Shrink fixed per-reclaimer buffers from `region_size` (up to 32 MiB) to `region_size.min(1 MiB)`, reserving transient managed buffers only for rare hot records exceeding 1 MiB.
 - Replace the fixed 4,096-record staging cap and 4 KiB per-flush record padding with two-ended MemTable layouts, eliminating artificial record caps and padding write amplification.
+- Skip full-Region zeroing on MemTable reset and scale per-shard volatile MemTable lookup buckets dynamically with Region size (`256..=65,536` buckets, `32 KiB` at 32 MiB Regions), cutting rotation CPU overhead and small-Region staging memory.
+- Align encoded records at or above `64 KiB` to `4 KiB` page boundaries and encode L2 size classes above `64 KiB` as exact `4 KiB` page multiples, eliminating cross-page `O_DIRECT` read amplification and capping worst-case over-read below `7%`.
 - Add a two-watermark proactive reclaim cushion that smoothly paces ahead reclaim from foreground write throughput outside slow-I/O tracking while keeping urgent reclaim unpaced and waking immediately on shutdown.
 
 ### Bug fixes
