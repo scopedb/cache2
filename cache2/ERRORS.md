@@ -101,7 +101,7 @@ async fn flush_cache(cache: Cache) -> std::io::Result<()> {
 
 `StorageOptions::build` reports `BuildStorage`; `CacheConfig::new` reports `BuildConfig`. Correct invalid options or an insufficient managed-memory limit before trying again. Successful results retain the checked layout and resource requirements, so inspecting their disk and memory bounds cannot fail.
 
-`Cache::open` and `Cache::open_with_handle` report `Open`. A valid configuration can still encounter a busy file, unavailable device support, an allocation failure, or an unavailable runtime. Handle these according to `ErrorKind` just like other lifecycle failures.
+`Cache::open` and `Cache::open_with_handle` report `Open`. A valid configuration can still encounter a busy file, an unrecognized non-C² non-empty data file (`InvalidInput`, rejected without truncating or modifying the file), unavailable device support, an allocation failure, or an unavailable runtime. Handle these according to `ErrorKind` just like other lifecycle failures.
 
 ## Transient background timeouts
 

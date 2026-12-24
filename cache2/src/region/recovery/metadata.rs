@@ -30,6 +30,7 @@ use crate::codec::get_u64;
 use crate::codec::put_u16;
 use crate::codec::put_u32;
 use crate::codec::put_u64;
+use crate::region::footer::is_valid_footer_len;
 use crate::region::index::packed::MAX_INDEX_PARTITIONS;
 use crate::region::index::packed::MAX_PACKED_REGION_COUNT;
 use crate::region::index::packed::MAX_PACKED_REGION_SIZE;
@@ -46,7 +47,7 @@ use crate::region::recovery::RecoveryImageHeader;
 const REGION_METADATA_PAGE_SIZE: usize = RECOVERY_PAGE_SIZE;
 const REGION_METADATA_PAGE_HEADER_SIZE: usize = 64;
 const REGION_METADATA_ROOT_SIZE: usize = 256;
-const REGION_METADATA_REGION_SIZE: usize = 21;
+const REGION_METADATA_REGION_SIZE: usize = 25;
 const REGION_METADATA_PARTITION_SIZE: usize = 16;
 const REGION_METADATA_REGIONS_PER_PAGE: usize =
     (REGION_METADATA_PAGE_SIZE - REGION_METADATA_PAGE_HEADER_SIZE) / REGION_METADATA_REGION_SIZE;
@@ -54,9 +55,13 @@ const REGION_METADATA_PARTITIONS_PER_PAGE: usize =
     (REGION_METADATA_PAGE_SIZE - REGION_METADATA_PAGE_HEADER_SIZE) / REGION_METADATA_PARTITION_SIZE;
 
 const PAGE_MAGIC: [u8; 8] = *b"CRRMD\0\0\0";
-const FORMAT_VERSION: u16 = 1;
+pub const FORMAT_VERSION: u16 = 2;
 const MIN_ENCODED_RECORD_SIZE: u64 = 64;
 const MAX_SHARDS: usize = 256;
+
+pub const fn is_legacy_metadata_version(version: u16) -> bool {
+    version >= 1 && version < FORMAT_VERSION
+}
 
 const PAGE_VERSION_OFFSET: usize = 8;
 const PAGE_HEADER_SIZE_OFFSET: usize = 10;
@@ -105,6 +110,7 @@ const REGION_DURABLE_USED_OFFSET: usize = 8;
 const REGION_RECORD_COUNT_OFFSET: usize = 12;
 const REGION_QUEUE_ORDINAL_OFFSET: usize = 16;
 const REGION_STATE_OFFSET: usize = 20;
+const REGION_FOOTER_LEN_OFFSET: usize = 21;
 
 const PARTITION_ID_OFFSET: usize = 0;
 const PARTITION_PHYSICAL_VALUE_SLOTS_OFFSET: usize = 4;
@@ -112,7 +118,7 @@ const PARTITION_PHYSICAL_DELETED_SLOTS_OFFSET: usize = 8;
 const PARTITION_RESERVED_OFFSET: usize = 12;
 
 const _: () = assert!(REGION_METADATA_PAGE_SIZE == INDEX_IMAGE_PAGE_SIZE);
-const _: () = assert!(REGION_METADATA_REGIONS_PER_PAGE == 192);
+const _: () = assert!(REGION_METADATA_REGIONS_PER_PAGE == 161);
 const _: () = assert!(REGION_METADATA_PARTITIONS_PER_PAGE == 252);
 
 #[repr(u16)]
@@ -183,6 +189,10 @@ pub struct RegionMetadataRecord {
     pub created_seqno: u64,
     pub durable_used_offset: u64,
     pub physical_record_count: u64,
+    /// Total byte length of the sealed footer (`FooterEntry` array + 64-byte
+    /// `FooterTrailer`), or `0` for an empty Region or a single-record full
+    /// footerless Region.
+    pub footer_len: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -647,7 +657,11 @@ fn validate_regions(
     let mut active_seen = zeroed_bytes(root.active_region_count as usize)?;
     let mut sealed_seen = zeroed_bytes(root.sealed_region_count as usize)?;
     for region in regions.iter().copied() {
-        if region.durable_used_offset > root.region_size || region.durable_used_offset % 32 != 0 {
+        if region.durable_used_offset > root.region_size
+            || !region
+                .durable_used_offset
+                .is_multiple_of(RECOVERY_PAGE_SIZE as u64)
+        {
             return Err(RegionMetadataError::InvalidField("region_geometry"));
         }
         let (seen, state_count) = match region.state {
@@ -664,6 +678,7 @@ fn validate_regions(
             if region.created_seqno != 0
                 || region.durable_used_offset != 0
                 || region.physical_record_count != 0
+                || region.footer_len != 0
             {
                 return Err(RegionMetadataError::InvalidField("free_region"));
             }
@@ -672,10 +687,14 @@ fn validate_regions(
 
         let used_bytes = region.durable_used_offset;
         let empty = used_bytes == 0;
+        if !is_valid_footer_len(used_bytes, region.physical_record_count, region.footer_len) {
+            return Err(RegionMetadataError::InvalidField("region_footer_len"));
+        }
+        let data_budget = used_bytes.saturating_sub(u64::from(region.footer_len));
         if region.created_seqno == 0
             || region.created_seqno > root.max_seqno
             || empty != (region.physical_record_count == 0)
-            || !minimum_bytes_fit(region.physical_record_count, used_bytes)?
+            || !minimum_bytes_fit(region.physical_record_count, data_budget)?
         {
             return Err(RegionMetadataError::InvalidField("allocated_region"));
         }
@@ -1104,6 +1123,7 @@ fn encode_region(region: &RegionMetadataRecord, output: &mut [u8]) {
     put_u32(output, REGION_RECORD_COUNT_OFFSET, physical_record_count);
     put_u32(output, REGION_QUEUE_ORDINAL_OFFSET, region.queue_ordinal);
     output[REGION_STATE_OFFSET] = region.state as u8;
+    put_u32(output, REGION_FOOTER_LEN_OFFSET, region.footer_len);
 }
 
 fn decode_region(input: &[u8]) -> Result<RegionMetadataRecord, RegionMetadataError> {
@@ -1123,6 +1143,8 @@ fn decode_region(input: &[u8]) -> Result<RegionMetadataRecord, RegionMetadataErr
         physical_record_count: u64::from(
             get_u32(input, REGION_RECORD_COUNT_OFFSET).ok_or(RegionMetadataError::InvalidLength)?,
         ),
+        footer_len: get_u32(input, REGION_FOOTER_LEN_OFFSET)
+            .ok_or(RegionMetadataError::InvalidLength)?,
     })
 }
 
@@ -1242,20 +1264,23 @@ mod tests {
                     created_seqno: 1,
                     durable_used_offset: 0,
                     physical_record_count: 0,
+                    footer_len: 0,
                 },
                 RegionMetadataRecord {
                     state: RegionState::Sealed,
                     queue_ordinal: 0,
                     created_seqno: 2,
-                    durable_used_offset: 128,
+                    durable_used_offset: 4096,
                     physical_record_count: 2,
+                    footer_len: 96,
                 },
                 RegionMetadataRecord {
                     state: RegionState::Sealed,
                     queue_ordinal: 1,
                     created_seqno: 4,
-                    durable_used_offset: 64,
+                    durable_used_offset: 4096,
                     physical_record_count: 1,
+                    footer_len: 80,
                 },
                 RegionMetadataRecord {
                     state: RegionState::Free,
@@ -1263,6 +1288,7 @@ mod tests {
                     created_seqno: 0,
                     durable_used_offset: 0,
                     physical_record_count: 0,
+                    footer_len: 0,
                 },
             ]
             .into_boxed_slice(),
@@ -1356,7 +1382,7 @@ mod tests {
     fn complete_metadata_matches_committed_golden_bytes() {
         let expected = sample();
         let encoded = expected.encode().unwrap();
-        let golden = assert_golden(&encoded, include_str!("format_v1/region_metadata.golden"));
+        let golden = assert_golden(&encoded, include_str!("format_v2/region_metadata.golden"));
         assert_eq!(RegionMetadata::decode(&golden).unwrap(), expected);
     }
 

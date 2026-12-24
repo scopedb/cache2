@@ -73,8 +73,8 @@ The managed-memory floor is approximately:
 fixed index and heat metadata
 + L1 retained-byte capacity and fixed L1 metadata
 + runtime controls, queues, and 512 KiB cache-thread stacks
-+ 2 * Region size * append shards
-+ Region size * reclaim concurrency
++ (2 * (Region size + 32 KiB lookup buckets) + 4 KiB tail buffer) * append shards
++ min(Region size, 1 MiB) * reclaim concurrency
 + one Region-sized foreground-read allowance
 ```
 
@@ -94,7 +94,7 @@ The managed-memory limit is not an RSS limit. Allocator metadata, Tokio, the app
 | Increase read execution capacity  | Admits more L2 reads                                 | Adds queues and possible transient-buffer demand; POSIX also adds worker stacks, while io_uring ring count is independent                   |
 | Enable or lengthen read waiting   | Trades immediate misses for bounded wait             | Adds the configured wait capacity, can raise p99, and returns overload when queue, memory, or deadline is exhausted                         |
 | Increase write execution capacity | Adds write I/O concurrency                           | Adds queue pressure and device contention; POSIX also adds worker stacks and neither backend adds foreground staging space                  |
-| Increase reclaim concurrency      | Recycles more Regions concurrently                   | Adds one Region buffer and logical worker per request slot and can compete for device and append-staging capacity                           |
+| Increase reclaim concurrency      | Recycles more Regions concurrently                   | Adds one bounded reclaim buffer (`min(Region size, 1 MiB)`) and logical worker per request slot and can compete for device and append-staging capacity |
 | Enable Adaptive fill control      | Pauses new fills; paces flush                        | Ceilings are instance-wide; they do not change reads, deletes, or `CacheHealth` on pre-timeout pause                                        |
 | Increase L1 capacity              | Retains more reusable values                         | Reduces L2 demand but consumes retained bytes and fixed metadata from the same managed-memory limit                                         |
 | Increase L1 shards                | Reduces shard-local contention                       | Adds fixed metadata and controls; too many small shards reduce useful capacity efficiency                                                   |
@@ -116,7 +116,7 @@ Every encoded key/value record must fit in one Region. Region size also scales s
 | More opportunities to separate hot and cold records         | Coarser reclaim units and more hot/cold mixing                                     |
 | Smaller absolute reinsertion allowance per reclaimed Region | Larger absolute reinsertion allowance within the selected reclaim budget           |
 
-For `A` append shards and `R`-byte Regions, append staging alone is `2 * A * R`. Changing from 24 MiB to 32 MiB with four append shards, for example, adds 64 MiB of fixed staging. Each reclaim worker adds another `R`-byte scan buffer, and the memory budget keeps one additional `R`-byte read allowance.
+For `A` append shards and `R`-byte Regions, append staging uses `(2 * (R + 32 KiB) + 4 KiB) * A`. Changing from 24 MiB to 32 MiB with four append shards, for example, adds 64 MiB of fixed staging. Each reclaim worker adds one bounded `min(R, 1 MiB)` footer/hot-span buffer, and the memory budget keeps one additional `R`-byte read allowance.
 
 Choose the smallest Region that safely holds the largest cacheable record, then increase it only when fewer rotations or more burst absorption justifies the memory and reclaim granularity. The valid range is 4 KiB-aligned through 32 MiB.
 
@@ -222,11 +222,11 @@ Start write execution capacity near the append-shard count. Increase it only whe
 
 The flush threshold is per append shard, defaults to 4 MiB, is 4 KiB-aligned, and ranges from 4 KiB through 4 MiB. Smaller thresholds start writes sooner and reduce the final batch left for `drain`; larger thresholds reduce write-request overhead but can delay publication and capacity recovery. Compare accepted puts plus `drain` as well as continuous traffic when tuning it. Pressure, the bounded flush delay, rotation, and `drain` can flush below the threshold, so it is not a visibility deadline.
 
-`put` and `put_l2` intentionally do not wait for staging capacity. A larger Region or more appropriately placed shards can absorb more of a finite burst, but configuration does not turn immediate admission into an unbounded lossless queue. Applications that require higher acceptance must retry with their own deadline, bypass the cache, or split bursts with completion barriers. `put` attempts immediate L1 visibility; L2 visibility for both operations follows publication. `drain` waits for accepted Region writes and index publication.
+`put` and `put_l2` intentionally do not wait for staging capacity. A larger Region or more appropriately placed shards can absorb more of a finite burst, but configuration does not turn immediate admission into an unbounded lossless queue. Applications that require higher acceptance must retry with their own deadline, bypass the cache, or split bursts with completion barriers. Both `put` and `put_l2` become immediately readable via L1 or the lock-free per-shard volatile MemTable; `drain` writes pending active data and waits for L2 index publication.
 
 ### Reclaim concurrency
 
-Each admitted reclaim owns one Region-sized scan buffer and one logical worker. For POSIX, `reclaim_workers` also sets the blocking I/O worker count. For io_uring, the reclaim pool's `max_in_flight` sets logical reclaim concurrency, while `rings` independently sets driver count. Reclaim concurrency must be between one and the append-shard count.
+Each admitted reclaim owns one bounded `min(Region size, 1 MiB)` footer and hot-span buffer and one logical worker. For POSIX, `reclaim_workers` also sets the blocking I/O worker count. For io_uring, the reclaim pool's `max_in_flight` sets logical reclaim concurrency, while `rings` independently sets driver count. Reclaim concurrency must be between one and the append-shard count.
 
 Reclaim workers are a capacity-progress knob, not a direct hit-rate knob. Increase the count only when sealed Regions accumulate, Free Regions remain scarce, and one worker cannot recycle capacity at the write rate. More workers consume memory and device bandwidth. Hot-record reinsertion also stages through existing append shards, so aggressive reclaim can compete with foreground writes and with other reinserts.
 

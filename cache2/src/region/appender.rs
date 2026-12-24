@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! One owned-buffer Region span submission for the data path.
+//! One aligned Region write segment submission for the data path.
 //!
 //! A successful write completion advances only the written prefix. The
 //! disposable-cache protocol establishes durability once, when publishing a
@@ -30,23 +30,27 @@ use crate::io::engine::IoOperation;
 use crate::io::engine::submit_background_io;
 use crate::io::file::DIRECT_IO_ALIGNMENT;
 use crate::io::file::WritePoint;
-use crate::region::manager::RegionWriteSpan;
 use crate::region::recovery::DataGeometry;
 
 #[derive(Debug)]
 pub struct WriteSubmitError {
     pub error: io::Error,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "retains ownership of the unsubmitted write buffer for caller recovery or drop"
+        )
+    )]
     pub buffer: IoBuffer,
 }
 
 pub struct PendingWrite {
-    span: RegionWriteSpan,
     expected_len: usize,
     request: BoundedIoRequest,
 }
 
 pub struct WriteCompletion {
-    pub span: RegionWriteSpan,
     pub result: io::Result<()>,
     pub buffer: Option<IoBuffer>,
 }
@@ -58,7 +62,6 @@ impl PendingWrite {
             Err(timeout) => {
                 let (error, buffer) = timeout.into_buffer();
                 return WriteCompletion {
-                    span: self.span,
                     result: Err(error),
                     buffer,
                 };
@@ -86,47 +89,53 @@ impl PendingWrite {
             }
             Ok(())
         });
-        WriteCompletion {
-            span: self.span,
-            result,
-            buffer,
-        }
+        WriteCompletion { result, buffer }
     }
 }
 
-// The error returns the owned aligned buffer without another fallible
-// allocation; boxing it would violate that overload-path property.
-pub fn submit_write(
+/// Submits one 4 KiB-aligned write segment inside `region_id`.
+pub fn submit_write_segment(
     engine: &IoEngine,
     geometry: DataGeometry,
-    span: RegionWriteSpan,
+    region_id: u32,
+    start_offset: u64,
+    end_offset: u64,
     buffer: IoBuffer,
     attempt: &mut BackgroundIoAttempt<'_>,
 ) -> Result<PendingWrite, WriteSubmitError> {
-    submit_write_with_timeout(
+    submit_write_segment_with_timeout(
         engine,
         geometry,
-        span,
+        region_id,
+        start_offset,
+        end_offset,
         buffer,
         CACHE_IO_COMPLETION_TIMEOUT,
         attempt,
     )
 }
 
-fn submit_write_with_timeout(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal test/runtime submission shares explicit offset and timeout arguments"
+)]
+fn submit_write_segment_with_timeout(
     engine: &IoEngine,
     geometry: DataGeometry,
-    span: RegionWriteSpan,
+    region_id: u32,
+    start_offset: u64,
+    end_offset: u64,
     buffer: IoBuffer,
     timeout: Duration,
     attempt: &mut BackgroundIoAttempt<'_>,
 ) -> Result<PendingWrite, WriteSubmitError> {
-    let (expected_len, absolute) = match validate_span(geometry, span) {
-        Ok(validated) => validated,
-        Err(error) => {
-            return Err(WriteSubmitError { error, buffer });
-        }
-    };
+    let (expected_len, absolute) =
+        match validate_segment(geometry, region_id, start_offset, end_offset) {
+            Ok(validated) => validated,
+            Err(error) => {
+                return Err(WriteSubmitError { error, buffer });
+            }
+        };
     if buffer.len() != expected_len {
         return Err(WriteSubmitError {
             error: io::Error::new(
@@ -162,25 +171,28 @@ fn submit_write_with_timeout(
         }
     };
     Ok(PendingWrite {
-        span,
         expected_len,
         request,
     })
 }
 
-fn validate_span(geometry: DataGeometry, span: RegionWriteSpan) -> io::Result<(usize, u64)> {
+fn validate_segment(
+    geometry: DataGeometry,
+    region_id: u32,
+    start_offset: u64,
+    end_offset: u64,
+) -> io::Result<(usize, u64)> {
     if !geometry.is_valid()
-        || !span.start_offset.is_multiple_of(DIRECT_IO_ALIGNMENT as u64)
-        || !span.end_offset.is_multiple_of(DIRECT_IO_ALIGNMENT as u64)
-        || span.end_offset <= span.start_offset
-        || span.record_count == 0
+        || !start_offset.is_multiple_of(DIRECT_IO_ALIGNMENT as u64)
+        || !end_offset.is_multiple_of(DIRECT_IO_ALIGNMENT as u64)
+        || end_offset <= start_offset
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid Region write span",
         ));
     }
-    let length_u64 = span.end_offset - span.start_offset;
+    let length_u64 = end_offset - start_offset;
     let length = usize::try_from(length_u64).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -188,7 +200,7 @@ fn validate_span(geometry: DataGeometry, span: RegionWriteSpan) -> io::Result<(u
         )
     })?;
     let absolute = geometry
-        .span_offset(span.region_id, span.start_offset, length_u64)
+        .span_offset(region_id, start_offset, length_u64)
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -242,17 +254,6 @@ mod tests {
         }
     }
 
-    fn span() -> RegionWriteSpan {
-        RegionWriteSpan {
-            shard_id: 0,
-            region_id: 1,
-            start_offset: 0,
-            end_offset: 4096,
-            record_count: 3,
-            max_seqno: 21,
-        }
-    }
-
     #[test]
     fn late_span_completion_remains_valid_and_keeps_engine_usable() {
         let io = Arc::new(RecordingIo {
@@ -264,10 +265,12 @@ mod tests {
         lease.prepared_mut(4096).unwrap().fill(0x5a);
         let io_recovery = IoRecovery::new(Some(Duration::from_secs(5)));
         let mut attempt = BackgroundIoAttempt::new(&io_recovery, None);
-        let completion = submit_write_with_timeout(
+        let completion = submit_write_segment_with_timeout(
             &engine,
             geometry(),
-            span(),
+            1,
+            0,
+            4096,
             IoBuffer::for_write(lease, 4096).unwrap(),
             Duration::from_millis(20),
             &mut attempt,
@@ -277,7 +280,6 @@ mod tests {
         assert!(completion.result.is_ok());
         attempt.finish();
         assert!(!io_recovery.is_recovering());
-        assert_eq!(completion.span, span());
         assert_eq!(
             completion.buffer.unwrap().as_slice().unwrap(),
             &[0x5a; 4096]
@@ -297,11 +299,11 @@ mod tests {
         let buffer = IoBuffer::for_write(lease, 4096).unwrap();
         let io_recovery = IoRecovery::new(Some(Duration::ZERO));
         let mut attempt = BackgroundIoAttempt::new(&io_recovery, None);
-        let completion = submit_write(&engine, geometry(), span(), buffer, &mut attempt)
-            .unwrap()
-            .wait(&engine, &mut attempt);
+        let completion =
+            submit_write_segment(&engine, geometry(), 1, 0, 4096, buffer, &mut attempt)
+                .unwrap()
+                .wait(&engine, &mut attempt);
         assert!(completion.result.is_ok());
-        assert_eq!(completion.span, span());
         assert!(completion.buffer.is_some());
         drop(completion.buffer);
 
@@ -324,14 +326,14 @@ mod tests {
     fn invalid_span_returns_the_only_buffer_without_submitting_io() {
         let io = Arc::new(RecordingIo::default());
         let engine = IoEngine::for_test(io.clone(), 1).unwrap();
-        let mut invalid = span();
-        invalid.end_offset += 1;
         let buffer = IoBuffer::for_write(BufferLease::try_fixed(4096).unwrap(), 4096).unwrap();
         let original_buffer = buffer.as_slice().unwrap().as_ptr();
-        let error = match submit_write(
+        let error = match submit_write_segment(
             &engine,
             geometry(),
-            invalid,
+            1,
+            0,
+            4097,
             buffer,
             &mut BackgroundIoAttempt::new(&IoRecovery::new(Some(Duration::ZERO)), None),
         ) {

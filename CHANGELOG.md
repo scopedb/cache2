@@ -2,13 +2,25 @@
 
 ## Unreleased
 
+## v0.7.0
+
 ### Notable changes
 
+- On-disk control-plane, recovery-image, and Region-metadata formats advance to version 2 to record sealed Region footers. Opening an existing version 1 cache silently drops its stale recovery files, reformats to version 2, and starts cold (`StartupMode::Cold`).
+- Opening a non-empty, non-zero file that does not carry the C² data superblock magic now returns `ErrorKind::InvalidInput` (`ErrorOperation::Open`) without truncating or modifying the file.
 - L1 now defaults to SIEVE, which scans entries in insertion order and skips recently hit entries once. Set `RuntimeOptions::l1_eviction_policy` to `L1EvictionPolicy::Clock` to keep the previous policy.
 
 ### New features
 
 - Use `RuntimeOptions::high_hit_rate()` to trade additional cache work and a short L2 admission wait for fewer source reads. Set `RuntimeOptions::cache_policy` to `CachePolicy::HighHitRate` independently to keep immediate admission.
+- Unflushed `put` and `put_l2` entries are immediately readable via lock-free per-shard volatile MemTable lookups, and `delete` appends volatile tombstones so reads stay linearizable across active, flushing, and indexed states.
+
+### Performance improvements
+
+- Replace full-Region sequential reclaim scans with checksummed Region footers (`CRFTR`) so reclaiming cold sealed Regions performs a single footer read and zero payload disk reads, reading only sorted, gap-coalesced point spans for hot records eligible for reinsertion.
+- Shrink fixed per-reclaimer buffers from `region_size` (up to 32 MiB) to `region_size.min(1 MiB)`, reserving transient managed buffers only for rare hot records exceeding 1 MiB.
+- Replace the fixed 4,096-record staging cap and 4 KiB per-flush record padding with two-ended MemTable layouts, eliminating artificial record caps and padding write amplification.
+- Add a two-watermark proactive reclaim cushion that smoothly paces ahead reclaim from foreground write throughput outside slow-I/O tracking while keeping urgent reclaim unpaced and waking immediately on shutdown.
 
 ### Bug fixes
 

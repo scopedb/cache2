@@ -89,7 +89,8 @@ impl<F: FileSystem> CacheSession<F> {
         persistence.acquire_exclusive(config.runtime().io_mode)?;
 
         let opened = (|| {
-            let (mut regions, startup) = persistence.open_regions(index_slots, append_shards)?;
+            let (mut regions, restored_active, startup) =
+                persistence.open_regions(index_slots, append_shards)?;
             regions.set_cache_policy(config.runtime().cache_policy);
             persistence.publish_running()?;
             let runtime = CacheRuntime::start(
@@ -97,6 +98,7 @@ impl<F: FileSystem> CacheSession<F> {
                 persistence.data_superblock()?,
                 persistence.clone_data_handles()?,
                 config,
+                restored_active,
             )?;
             Ok((runtime, startup))
         })();
@@ -121,10 +123,27 @@ impl<F: FileSystem> CacheSession<F> {
         index_slots: usize,
         file_system: F,
     ) -> io::Result<Self> {
+        Self::for_test_with_file_system_and_options(
+            paths,
+            data,
+            index_slots,
+            RuntimeOptions::default(),
+            file_system,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn for_test_with_file_system_and_options(
+        paths: RegionPaths,
+        data: DataSuperblock,
+        index_slots: usize,
+        options: RuntimeOptions,
+        file_system: F,
+    ) -> io::Result<Self> {
         Self::open_with_file_system(
             paths,
             data,
-            cache_config(data.geometry, index_slots, RuntimeOptions::default()),
+            cache_config(data.geometry, index_slots, options),
             file_system,
         )
     }
@@ -158,7 +177,7 @@ impl<F: FileSystem> CacheSession<F> {
         };
         let regions = Arc::clone(runtime.regions());
         let result = (|| {
-            let stopped = runtime.shutdown();
+            let stopped = runtime.shutdown(warm);
             drop(runtime);
             match stopped {
                 Ok(ShutdownDisposition::Quiescent) => {}

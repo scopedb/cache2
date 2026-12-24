@@ -36,7 +36,7 @@ use crate::region::record::RECORD_FORMAT_VERSION;
 
 pub mod metadata;
 
-const RECOVERY_FORMAT_VERSION: u16 = 1;
+pub const RECOVERY_FORMAT_VERSION: u16 = 2;
 pub const RECOVERY_PAGE_SIZE: usize = 4 * 1024;
 pub const STATE_SLOT_COUNT: usize = 2;
 pub const STATE_FILE_SIZE: usize = STATE_SLOT_COUNT * RECOVERY_PAGE_SIZE;
@@ -45,10 +45,18 @@ pub const RECOVERY_IMAGE_INDEX_OFFSET: u64 = INDEX_IMAGE_PAGE_SIZE as u64;
 const RECOVERY_IMAGE_SLOTS_PER_PAGE: u64 = INDEX_IMAGE_SLOTS_PER_PAGE as u64;
 pub const KEY_HASH_ALGORITHM_XXH3_64: u32 = 1;
 
-const DATA_MAGIC: [u8; 8] = *b"CRDATA\0\0";
+pub const DATA_MAGIC: [u8; 8] = *b"CRDATA\0\0";
 const STATE_MAGIC: [u8; 8] = *b"CRSTATE\0";
 const IMAGE_MAGIC: [u8; 8] = *b"CRIMAGE\0";
 const PAGE_CRC_OFFSET: usize = RECOVERY_PAGE_SIZE - size_of::<u32>();
+
+pub const fn is_legacy_recovery_version(version: u16) -> bool {
+    version >= 1 && version < RECOVERY_FORMAT_VERSION
+}
+
+pub const fn is_legacy_image_version(version: u16) -> bool {
+    version >= 1 && version < IMAGE_FORMAT_VERSION
+}
 
 const _: () = assert!(RECOVERY_PAGE_SIZE == INDEX_IMAGE_PAGE_SIZE);
 
@@ -86,7 +94,7 @@ const STATE_IMAGE_FILE_LEN_OFFSET: usize = 112;
 
 const STATE_FLAG_HAS_IMAGE: u8 = 1;
 
-const IMAGE_FORMAT_VERSION: u16 = 1;
+const IMAGE_FORMAT_VERSION: u16 = 2;
 const IMAGE_HEADER_SIZE: u16 = 144;
 const IMAGE_VERSION_OFFSET: usize = 8;
 const IMAGE_HEADER_SIZE_OFFSET: usize = 10;
@@ -984,7 +992,7 @@ mod tests {
         let data = data_superblock();
         let data_golden = assert_golden(
             &data.encode().unwrap(),
-            include_str!("format_v1/data_superblock.golden"),
+            include_str!("format_v2/data_superblock.golden"),
         );
         assert_eq!(
             DataSuperblock::probe(&data_golden),
@@ -997,7 +1005,7 @@ mod tests {
         let clean = record(19, SessionState::Clean);
         let clean_golden = assert_golden(
             &clean.encode().unwrap(),
-            include_str!("format_v1/clean_state.golden"),
+            include_str!("format_v2/clean_state.golden"),
         );
         assert_eq!(StateRecord::decode(&clean_golden), Some(clean));
     }
@@ -1008,7 +1016,7 @@ mod tests {
         let header = image_header();
         let image_golden = assert_golden(
             &header.encode().unwrap(),
-            include_str!("format_v1/recovery_image_header.golden"),
+            include_str!("format_v2/recovery_image_header.golden"),
         );
         assert_eq!(
             RecoveryImageHeader::probe(&image_golden),

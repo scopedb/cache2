@@ -23,6 +23,7 @@ use std::collections::VecDeque;
 
 use crate::config::runtime::CachePolicy;
 use crate::io::file::DIRECT_IO_ALIGNMENT;
+use crate::region::footer::is_valid_footer_len;
 use crate::region::record::RECORD_ALIGNMENT;
 use crate::region::recovery::PersistentId;
 use crate::region::recovery::metadata::PartitionMetadataRecord;
@@ -59,9 +60,7 @@ pub enum RegionMutationError {
 }
 
 /// Exclusive tail reservation owned by one data shard until its encoded
-/// bytes have either entered staging or been cancelled. Device completion is
-/// deliberately represented by [`RegionWriteSpan`], not by this per-record
-/// receipt, so one shard can accumulate many records into a MiB-scale write.
+/// bytes have entered staging.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RegionAppendReservation {
     pub shard_id: usize,
@@ -72,38 +71,8 @@ pub struct RegionAppendReservation {
     pub seqno: u64,
 }
 
-impl RegionAppendReservation {
-    fn end_offset(self) -> Option<u64> {
-        u64::from(self.offset).checked_add(u64::from(self.record_bytes))
-    }
-}
-
-/// Exclusive tail padding for one non-empty open write span. The manager owns
-/// both offsets; staging may only extend its final record after validating this
-/// exact generation and span identity.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RegionPaddingReceipt {
-    pub shard_id: usize,
-    pub region_id: u32,
-    pub span_start_offset: u64,
-    pub unpadded_end_offset: u64,
-    pub padded_end_offset: u64,
-    pub record_count: u64,
-    pub max_seqno: u64,
-}
-
-impl RegionPaddingReceipt {
-    pub fn padding_bytes(self) -> Option<u32> {
-        self.padded_end_offset
-            .checked_sub(self.unpadded_end_offset)
-            .and_then(|padding| u32::try_from(padding).ok())
-    }
-}
-
-/// One ordered staging span. A shard has at most one submitted span while it
-/// continues filling the next resident staging chunk. Completion advances the
-/// written cursor only when this exact generation and start offset still own
-/// the shard. Durability is established once, by the CLEAN data sync.
+/// One ordered write span covering either a partial active flush (`seal == false`,
+/// `footer_len == 0`) or a Region-sealing flush (`seal == true`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RegionWriteSpan {
     pub shard_id: usize,
@@ -112,6 +81,8 @@ pub struct RegionWriteSpan {
     pub end_offset: u64,
     pub record_count: u64,
     pub max_seqno: u64,
+    pub footer_len: u32,
+    pub seal: bool,
 }
 
 /// Exact in-memory authority produced by one atomic Region rotation.
@@ -121,40 +92,29 @@ pub struct RegionRotationReceipt {
     pub activated_created_seqno: u64,
 }
 
-/// Exclusive ownership of one sealed Region while its records are scanned
-/// and conditionally removed from the index.
+/// Exclusive ownership of one sealed Region while its footer is read and cold
+/// entries are removed / hot entries selectively reinserted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RegionReclaimReceipt {
     pub region_id: u32,
     pub created_seqno: u64,
     pub used_offset: u64,
     pub physical_record_count: u64,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct OpenWriteSpan {
-    region_id: u32,
-    start_offset: u64,
-    end_offset: u64,
-    record_count: u64,
-    max_seqno: u64,
+    pub footer_len: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct AppendShardState {
-    tail: Option<RegionAppendReservation>,
-    open_span: Option<OpenWriteSpan>,
-    pending_padding: Option<RegionPaddingReceipt>,
     submitted_span: Option<RegionWriteSpan>,
+    /// Set when `seal_and_rotate` already installed a new Active Region while
+    /// the outgoing Region is still finishing its flush to storage.
+    flushing_outgoing_region: Option<u32>,
     rotation_requested: bool,
 }
 
 impl AppendShardState {
     const fn is_quiescent(self) -> bool {
-        self.tail.is_none()
-            && self.open_span.is_none()
-            && self.pending_padding.is_none()
-            && self.submitted_span.is_none()
+        self.submitted_span.is_none() && self.flushing_outgoing_region.is_none()
     }
 }
 
@@ -162,13 +122,21 @@ impl AppendShardState {
 pub struct RegionDesc {
     pub state: RegionState,
     pub created_seqno: u64,
-    /// Last byte covered by a successful write completion. A buffered or
-    /// io_uring CQE is not a durability barrier; CLEAN later syncs this prefix.
+    /// Last byte covered by a successful write completion.
     pub completed_used: u64,
-    /// Reservation cursor. A clean recovery has no outstanding writes, so it
-    /// starts exactly at `completed_used`.
+    /// Reservation cursor for active appends.
     reserved_used: u64,
     pub physical_record_count: u64,
+    /// Sealed footer byte length (`0` while active and unsealed, or for a
+    /// single-record footerless full Region).
+    pub footer_len: u32,
+}
+
+impl RegionDesc {
+    fn is_finalized(self, region_size: u64) -> bool {
+        self.footer_len != 0
+            || (self.completed_used == region_size && self.physical_record_count > 0)
+    }
 }
 
 #[derive(Debug)]
@@ -194,6 +162,18 @@ pub enum ReinsertBudget {
     Expanded,
 }
 
+const fn compute_ahead_watermark(total_regions: usize, active_shards: usize) -> usize {
+    let low = if active_shards == 0 { 1 } else { active_shards };
+    let extra = if total_regions <= 2 * low + 4 {
+        0
+    } else {
+        let scaled = total_regions / 64;
+        let cap = 4 * low;
+        if scaled < cap { scaled } else { cap }
+    };
+    low + extra
+}
+
 impl RegionManager {
     /// Consumes one complete CLEAN metadata image and reconstructs runtime
     /// authority without scanning the index or Region data records.
@@ -204,8 +184,6 @@ impl RegionManager {
             regions: encoded_regions,
             partitions,
         } = metadata;
-        // Partition topology and slot counters are owned by the live index.
-        // Do not retain the recovered copy as a second authority.
         drop(partitions);
 
         let region_count = usize::try_from(root.region_count)
@@ -219,12 +197,16 @@ impl RegionManager {
         let sealed_capacity = region_count
             .checked_sub(active_count)
             .ok_or(RegionMetadataError::ArithmeticOverflow)?;
+        let ahead_watermark = compute_ahead_watermark(region_count, active_count);
 
         let mut regions = try_vec(region_count)?;
         let mut active_regions = try_unassigned_vec(active_count)?;
         let mut append_states = try_vec(active_count)?;
         append_states.resize(active_count, AppendShardState::default());
-        let mut free_regions = try_unassigned_queue(free_count, free_count.max(active_count))?;
+        let mut free_regions = try_unassigned_queue(
+            free_count,
+            free_count.max(ahead_watermark).min(sealed_capacity),
+        )?;
         let mut sealed_regions = try_unassigned_queue(sealed_count, sealed_capacity)?;
         let reclaiming = try_vec(1)?;
 
@@ -237,6 +219,7 @@ impl RegionManager {
                 completed_used: encoded.durable_used_offset,
                 reserved_used: encoded.durable_used_offset,
                 physical_record_count: encoded.physical_record_count,
+                footer_len: encoded.footer_len,
             };
             install_recovered_queue_entry(
                 desc.state,
@@ -256,6 +239,14 @@ impl RegionManager {
             return Err(RegionMetadataError::InvalidField(
                 "region_queue_permutation",
             ));
+        }
+        // Any recovered Active Region that was finalized on disk (and is not
+        // later reopened into a MemTable) requires rotation before new writes.
+        for (shard_id, &region_id) in active_regions.iter().enumerate() {
+            let region = regions[region_id as usize];
+            if region.is_finalized(root.region_size) {
+                append_states[shard_id].rotation_requested = true;
+            }
         }
         let next_seqno = root
             .max_seqno
@@ -284,6 +275,35 @@ impl RegionManager {
         })
     }
 
+    /// Reopens a warm-closed Active Region for continued appending after its
+    /// footer entries and partial tail page have been loaded into its MemTable.
+    pub fn reopen_active_region(
+        &mut self,
+        shard_id: usize,
+        region_id: u32,
+        data_end: u64,
+    ) -> Result<(), RegionMutationError> {
+        let active = *self
+            .active_regions
+            .get(shard_id)
+            .ok_or(RegionMutationError::InvalidShard)?;
+        if active != region_id {
+            return Err(RegionMutationError::StaleReceipt);
+        }
+        let region = self
+            .regions
+            .get_mut(region_id as usize)
+            .ok_or(RegionMutationError::StaleReceipt)?;
+        if region.state != RegionState::Active || data_end > self.region_size {
+            return Err(RegionMutationError::StaleReceipt);
+        }
+        region.completed_used = data_end;
+        region.reserved_used = data_end;
+        region.footer_len = 0;
+        self.append_states[shard_id].rotation_requested = false;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub const fn region_size(&self) -> u64 {
         self.region_size
@@ -300,6 +320,49 @@ impl RegionManager {
 
     pub fn active_regions(&self) -> &[u32] {
         &self.active_regions
+    }
+
+    pub fn active_region_info(&self, shard_id: usize) -> Result<(u32, u64), RegionMutationError> {
+        let shard = self
+            .append_states
+            .get(shard_id)
+            .ok_or(RegionMutationError::InvalidShard)?;
+        let region_id = *self
+            .active_regions
+            .get(shard_id)
+            .ok_or(RegionMutationError::InvalidShard)?;
+        let region = self
+            .regions
+            .get(region_id as usize)
+            .ok_or(RegionMutationError::Invariant(
+                "active Region id is out of bounds",
+            ))?;
+        if shard.rotation_requested
+            || region.is_finalized(self.region_size)
+            || shard
+                .submitted_span
+                .is_some_and(|span| span.seal && span.region_id == region_id)
+        {
+            return Err(RegionMutationError::FlushBeforeRotation);
+        }
+        Ok((region_id, region.created_seqno))
+    }
+
+    pub fn low_watermark(&self) -> usize {
+        self.active_regions.len().max(1)
+    }
+
+    pub fn ahead_watermark(&self) -> usize {
+        compute_ahead_watermark(self.regions.len(), self.active_regions.len())
+    }
+
+    /// Returns true when free + reclaiming capacity is at or below the urgent
+    /// low watermark and reclaim must proceed with 0 ms pacing sleep.
+    pub fn is_reclaim_urgent(&self) -> bool {
+        self.free_regions
+            .len()
+            .saturating_add(self.reclaiming.len())
+            <= self.low_watermark()
     }
 
     pub fn region_snapshot(&self) -> Result<RegionSnapshot, RegionMetadataError> {
@@ -362,7 +425,7 @@ impl RegionManager {
                 .free_regions
                 .len()
                 .saturating_add(self.reclaiming.len())
-                < self.active_regions.len().max(1)
+                < self.ahead_watermark()
     }
 
     /// Expands hot rewrites only when at least two spare Regions and half
@@ -386,44 +449,14 @@ impl RegionManager {
             .ok_or(RegionMutationError::InvalidShard)
     }
 
-    /// Retains rotation pressure for an append rejected by staging preflight.
-    /// A record-count limit may require only a flush, so request rotation only
-    /// when the next record cannot fit after the required aligned flush. No
-    /// position or sequence number is reserved.
-    pub fn request_rotation_for_append(
-        &mut self,
-        shard_id: usize,
-        record_bytes: u32,
-    ) -> Result<bool, RegionMutationError> {
-        let region_id = *self
-            .active_regions
-            .get(shard_id)
+    /// Marks the shard's Active Region as requiring a seal and rotation.
+    pub fn request_rotation(&mut self, shard_id: usize) -> Result<(), RegionMutationError> {
+        let shard = self
+            .append_states
+            .get_mut(shard_id)
             .ok_or(RegionMutationError::InvalidShard)?;
-        let region = self
-            .regions
-            .get(region_id as usize)
-            .ok_or(RegionMutationError::Invariant(
-                "active Region id is out of bounds",
-            ))?;
-        if region.state != RegionState::Active {
-            return Err(RegionMutationError::Invariant(
-                "data shard does not own an Active Region",
-            ));
-        }
-        let padding = region.reserved_used.wrapping_neg() & (DIRECT_IO_ALIGNMENT as u64 - 1);
-        let end = region
-            .reserved_used
-            .checked_add(padding)
-            .and_then(|end| end.checked_add(u64::from(record_bytes)))
-            .ok_or(RegionMutationError::ArithmeticOverflow)?;
-        let needs_rotation = end > self.region_size;
-        if needs_rotation {
-            self.append_states
-                .get_mut(shard_id)
-                .ok_or(RegionMutationError::InvalidShard)?
-                .rotation_requested = true;
-        }
-        Ok(needs_rotation)
+        shard.rotation_requested = true;
+        Ok(())
     }
 
     /// Allocates one process-local ordering version. Sequence exhaustion is a
@@ -438,9 +471,7 @@ impl RegionManager {
         Ok(allocated)
     }
 
-    /// Reserves the aligned tail of one shard's Active Region. Only the bytes
-    /// needed to encode this record are exclusive; once staged, the shard may
-    /// reserve the next record without waiting for device completion.
+    /// Reserves the aligned tail of one shard's Active Region.
     pub fn reserve_append(
         &mut self,
         shard_id: usize,
@@ -453,8 +484,8 @@ impl RegionManager {
             .append_states
             .get(shard_id)
             .ok_or(RegionMutationError::InvalidShard)?;
-        if shard.tail.is_some() || shard.pending_padding.is_some() {
-            return Err(RegionMutationError::WouldBlock);
+        if shard.rotation_requested {
+            return Err(RegionMutationError::FlushBeforeRotation);
         }
         let region_id = *self
             .active_regions
@@ -474,20 +505,21 @@ impl RegionManager {
                 "data shard does not own an Active Region",
             ));
         }
+        if region.is_finalized(self.region_size)
+            || shard
+                .submitted_span
+                .is_some_and(|span| span.seal && span.region_id == region_id)
+        {
+            self.append_states[shard_id].rotation_requested = true;
+            return Err(RegionMutationError::RegionFull);
+        }
         let end = region
             .reserved_used
             .checked_add(u64::from(record_bytes))
             .ok_or(RegionMutationError::ArithmeticOverflow)?;
         if end > self.region_size {
-            let error = if shard.open_span.is_some() || shard.submitted_span.is_some() {
-                RegionMutationError::FlushBeforeRotation
-            } else {
-                RegionMutationError::RegionFull
-            };
-            // Keep the capacity request through the final write so completion
-            // can rotate without requiring a second rejected foreground fill.
             self.append_states[shard_id].rotation_requested = true;
-            return Err(error);
+            return Err(RegionMutationError::FlushBeforeRotation);
         }
         let offset = u32::try_from(region.reserved_used)
             .map_err(|_| RegionMutationError::ArithmeticOverflow)?;
@@ -501,234 +533,179 @@ impl RegionManager {
             seqno,
         };
         self.regions[region_index].reserved_used = end;
-        self.append_states[shard_id].tail = Some(receipt);
         Ok(receipt)
     }
 
-    /// Commits one tail reservation to the manager's resident staging span.
-    ///
-    /// The production caller holds the shard mutation gate, commits here, and
-    /// then encodes the matching bytes before releasing that gate. Any encode
-    /// failure is terminal for the runtime, so no worker can seal manager
-    /// accounting without its exact staged bytes. This is not a write
-    /// completion and does not move `completed_used` or physical accounting.
-    pub fn stage_reservation(
+    /// Begins a partial (non-sealing) write span on `shard_id`.
+    pub fn begin_partial_span(
         &mut self,
-        receipt: RegionAppendReservation,
-    ) -> Result<(), RegionMutationError> {
+        shard_id: usize,
+        region_id: u32,
+        start_offset: u64,
+        end_offset: u64,
+        record_count: u64,
+        max_seqno: u64,
+    ) -> Result<RegionWriteSpan, RegionMutationError> {
         let shard = self
             .append_states
-            .get(receipt.shard_id)
+            .get(shard_id)
             .ok_or(RegionMutationError::InvalidShard)?;
-        if shard.tail != Some(receipt) {
+        if shard.submitted_span.is_some() {
+            return Err(RegionMutationError::WouldBlock);
+        }
+        let active_id = *self
+            .active_regions
+            .get(shard_id)
+            .ok_or(RegionMutationError::InvalidShard)?;
+        if active_id != region_id {
             return Err(RegionMutationError::StaleReceipt);
         }
-        let end = receipt
-            .end_offset()
+        let region = self
+            .regions
+            .get(region_id as usize)
+            .copied()
+            .ok_or(RegionMutationError::StaleReceipt)?;
+        if region.state != RegionState::Active
+            || region.completed_used != start_offset
+            || end_offset < start_offset
+            || end_offset > region.reserved_used
+        {
+            return Err(RegionMutationError::StaleReceipt);
+        }
+        let span = RegionWriteSpan {
+            shard_id,
+            region_id,
+            start_offset,
+            end_offset,
+            record_count,
+            max_seqno,
+            footer_len: 0,
+            seal: false,
+        };
+        self.append_states[shard_id].submitted_span = Some(span);
+        Ok(span)
+    }
+
+    /// Begins a Region-sealing write span (`FullSeal` or `WarmCloseSeal`).
+    ///
+    /// When `allow_double_buffer_rotate` is true and a Free Region is
+    /// available, immediately activates the Free Region for `shard_id` while
+    /// keeping the outgoing Region out of `sealed_regions` until
+    /// [`Self::complete_write_span`] finishes its write.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal seal span coordinates region metadata, footer length, and rotation mode"
+    )]
+    pub fn begin_seal_span(
+        &mut self,
+        shard_id: usize,
+        region_id: u32,
+        start_offset: u64,
+        end_offset: u64,
+        record_count: u64,
+        max_seqno: u64,
+        footer_len: u32,
+        allow_double_buffer_rotate: bool,
+    ) -> Result<(RegionWriteSpan, Option<RegionRotationReceipt>), RegionMutationError> {
+        let shard = self
+            .append_states
+            .get(shard_id)
+            .ok_or(RegionMutationError::InvalidShard)?;
+        if shard.submitted_span.is_some() || shard.flushing_outgoing_region.is_some() {
+            return Err(RegionMutationError::WouldBlock);
+        }
+        let active_id = *self
+            .active_regions
+            .get(shard_id)
+            .ok_or(RegionMutationError::InvalidShard)?;
+        if active_id != region_id {
+            return Err(RegionMutationError::StaleReceipt);
+        }
+        let region = self
+            .regions
+            .get(region_id as usize)
+            .copied()
+            .ok_or(RegionMutationError::StaleReceipt)?;
+        let total_live = region
+            .physical_record_count
+            .checked_add(record_count)
             .ok_or(RegionMutationError::ArithmeticOverflow)?;
-        let next_span = match shard.open_span {
-            Some(span)
-                if span.region_id == receipt.region_id
-                    && span.end_offset == u64::from(receipt.offset)
-                    && span.max_seqno < receipt.seqno =>
-            {
-                OpenWriteSpan {
-                    end_offset: end,
-                    record_count: span
-                        .record_count
-                        .checked_add(1)
-                        .ok_or(RegionMutationError::ArithmeticOverflow)?,
-                    max_seqno: span.max_seqno.max(receipt.seqno),
-                    ..span
-                }
-            }
-            None => OpenWriteSpan {
-                region_id: receipt.region_id,
-                start_offset: u64::from(receipt.offset),
-                end_offset: end,
-                record_count: 1,
-                max_seqno: receipt.seqno,
-            },
-            Some(_) => {
+        if region.state != RegionState::Active
+            || region.completed_used != start_offset
+            || end_offset < region.reserved_used
+            || end_offset > self.region_size
+            || (end_offset != 0 && !end_offset.is_multiple_of(DIRECT_IO_ALIGNMENT as u64))
+            || !is_valid_footer_len(end_offset, total_live, footer_len)
+        {
+            return Err(RegionMutationError::StaleReceipt);
+        }
+
+        let span = RegionWriteSpan {
+            shard_id,
+            region_id,
+            start_offset,
+            end_offset,
+            record_count,
+            max_seqno,
+            footer_len,
+            seal: true,
+        };
+        self.regions[region_id as usize].reserved_used = end_offset;
+        self.append_states[shard_id].submitted_span = Some(span);
+
+        if allow_double_buffer_rotate && let Some(&victim_id) = self.free_regions.front() {
+            let victim_index =
+                usize::try_from(victim_id).map_err(|_| RegionMutationError::ArithmeticOverflow)?;
+            let victim =
+                self.regions
+                    .get(victim_index)
+                    .copied()
+                    .ok_or(RegionMutationError::Invariant(
+                        "rotation victim id is out of bounds",
+                    ))?;
+            if victim.state != RegionState::Free || victim_id == region_id {
                 return Err(RegionMutationError::Invariant(
-                    "staged reservations are not contiguous",
+                    "rotation victim queue is inconsistent",
                 ));
             }
-        };
-        self.append_states[receipt.shard_id].open_span = Some(next_span);
-        self.append_states[receipt.shard_id].tail = None;
-        Ok(())
-    }
+            let created_seqno = self.allocate_seqno()?;
+            let removed = self.free_regions.pop_front();
+            debug_assert_eq!(removed, Some(victim_id));
 
-    /// Reserves the bytes needed to align the current span end for direct I/O.
-    /// No receipt is needed when the open span already ends on a 4 KiB
-    /// boundary. A non-zero receipt remains an exclusive shard fence until
-    /// [`Self::seal_write_span_with_padding`] consumes it.
-    pub fn reserve_write_padding(
-        &mut self,
-        shard_id: usize,
-    ) -> Result<Option<RegionPaddingReceipt>, RegionMutationError> {
-        let shard = self
-            .append_states
-            .get(shard_id)
-            .copied()
-            .ok_or(RegionMutationError::InvalidShard)?;
-        if shard.tail.is_some() || shard.pending_padding.is_some() || shard.submitted_span.is_some()
-        {
-            return Err(RegionMutationError::WouldBlock);
-        }
-        let open = shard.open_span.ok_or(RegionMutationError::Invariant(
-            "data shard has no staged records",
-        ))?;
-        if open.start_offset >= open.end_offset
-            || open.start_offset % DIRECT_IO_ALIGNMENT as u64 != 0
-            || open.end_offset % u64::from(RECORD_ALIGNMENT) != 0
-            || open.record_count == 0
-            || open.max_seqno == 0
-        {
-            return Err(RegionMutationError::Invariant(
-                "open write span identity is invalid",
-            ));
-        }
-        let region_index =
-            usize::try_from(open.region_id).map_err(|_| RegionMutationError::ArithmeticOverflow)?;
-        let region =
-            self.regions
-                .get(region_index)
-                .copied()
-                .ok_or(RegionMutationError::Invariant(
-                    "open write span Region is out of bounds",
-                ))?;
-        if self.active_regions.get(shard_id) != Some(&open.region_id)
-            || region.state != RegionState::Active
-            || open.max_seqno < region.created_seqno
-            || region.reserved_used != open.end_offset
-        {
-            return Err(RegionMutationError::Invariant(
-                "open write span lost its Region authority",
+            self.regions[region_id as usize].state = RegionState::Sealed;
+            self.regions[victim_index] = RegionDesc {
+                state: RegionState::Active,
+                created_seqno,
+                completed_used: 0,
+                reserved_used: 0,
+                physical_record_count: 0,
+                footer_len: 0,
+            };
+            self.active_regions[shard_id] = victim_id;
+            self.rotations = self.rotations.saturating_add(1);
+            self.append_states[shard_id].flushing_outgoing_region = Some(region_id);
+            self.append_states[shard_id].rotation_requested = false;
+            return Ok((
+                span,
+                Some(RegionRotationReceipt {
+                    activated_region_id: victim_id,
+                    activated_created_seqno: created_seqno,
+                }),
             ));
         }
 
-        let alignment = DIRECT_IO_ALIGNMENT as u64;
-        let padding = open.end_offset.wrapping_neg() & (alignment - 1);
-        if padding == 0 {
-            return Ok(None);
-        }
-        let padded_end_offset = open
-            .end_offset
-            .checked_add(padding)
-            .ok_or(RegionMutationError::ArithmeticOverflow)?;
-        if padding >= alignment
-            || !padding.is_multiple_of(u64::from(RECORD_ALIGNMENT))
-            || padded_end_offset % alignment != 0
-            || padded_end_offset > self.region_size
-        {
-            return Err(RegionMutationError::Invariant(
-                "write span padding is invalid",
-            ));
-        }
-        let receipt = RegionPaddingReceipt {
-            shard_id,
-            region_id: open.region_id,
-            span_start_offset: open.start_offset,
-            unpadded_end_offset: open.end_offset,
-            padded_end_offset,
-            record_count: open.record_count,
-            max_seqno: open.max_seqno,
-        };
-        self.regions[region_index].reserved_used = padded_end_offset;
-        self.append_states[shard_id].pending_padding = Some(receipt);
-        Ok(Some(receipt))
-    }
-
-    /// Seals the shard's accumulated resident records into one ordered device
-    /// span. A second span may be built concurrently in resident staging, but
-    /// only one submitted span per shard is admitted at a time.
-    pub fn seal_write_span(
-        &mut self,
-        shard_id: usize,
-    ) -> Result<RegionWriteSpan, RegionMutationError> {
-        let shard = self
-            .append_states
-            .get(shard_id)
-            .ok_or(RegionMutationError::InvalidShard)?;
-        if shard.tail.is_some() || shard.pending_padding.is_some() || shard.submitted_span.is_some()
-        {
-            return Err(RegionMutationError::WouldBlock);
-        }
-        let open = shard.open_span.ok_or(RegionMutationError::Invariant(
-            "data shard has no staged records",
-        ))?;
-        self.submit_open_span(shard_id, open.end_offset)
-    }
-
-    /// Atomically consumes one exact padding receipt and seals its open span.
-    /// Keeping the receipt pending until this call prevents another append from
-    /// entering between staging's padding update and manager publication.
-    pub fn seal_write_span_with_padding(
-        &mut self,
-        padding: RegionPaddingReceipt,
-    ) -> Result<RegionWriteSpan, RegionMutationError> {
-        let shard = self
-            .append_states
-            .get(padding.shard_id)
-            .copied()
-            .ok_or(RegionMutationError::InvalidShard)?;
-        if shard.tail.is_some()
-            || shard.submitted_span.is_some()
-            || shard.pending_padding != Some(padding)
-        {
-            return Err(RegionMutationError::StaleReceipt);
-        }
-        self.submit_open_span(padding.shard_id, padding.padded_end_offset)
-    }
-
-    fn submit_open_span(
-        &mut self,
-        shard_id: usize,
-        end_offset: u64,
-    ) -> Result<RegionWriteSpan, RegionMutationError> {
-        let shard = self
-            .append_states
-            .get(shard_id)
-            .copied()
-            .ok_or(RegionMutationError::InvalidShard)?;
-        let open = shard.open_span.ok_or(RegionMutationError::Invariant(
-            "data shard has no staged records",
-        ))?;
-        if open.start_offset % DIRECT_IO_ALIGNMENT as u64 != 0
-            || !end_offset.is_multiple_of(DIRECT_IO_ALIGNMENT as u64)
-            || end_offset <= open.start_offset
-        {
-            return Err(RegionMutationError::Invariant(
-                "submitted write span is not direct-I/O aligned",
-            ));
-        }
-        let receipt = RegionWriteSpan {
-            shard_id,
-            region_id: open.region_id,
-            start_offset: open.start_offset,
-            end_offset,
-            record_count: open.record_count,
-            max_seqno: open.max_seqno,
-        };
-        let shard = &mut self.append_states[shard_id];
-        shard.open_span = None;
-        shard.pending_padding = None;
-        shard.submitted_span = Some(receipt);
-        Ok(receipt)
+        Ok((span, None))
     }
 
     /// Advances the completed prefix for one exact, ordered device completion.
-    /// Duplicate, cancelled, wrong-generation, and late completions are
-    /// rejected without touching the current Region generation.
     pub fn complete_write_span(
         &mut self,
         receipt: RegionWriteSpan,
-    ) -> Result<(), RegionMutationError> {
+    ) -> Result<bool, RegionMutationError> {
         let shard = self
             .append_states
             .get(receipt.shard_id)
+            .copied()
             .ok_or(RegionMutationError::InvalidShard)?;
         if shard.submitted_span != Some(receipt) {
             return Err(RegionMutationError::StaleReceipt);
@@ -740,13 +717,14 @@ impl RegionManager {
             .get(region_index)
             .copied()
             .ok_or(RegionMutationError::StaleReceipt)?;
-        if self.active_regions.get(receipt.shard_id) != Some(&receipt.region_id)
-            || region.state != RegionState::Active
-            || receipt.max_seqno < region.created_seqno
+        let is_outgoing = shard.flushing_outgoing_region == Some(receipt.region_id);
+        let is_active = self.active_regions.get(receipt.shard_id) == Some(&receipt.region_id)
+            && region.state == RegionState::Active;
+        if (!is_outgoing && !is_active)
+            || (is_outgoing && region.state != RegionState::Sealed)
             || region.completed_used != receipt.start_offset
             || receipt.end_offset > region.reserved_used
-            || receipt.start_offset >= receipt.end_offset
-            || receipt.record_count == 0
+            || receipt.end_offset < receipt.start_offset
         {
             return Err(RegionMutationError::StaleReceipt);
         }
@@ -757,8 +735,28 @@ impl RegionManager {
         let region = &mut self.regions[region_index];
         region.completed_used = receipt.end_offset;
         region.physical_record_count = physical_record_count;
-        self.append_states[receipt.shard_id].submitted_span = None;
-        Ok(())
+        if receipt.seal {
+            region.reserved_used = receipt.end_offset;
+            region.footer_len = receipt.footer_len;
+        }
+        let shard_state = &mut self.append_states[receipt.shard_id];
+        shard_state.submitted_span = None;
+        if is_outgoing {
+            shard_state.flushing_outgoing_region = None;
+            if self
+                .free_regions
+                .len()
+                .saturating_add(self.sealed_regions.len())
+                >= self.queue_capacity
+            {
+                return Err(RegionMutationError::Invariant(
+                    "sealed Region queue exceeded its reserved capacity",
+                ));
+            }
+            self.sealed_regions.push_back(receipt.region_id);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     #[cfg(test)]
@@ -766,16 +764,11 @@ impl RegionManager {
         &mut self,
         shard_id: usize,
     ) -> Result<(), RegionMutationError> {
-        let shard = self
-            .append_states
-            .get_mut(shard_id)
-            .ok_or(RegionMutationError::InvalidShard)?;
-        shard.rotation_requested = true;
-        Ok(())
+        self.request_rotation(shard_id)
     }
 
-    /// Atomically rotates an empty shard from the Free FIFO and seals its
-    /// outgoing Active Region into the reclaim FIFO without performing I/O.
+    /// Atomically rotates a finalized or empty shard from the Free FIFO and
+    /// seals its outgoing Active Region into the reclaim FIFO.
     pub fn rotate_shard(
         &mut self,
         shard_id: usize,
@@ -785,10 +778,8 @@ impl RegionManager {
             .get(shard_id)
             .ok_or(RegionMutationError::InvalidShard)?;
         if !shard.rotation_requested
-            || shard.tail.is_some()
-            || shard.open_span.is_some()
-            || shard.pending_padding.is_some()
             || shard.submitted_span.is_some()
+            || shard.flushing_outgoing_region.is_some()
         {
             return Err(RegionMutationError::WouldBlock);
         }
@@ -806,6 +797,10 @@ impl RegionManager {
                 "active Region id is out of bounds",
             ))?;
         if old.state != RegionState::Active || old.reserved_used != old.completed_used {
+            return Err(RegionMutationError::WouldBlock);
+        }
+        // Any non-empty Active Region must have its footer finalized before entering Sealed FIFO.
+        if old.completed_used > 0 && !old.is_finalized(self.region_size) {
             return Err(RegionMutationError::WouldBlock);
         }
 
@@ -850,6 +845,7 @@ impl RegionManager {
             completed_used: 0,
             reserved_used: 0,
             physical_record_count: 0,
+            footer_len: 0,
         };
         self.active_regions[shard_id] = victim_region_id;
         self.sealed_regions.push_back(old_region_id);
@@ -861,9 +857,8 @@ impl RegionManager {
         })
     }
 
-    /// Removes the oldest sealed Region from the reusable queues while a
-    /// background owner scans it. Reclaim starts only when the clean reserve
-    /// has fallen below one Region per append shard.
+    /// Removes the oldest sealed Region from the reusable queues when free +
+    /// reclaiming capacity falls below `ahead_watermark`.
     pub fn begin_reclaim(&mut self) -> Result<Option<RegionReclaimReceipt>, RegionMutationError> {
         if !self.reclaim_needed() {
             return Ok(None);
@@ -893,6 +888,7 @@ impl RegionManager {
             created_seqno: region.created_seqno,
             used_offset: region.completed_used,
             physical_record_count: region.physical_record_count,
+            footer_len: region.footer_len,
         };
         debug_assert!(self.reclaiming.len() < self.reclaim_limit);
         debug_assert!(self.reclaiming.len() < self.reclaiming.capacity());
@@ -900,9 +896,7 @@ impl RegionManager {
         Ok(Some(receipt))
     }
 
-    /// Makes a scanned Region reusable. Index cleanup must complete before
-    /// this transition because an Active owner may overwrite the bytes as soon
-    /// as the Region enters the Free queue.
+    /// Makes a reclaimed Region reusable.
     pub fn finish_reclaim(
         &mut self,
         receipt: RegionReclaimReceipt,
@@ -922,6 +916,7 @@ impl RegionManager {
             || region.created_seqno != receipt.created_seqno
             || region.completed_used != receipt.used_offset
             || region.physical_record_count != receipt.physical_record_count
+            || region.footer_len != receipt.footer_len
         {
             return Err(RegionMutationError::StaleReceipt);
         }
@@ -941,6 +936,7 @@ impl RegionManager {
             completed_used: 0,
             reserved_used: 0,
             physical_record_count: 0,
+            footer_len: 0,
         };
         self.free_regions.push_back(receipt.region_id);
         self.reclaiming.swap_remove(reclaiming);
@@ -948,8 +944,7 @@ impl RegionManager {
     }
 
     /// Freezes the complete Region metadata table against the current
-    /// canonical index partition directory and physical counters supplied by the
-    /// index owner.
+    /// canonical index partition directory and physical counters.
     pub fn freeze_metadata(
         &self,
         partitions: Box<[PartitionMetadataRecord]>,
@@ -973,6 +968,7 @@ impl RegionManager {
                 created_seqno: region.created_seqno,
                 durable_used_offset: region.completed_used,
                 physical_record_count: region.physical_record_count,
+                footer_len: region.footer_len,
             });
         }
 
@@ -1197,12 +1193,12 @@ mod tests {
                 sealed_region_count: 2,
             },
             regions: vec![
-                region(RegionState::Active, 1, 2, 0),
-                region(RegionState::Free, 1, 0, 0),
-                region(RegionState::Sealed, 1, 7, 64),
-                region(RegionState::Active, 0, 1, 0),
-                region(RegionState::Sealed, 0, 4, 128),
-                region(RegionState::Free, 0, 0, 0),
+                region(RegionState::Active, 1, 2, 0, 0, 0),
+                region(RegionState::Free, 1, 0, 0, 0, 0),
+                region(RegionState::Sealed, 1, 7, 4096, 1, 80),
+                region(RegionState::Active, 0, 1, 0, 0, 0),
+                region(RegionState::Sealed, 0, 4, 4096, 2, 96),
+                region(RegionState::Free, 0, 0, 0, 0, 0),
             ]
             .into_boxed_slice(),
             partitions: shards.into_boxed_slice(),
@@ -1214,13 +1210,16 @@ mod tests {
         queue_ordinal: u32,
         created_seqno: u64,
         used_bytes: u64,
+        records: u64,
+        footer_len: u32,
     ) -> RegionMetadataRecord {
         RegionMetadataRecord {
             state,
             queue_ordinal,
             created_seqno,
             durable_used_offset: used_bytes,
-            physical_record_count: used_bytes / 64,
+            physical_record_count: records,
+            footer_len,
         }
     }
 
@@ -1276,6 +1275,93 @@ mod tests {
     }
 
     #[test]
+    fn ahead_watermark_scales_only_above_small_region_counts() {
+        assert_eq!(compute_ahead_watermark(6, 2), 2);
+        assert_eq!(compute_ahead_watermark(12, 4), 4);
+        assert_eq!(compute_ahead_watermark(128, 4), 6);
+        assert_eq!(compute_ahead_watermark(1024, 4), 20);
+        assert_eq!(compute_ahead_watermark(4096, 4), 20);
+    }
+
+    #[test]
+    fn partial_and_double_buffered_seal_spans_advance_state_cleanly() {
+        let metadata = sample();
+        let shards = metadata.partitions.clone();
+        let mut manager = RegionManager::from_metadata(metadata).unwrap();
+
+        let first = manager.reserve_append(0, 64).unwrap();
+        let second = manager.reserve_append(0, 128).unwrap();
+        assert_eq!(first.offset, 0);
+        assert_eq!(second.offset, 64);
+        let partial = manager
+            .begin_partial_span(0, first.region_id, 0, 192, 2, second.seqno)
+            .unwrap();
+        assert!(!manager.complete_write_span(partial).unwrap());
+        assert_eq!(manager.regions[3].completed_used, 192);
+        assert_eq!(manager.regions[3].physical_record_count, 2);
+
+        // Seal & double-buffer rotate while region 3 finishes flushing.
+        let (seal_span, rotation) = manager
+            .begin_seal_span(
+                0,
+                first.region_id,
+                192,
+                manager.region_size(),
+                0,
+                second.seqno,
+                96,
+                true,
+            )
+            .unwrap();
+        let rotation = rotation.expect("free region available for double-buffered rotate");
+        assert_eq!(rotation.activated_region_id, 5);
+        assert_eq!(manager.active_regions()[0], 5);
+        // Region 3 is NOT in sealed_regions yet while DMA is in flight.
+        assert!(!manager.sealed_regions().contains(&3));
+        assert!(manager.complete_write_span(seal_span).unwrap());
+        assert!(manager.sealed_regions().contains(&3));
+        assert_eq!(manager.regions[3].footer_len, 96);
+        manager.freeze_metadata(shards).unwrap();
+    }
+
+    #[test]
+    fn recovered_empty_free_queue_does_not_allocate_during_reclaim() {
+        let mut manager = RegionManager::from_metadata(sample_without_free_regions()).unwrap();
+        let free_capacity = manager.free_regions.capacity();
+        assert!(free_capacity >= manager.ahead_watermark());
+
+        let reclaim = manager.begin_reclaim().unwrap().unwrap();
+        manager.finish_reclaim(reclaim).unwrap();
+
+        assert_eq!(manager.free_regions.capacity(), free_capacity);
+        assert_eq!(manager.free_regions(), &[4]);
+    }
+
+    #[test]
+    fn configured_reclaim_workers_own_distinct_regions_and_finish_out_of_order() {
+        let metadata = sample_without_free_regions();
+        let partitions = metadata.partitions.clone();
+        let mut manager = RegionManager::from_metadata(metadata).unwrap();
+        assert_eq!(
+            manager.configure_reclaim_workers(0),
+            Err(RegionMetadataError::InvalidField("reclaim_workers"))
+        );
+        assert_eq!(
+            manager.configure_reclaim_workers(3),
+            Err(RegionMetadataError::InvalidField("reclaim_workers"))
+        );
+        manager.configure_reclaim_workers(2).unwrap();
+
+        let first = manager.begin_reclaim().unwrap().unwrap();
+        let second = manager.begin_reclaim().unwrap().unwrap();
+        assert_eq!((first.region_id, second.region_id), (4, 1));
+        assert_eq!(manager.begin_reclaim().unwrap(), None);
+        manager.finish_reclaim(second).unwrap();
+        manager.finish_reclaim(first).unwrap();
+        manager.freeze_metadata(partitions).unwrap();
+    }
+
+    #[test]
     fn invalid_metadata_is_rejected_before_install() {
         let mut invalid = sample();
         invalid.regions[1].queue_ordinal = 0;
@@ -1296,314 +1382,6 @@ mod tests {
             manager.freeze_metadata(shards).unwrap_err(),
             RegionMetadataError::InvalidField("partition")
         );
-    }
-
-    #[test]
-    fn tail_reservation_is_exclusive_until_staged_or_cancelled() {
-        let mut manager = RegionManager::from_metadata(sample()).unwrap();
-        assert_eq!(
-            manager.reserve_append(0, 0),
-            Err(RegionMutationError::InvalidRecordLength)
-        );
-        assert_eq!(
-            manager.reserve_append(0, RECORD_ALIGNMENT + 1),
-            Err(RegionMutationError::InvalidRecordLength)
-        );
-        assert_eq!(
-            manager.reserve_append(99, 64),
-            Err(RegionMutationError::InvalidShard)
-        );
-
-        let reservation = manager.reserve_append(0, 64).unwrap();
-        assert_eq!(
-            reservation,
-            RegionAppendReservation {
-                shard_id: 0,
-                region_id: 3,
-                region_created_seqno: 1,
-                offset: 0,
-                record_bytes: 64,
-                seqno: 8,
-            }
-        );
-        assert_eq!(
-            manager.reserve_append(0, 64),
-            Err(RegionMutationError::WouldBlock)
-        );
-        assert_eq!(manager.regions[3].completed_used, 0);
-        assert_eq!(manager.regions[3].reserved_used, 64);
-
-        let mut stale = reservation;
-        stale.seqno += 1;
-        assert_eq!(
-            manager.stage_reservation(stale),
-            Err(RegionMutationError::StaleReceipt)
-        );
-        manager.stage_reservation(reservation).unwrap();
-        assert_eq!(manager.next_seqno(), 9);
-    }
-
-    #[test]
-    fn many_records_share_ordered_spans_without_waiting_per_record() {
-        let metadata = sample();
-        let shards = metadata.partitions.clone();
-        let mut manager = RegionManager::from_metadata(metadata).unwrap();
-
-        let first = manager.reserve_append(0, 64).unwrap();
-        manager.stage_reservation(first).unwrap();
-        let second = manager.reserve_append(0, 128).unwrap();
-        manager.stage_reservation(second).unwrap();
-        let padding = manager.reserve_write_padding(0).unwrap().unwrap();
-        assert_eq!(padding.span_start_offset, 0);
-        assert_eq!(padding.unpadded_end_offset, 192);
-        assert_eq!(padding.padded_end_offset, 4096);
-        assert_eq!(padding.padding_bytes(), Some(3904));
-        assert_eq!(padding.record_count, 2);
-        assert_eq!(padding.max_seqno, second.seqno);
-        assert_eq!(manager.regions[3].reserved_used, 4096);
-        assert_eq!(
-            manager.reserve_append(0, 64),
-            Err(RegionMutationError::WouldBlock)
-        );
-        assert_eq!(
-            manager.seal_write_span(0),
-            Err(RegionMutationError::WouldBlock)
-        );
-        let mut stale_padding = padding;
-        stale_padding.max_seqno -= 1;
-        assert_eq!(
-            manager.seal_write_span_with_padding(stale_padding),
-            Err(RegionMutationError::StaleReceipt)
-        );
-        let submitted = manager.seal_write_span_with_padding(padding).unwrap();
-        assert_eq!(submitted.start_offset, 0);
-        assert_eq!(submitted.end_offset, 4096);
-        assert_eq!(submitted.record_count, 2);
-        assert_eq!(submitted.max_seqno, second.seqno);
-        assert_eq!(manager.regions[3].completed_used, 0);
-
-        // The next staging chunk is filled while the first span is in flight.
-        let third = manager.reserve_append(0, 64).unwrap();
-        assert_eq!(third.offset, 4096);
-        manager.stage_reservation(third).unwrap();
-        assert_eq!(
-            manager.seal_write_span(0),
-            Err(RegionMutationError::WouldBlock)
-        );
-        assert_eq!(
-            manager.freeze_metadata(shards.clone()),
-            Err(RegionMetadataError::InvalidField("live_region_authority"))
-        );
-
-        manager.complete_write_span(submitted).unwrap();
-        assert_eq!(manager.regions[3].completed_used, 4096);
-        assert_eq!(manager.regions[3].physical_record_count, 2);
-        assert_eq!(
-            manager.complete_write_span(submitted),
-            Err(RegionMutationError::StaleReceipt)
-        );
-
-        let next_padding = manager.reserve_write_padding(0).unwrap().unwrap();
-        assert_eq!(next_padding.padding_bytes(), Some(4032));
-        let next = manager.seal_write_span_with_padding(next_padding).unwrap();
-        assert_eq!(next.start_offset, 4096);
-        assert_eq!(next.end_offset, 8192);
-        assert_eq!(next.record_count, 1);
-        manager.complete_write_span(next).unwrap();
-        assert_eq!(manager.regions[3].completed_used, 8192);
-        assert_eq!(manager.regions[3].reserved_used, 8192);
-        assert_eq!(manager.regions[3].physical_record_count, 3);
-        manager.freeze_metadata(shards).unwrap();
-    }
-
-    #[test]
-    fn rotation_request_respects_every_flush_alignment_boundary() {
-        #[derive(Clone, Copy, Debug)]
-        enum PreviousSpan {
-            None,
-            Completed,
-            Submitted,
-        }
-
-        const REGION_BYTES: u64 = 16 * 1024;
-        let alignment = DIRECT_IO_ALIGNMENT as u32;
-        let unit = i64::from(RECORD_ALIGNMENT);
-        let mut checked = 0;
-        // Cover every possible record-aligned tail in one I/O block, both
-        // before and after an earlier flush, including an in-flight span.
-        for previous in [
-            PreviousSpan::None,
-            PreviousSpan::Completed,
-            PreviousSpan::Submitted,
-        ] {
-            for tail in (RECORD_ALIGNMENT..=alignment).step_by(RECORD_ALIGNMENT as usize) {
-                for delta in [-unit, 0, unit] {
-                    let mut metadata = sample();
-                    metadata.root.region_size = REGION_BYTES;
-                    let mut manager = RegionManager::from_metadata(metadata).unwrap();
-                    let active = manager.active_regions()[0];
-                    let mut submitted = None;
-                    if !matches!(previous, PreviousSpan::None) {
-                        let reservation = manager.reserve_append(0, alignment).unwrap();
-                        manager.stage_reservation(reservation).unwrap();
-                        let span = manager.seal_write_span(0).unwrap();
-                        if matches!(previous, PreviousSpan::Completed) {
-                            manager.complete_write_span(span).unwrap();
-                        } else {
-                            submitted = Some(span);
-                        }
-                    }
-                    let reservation = manager.reserve_append(0, tail).unwrap();
-                    manager.stage_reservation(reservation).unwrap();
-                    let used = manager.regions()[active as usize].reserved_used;
-                    let padded = used.div_ceil(u64::from(alignment)) * u64::from(alignment);
-                    let remaining = REGION_BYTES - padded;
-                    let next = u32::try_from(remaining.checked_add_signed(delta).unwrap()).unwrap();
-                    let sequence = manager.next_seqno();
-                    let completed = manager.regions()[active as usize].completed_used;
-                    let needs_rotation = delta > 0;
-                    // Repeated preflight failures retain intent without
-                    // consuming another position or logical sequence number.
-                    for _ in 0..2 {
-                        assert_eq!(
-                            manager.request_rotation_for_append(0, next).unwrap(),
-                            needs_rotation,
-                            "previous={previous:?}, tail={tail}, delta={delta}"
-                        );
-                        assert_eq!(manager.rotation_requested(0).unwrap(), needs_rotation);
-                        assert_eq!(manager.next_seqno(), sequence);
-                        assert_eq!(manager.regions()[active as usize].reserved_used, used);
-                        assert_eq!(manager.regions()[active as usize].completed_used, completed);
-                        assert_eq!(
-                            manager.rotate_shard(0),
-                            Err(RegionMutationError::WouldBlock)
-                        );
-                    }
-                    if let Some(submitted) = submitted {
-                        assert_eq!(
-                            manager.reserve_write_padding(0),
-                            Err(RegionMutationError::WouldBlock)
-                        );
-                        manager.complete_write_span(submitted).unwrap();
-                        assert_eq!(manager.regions()[active as usize].reserved_used, used);
-                        assert_eq!(manager.rotation_requested(0).unwrap(), needs_rotation);
-                    }
-                    // Compare the preflight decision with actual padding and
-                    // completion, using the absolute Region offset throughout.
-                    let span = match manager.reserve_write_padding(0).unwrap() {
-                        Some(padding) => {
-                            assert_eq!(padding.padding_bytes(), Some((padded - used) as u32));
-                            manager.seal_write_span_with_padding(padding).unwrap()
-                        }
-                        None => manager.seal_write_span(0).unwrap(),
-                    };
-                    assert_eq!(span.end_offset, padded);
-                    assert_eq!(
-                        manager.rotate_shard(0),
-                        Err(RegionMutationError::WouldBlock)
-                    );
-                    manager.complete_write_span(span).unwrap();
-                    assert_eq!(manager.regions()[active as usize].completed_used, padded);
-                    if needs_rotation {
-                        manager.rotate_shard(0).unwrap();
-                        assert!(!manager.rotation_requested(0).unwrap());
-                        assert_ne!(manager.active_regions()[0], active);
-                    }
-                    assert_eq!(
-                        manager.rotate_shard(0),
-                        Err(RegionMutationError::WouldBlock)
-                    );
-                    let next_reservation = manager.reserve_append(0, next).unwrap();
-                    assert_eq!(
-                        u64::from(next_reservation.offset),
-                        if needs_rotation { 0 } else { padded }
-                    );
-                    checked += 1;
-                }
-            }
-        }
-        assert_eq!(checked, 3 * (alignment / RECORD_ALIGNMENT) * 3);
-    }
-
-    #[test]
-    fn full_region_retains_rotation_request_until_its_final_write_completes() {
-        for submitted in [false, true] {
-            let mut manager = RegionManager::from_metadata(sample()).unwrap();
-            let active_region = manager.active_regions()[0] as usize;
-            let record_bytes =
-                u32::try_from(manager.region_size() - RECORD_ALIGNMENT as u64).unwrap();
-            let reservation = manager.reserve_append(0, record_bytes).unwrap();
-            manager.stage_reservation(reservation).unwrap();
-
-            if !submitted {
-                assert_eq!(
-                    manager.reserve_append(0, 64),
-                    Err(RegionMutationError::FlushBeforeRotation)
-                );
-                assert_eq!(
-                    manager.rotate_shard(0),
-                    Err(RegionMutationError::WouldBlock)
-                );
-            }
-            let padding = manager.reserve_write_padding(0).unwrap().unwrap();
-            assert_eq!(padding.padding_bytes(), Some(RECORD_ALIGNMENT));
-            let span = manager.seal_write_span_with_padding(padding).unwrap();
-            if submitted {
-                assert_eq!(
-                    manager.reserve_append(0, 64),
-                    Err(RegionMutationError::FlushBeforeRotation)
-                );
-            }
-            assert_eq!(
-                manager.rotate_shard(0),
-                Err(RegionMutationError::WouldBlock)
-            );
-            manager.complete_write_span(span).unwrap();
-            assert_eq!(
-                manager.regions()[active_region].completed_used,
-                manager.region_size()
-            );
-            // No new failed reservation is needed to make rotation eligible.
-            manager.rotate_shard(0).unwrap();
-            assert_ne!(manager.active_regions()[0] as usize, active_region);
-            assert_eq!(
-                manager.rotate_shard(0),
-                Err(RegionMutationError::WouldBlock),
-                "the retained request must rotate exactly once"
-            );
-        }
-    }
-
-    #[test]
-    fn rotation_prefers_free_and_seals_outgoing_region() {
-        let metadata = sample();
-        let shards = metadata.partitions.clone();
-        let mut manager = RegionManager::from_metadata(metadata).unwrap();
-
-        manager.request_rotation_for_test(0).unwrap();
-        let rotation = manager.rotate_shard(0).unwrap();
-        assert_eq!(
-            rotation,
-            RegionRotationReceipt {
-                activated_region_id: 5,
-                activated_created_seqno: 8,
-            }
-        );
-        assert_eq!(manager.active_regions(), &[5, 0]);
-        assert_eq!(
-            manager.free_regions().iter().copied().collect::<Vec<_>>(),
-            [1]
-        );
-        assert_eq!(
-            manager.sealed_regions().iter().copied().collect::<Vec<_>>(),
-            [4, 2, 3]
-        );
-        assert_eq!(
-            manager.rotate_shard(0),
-            Err(RegionMutationError::WouldBlock),
-            "a delayed duplicate wake must not rotate the new empty Region"
-        );
-        manager.freeze_metadata(shards).unwrap();
     }
 
     #[test]
@@ -1629,44 +1407,6 @@ mod tests {
         );
         let frozen = manager.freeze_metadata(shards).unwrap();
         assert_eq!(frozen.regions[4].physical_record_count, 0);
-    }
-
-    #[test]
-    fn configured_reclaim_workers_own_distinct_regions_and_finish_out_of_order() {
-        let metadata = sample_without_free_regions();
-        let partitions = metadata.partitions.clone();
-        let mut manager = RegionManager::from_metadata(metadata).unwrap();
-        assert_eq!(
-            manager.configure_reclaim_workers(0),
-            Err(RegionMetadataError::InvalidField("reclaim_workers"))
-        );
-        assert_eq!(
-            manager.configure_reclaim_workers(3),
-            Err(RegionMetadataError::InvalidField("reclaim_workers"))
-        );
-        manager.configure_reclaim_workers(2).unwrap();
-
-        let first = manager.begin_reclaim().unwrap().unwrap();
-        let second = manager.begin_reclaim().unwrap().unwrap();
-        assert_eq!((first.region_id, second.region_id), (4, 1));
-        assert_eq!(manager.begin_reclaim().unwrap(), None);
-        assert_eq!(
-            manager.region_snapshot().unwrap().reclaiming_region_count,
-            2
-        );
-
-        manager.finish_reclaim(second).unwrap();
-        assert_eq!(manager.begin_reclaim().unwrap(), None);
-        assert_eq!(
-            manager.region_snapshot().unwrap().reclaiming_region_count,
-            1
-        );
-        manager.finish_reclaim(first).unwrap();
-        assert_eq!(
-            manager.region_snapshot().unwrap().reclaiming_region_count,
-            0
-        );
-        manager.freeze_metadata(partitions).unwrap();
     }
 
     #[test]
@@ -1707,19 +1447,6 @@ mod tests {
     }
 
     #[test]
-    fn recovered_empty_free_queue_does_not_allocate_during_reclaim() {
-        let mut manager = RegionManager::from_metadata(sample_without_free_regions()).unwrap();
-        let free_capacity = manager.free_regions.capacity();
-        assert!(free_capacity >= manager.active_regions.len());
-
-        let reclaim = manager.begin_reclaim().unwrap().unwrap();
-        manager.finish_reclaim(reclaim).unwrap();
-
-        assert_eq!(manager.free_regions.capacity(), free_capacity);
-        assert_eq!(manager.free_regions(), &[4]);
-    }
-
-    #[test]
     fn rotation_rejects_a_victim_queue_state_mismatch() {
         let mut manager = RegionManager::from_metadata(sample()).unwrap();
         let next_seqno = manager.next_seqno();
@@ -1744,9 +1471,19 @@ mod tests {
     fn incomplete_or_late_span_cannot_cross_a_region_generation() {
         let mut manager = RegionManager::from_metadata(sample()).unwrap();
         let reservation = manager.reserve_append(0, 64).unwrap();
-        manager.stage_reservation(reservation).unwrap();
-        let padding = manager.reserve_write_padding(0).unwrap().unwrap();
-        let span = manager.seal_write_span_with_padding(padding).unwrap();
+        let (span, rotation) = manager
+            .begin_seal_span(
+                0,
+                reservation.region_id,
+                0,
+                4096,
+                1,
+                reservation.seqno,
+                80,
+                false,
+            )
+            .unwrap();
+        assert!(rotation.is_none());
         manager.request_rotation_for_test(0).unwrap();
         assert_eq!(
             manager.rotate_shard(0),

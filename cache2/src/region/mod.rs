@@ -30,18 +30,18 @@ use crate::checksum::crc32c;
 use crate::config::runtime::CachePolicy;
 use crate::hashing::route_hash;
 use crate::io::background::BackgroundIoAttempt;
-use crate::io::engine::IoBuffer;
 use crate::io::engine::IoEngine;
 use crate::io::engine::ReadSlot;
 use crate::io::file::DIRECT_IO_ALIGNMENT;
 use crate::io::file::is_read_resource_exhaustion;
 use crate::managed_memory::BufferLease;
 use crate::region::appender::WriteCompletion;
-use crate::region::appender::submit_write;
+use crate::region::appender::submit_write_segment;
+use crate::region::footer::FOOTER_ENTRY_SIZE;
+use crate::region::footer::FooterEntry;
 use crate::region::index::ReclaimIndexAction;
 use crate::region::index::RegionIndex;
 use crate::region::index::heat_memory_bytes;
-#[cfg(test)]
 use crate::region::index::packed::IndexEntry;
 use crate::region::index::packed::PackedLocation;
 use crate::region::index::storage::IndexPartitionRange;
@@ -79,15 +79,21 @@ use crate::region::recovery::metadata::RegionMetadataError;
 use crate::region::recovery::metadata::region_metadata_encoded_len;
 use crate::region::recovery::recovery_image_index_len;
 use crate::region::staging::AppendStaging;
+use crate::region::staging::FlushKind;
+use crate::region::staging::FooterlessSinglePublish;
+use crate::region::staging::IoWriteSegment;
+use crate::region::staging::MemTableBuffer;
+use crate::region::staging::ReinsertOverride;
 use crate::region::staging::StageAppend;
-use crate::region::staging::StagedRecord;
-use crate::region::staging::StagedWrite;
+use crate::region::staging::StagedFlush;
 use crate::region::staging::StagingEncodeError;
 use crate::region::staging::StagingError;
+use crate::region::staging::TombstoneAppend;
 use crate::snapshot::CacheIndexSnapshot;
 use crate::snapshot::RegionSnapshot;
 
 pub mod appender;
+pub mod footer;
 pub mod index;
 pub mod manager;
 pub mod persistence;
@@ -257,10 +263,39 @@ pub enum RegionStageValue {
         seqno: u64,
         previous_bytes: usize,
         current_bytes: usize,
+        footerless_full: bool,
     },
     Contended,
     NeedsFlush,
     NeedsRotation,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeleteOutcome {
+    Deleted(u64),
+    Contended,
+    NeedsRotation { shard_id: usize },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FlushMode {
+    Partial,
+    FullSeal,
+    WarmCloseSeal,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FlushOutcome {
+    pub span: RegionWriteSpan,
+    pub bytes_written: u64,
+    pub rotated: bool,
+    pub sealed_completed: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HotReclaimCandidate {
+    pub key_hash: u64,
+    pub location: PackedLocation,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -283,6 +318,15 @@ pub struct RegionValue {
 unsafe impl Sync for RegionValue {}
 
 impl RegionValue {
+    pub fn from_volatile_buffer(buffer: BufferLease, value_len: usize, seqno: u64) -> Self {
+        Self {
+            buffer,
+            buffer_len: value_len,
+            value_range: 0..value_len,
+            seqno,
+        }
+    }
+
     pub fn value(&self) -> &[u8] {
         &self
             .buffer
@@ -407,6 +451,29 @@ impl RegionStore {
         self.region_generations.len()
     }
 
+    pub fn reopen_active_region(
+        &self,
+        shard_id: usize,
+        region_id: u32,
+        data_end: u64,
+    ) -> io::Result<()> {
+        self.manager
+            .lock()?
+            .reopen_active_region(shard_id, region_id, data_end)
+            .map_err(|error| region_mutation_context("reopen active Region", error))
+    }
+
+    pub fn is_reclaim_urgent(&self) -> io::Result<bool> {
+        Ok(self.manager.lock()?.is_reclaim_urgent())
+    }
+
+    pub fn rotation_requested(&self, shard_id: usize) -> io::Result<bool> {
+        self.manager
+            .lock()?
+            .rotation_requested(shard_id)
+            .map_err(|error| region_mutation_context("rotation query", error))
+    }
+
     pub fn configure_reclaim_workers(&self, workers: usize) -> io::Result<()> {
         self.manager
             .lock()?
@@ -461,10 +528,296 @@ impl RegionStore {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "reclaim offset overflow"))
     }
 
-    /// Scans one exact sealed prefix, removes cold mappings, and offers each
-    /// hot current record once to a bounded reinsertion sink. A false sink
-    /// result stops further offers from this source Region. The source stays
-    /// exclusively pinned until [`Self::complete_reclaim`].
+    /// Evaluates one chunk of decoded footer entries against `RegionIndex`
+    /// purely in RAM, clearing all cold mappings with zero payload disk I/O and
+    /// collecting hot current candidates for selective point-read reinsert.
+    pub fn reclaim_prepare_footer_entries(
+        &self,
+        receipt: RegionReclaimReceipt,
+        entries_bytes: &[u8],
+        data_end_offset: u32,
+        max_hot_candidates: usize,
+        stats: &mut RegionReclaimStats,
+        hot_candidates: &mut Vec<HotReclaimCandidate>,
+    ) -> io::Result<u64> {
+        let (chunks, remainder) = entries_bytes.as_chunks::<FOOTER_ENTRY_SIZE>();
+        if !remainder.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "footer entries slice is not 16-byte aligned",
+            ));
+        }
+        let mut live_records = 0_u64;
+        for chunk in chunks {
+            let entry = FooterEntry::decode(chunk).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "reclaim encountered corrupt footer entry",
+                )
+            })?;
+            if entry.is_tombstone() {
+                continue;
+            }
+            if entry.offset >= data_end_offset {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "reclaim footer entry offset exceeds data_end_offset",
+                ));
+            }
+            let location = entry.packed_location(receipt.region_id).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "reclaim footer entry has invalid size class or offset",
+                )
+            })?;
+            let action = self
+                .index
+                .prepare_reclaim(entry.key_hash, location)
+                .map_err(index_storage_io_error)?;
+            match action {
+                ReclaimIndexAction::Missing => {}
+                ReclaimIndexAction::Removed => {
+                    stats.records_removed = stats.records_removed.saturating_add(1);
+                }
+                ReclaimIndexAction::Reinsert => {
+                    let candidate = HotReclaimCandidate {
+                        key_hash: entry.key_hash,
+                        location,
+                    };
+                    if hot_candidates.len() < max_hot_candidates {
+                        hot_candidates.push(candidate);
+                    } else {
+                        self.reclaim_drop_hot_candidate(candidate, stats)?;
+                    }
+                }
+            }
+            live_records = live_records.saturating_add(1);
+            stats.records_scanned = stats.records_scanned.saturating_add(1);
+        }
+        Ok(live_records)
+    }
+
+    /// Reclaims a single-record footerless full Region (`footer_len == 0`) by
+    /// reading only its 4 KiB header page (zero payload disk I/O).
+    pub fn reclaim_single_footerless_header(
+        &self,
+        receipt: RegionReclaimReceipt,
+        header_page: &[u8],
+        budget: ReinsertBudget,
+    ) -> io::Result<RegionReclaimStats> {
+        if receipt.footer_len != 0 || receipt.physical_record_count != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "footerless reclaim requires exactly one physical record",
+            ));
+        }
+        let header = header_page
+            .get(..RECORD_HEADER_SIZE)
+            .and_then(RecordHeader::decode)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "reclaim found invalid footerless record header",
+                )
+            })?;
+        if header.region_generation != receipt.created_seqno
+            || u64::from(header.record_len) > receipt.used_offset
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "reclaim footerless record header metadata mismatch",
+            ));
+        }
+        let payload_end = RECORD_HEADER_SIZE
+            .checked_add(usize::from(header.key_len))
+            .and_then(|end| end.checked_add(header.value_len as usize))
+            .filter(|end| *end <= header.record_len as usize)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "reclaim footerless record payload out of bounds",
+                )
+            })?;
+        let _ = payload_end;
+        let location = PackedLocation::new(receipt.region_id, 0, header.record_len)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let mut stats = RegionReclaimStats {
+            records_scanned: 1,
+            bytes_read: header_page.len() as u64,
+            ..RegionReclaimStats::default()
+        };
+        match self
+            .index
+            .prepare_reclaim(header.key_hash, location)
+            .map_err(index_storage_io_error)?
+        {
+            ReclaimIndexAction::Missing => {}
+            ReclaimIndexAction::Removed => {
+                stats.records_removed = 1;
+            }
+            ReclaimIndexAction::Reinsert => {
+                // A single-record footerless Region (> region_size - 80) can
+                // never fit inside the <= 1/4 Region reinsert budget.
+                if self
+                    .index
+                    .remove_if_match(header.key_hash, location)
+                    .map_err(index_storage_io_error)?
+                {
+                    stats.records_removed = 1;
+                }
+                stats.reinsert_skipped = 1;
+                if budget != ReinsertBudget::Disabled {
+                    stats.reinsert_budget_skipped = 1;
+                }
+            }
+        }
+        Ok(stats)
+    }
+
+    /// Validates and selectively reinserts one hot candidate read from a
+    /// coalesced hot span during footer-driven reclaim.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "reclaim hot-candidate processor shares mutable budget and stats accumulators"
+    )]
+    pub fn reclaim_process_hot_candidate(
+        &self,
+        receipt: RegionReclaimReceipt,
+        candidate: HotReclaimCandidate,
+        record_slice: &[u8],
+        reinsert_budget: &mut u64,
+        accepting_reinserts: &mut bool,
+        stats: &mut RegionReclaimStats,
+        mut try_reinsert: impl FnMut(RegionReinsertRecord<'_>) -> io::Result<bool>,
+    ) -> io::Result<()> {
+        let header = record_slice
+            .get(..RECORD_HEADER_SIZE)
+            .and_then(RecordHeader::decode)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "reclaim hot point-read found invalid record header",
+                )
+            })?;
+        let record_len = usize::try_from(header.record_len).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "reclaim hot record length overflow",
+            )
+        })?;
+        let exact_record = record_slice.get(..record_len).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "reclaim hot record crosses its read span",
+            )
+        })?;
+        let key_end = RECORD_HEADER_SIZE
+            .checked_add(usize::from(header.key_len))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "reclaim hot record key length overflow",
+                )
+            })?;
+        let payload_end = key_end
+            .checked_add(header.value_len as usize)
+            .filter(|end| *end <= exact_record.len())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "reclaim hot record payload out of bounds",
+                )
+            })?;
+        let exact_location = PackedLocation::new(
+            receipt.region_id,
+            candidate.location.offset(),
+            header.record_len,
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if header.region_generation != receipt.created_seqno
+            || header.key_hash != candidate.key_hash
+            || !candidate.location.index_equivalent(exact_location)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "reclaim hot record identity does not match footer entry",
+            ));
+        }
+
+        let key = &exact_record[RECORD_HEADER_SIZE..key_end];
+        let value = &exact_record[key_end..payload_end];
+        let rewrite_bytes = RecordHeader::aligned_len(key.len(), value.len()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "reclaim replacement record is too large",
+            )
+        })?;
+        let within_budget = u64::from(rewrite_bytes) <= *reinsert_budget;
+        let mut reinserted = false;
+        if (*accepting_reinserts || !within_budget)
+            && let Some(payload) = RecordPayload::validate(key, value, header.payload_crc)
+        {
+            if within_budget {
+                reinserted = try_reinsert(RegionReinsertRecord {
+                    hash: header.key_hash,
+                    previous_location: candidate.location,
+                    logical_seqno: header.seqno,
+                    record_bytes: rewrite_bytes,
+                    payload,
+                })?;
+                *accepting_reinserts = reinserted;
+            } else {
+                stats.reinsert_budget_skipped = stats.reinsert_budget_skipped.saturating_add(1);
+            }
+        }
+        if reinserted {
+            *reinsert_budget = reinsert_budget.saturating_sub(u64::from(rewrite_bytes));
+            stats.reinsert_records = stats.reinsert_records.saturating_add(1);
+            stats.reinsert_bytes = stats
+                .reinsert_bytes
+                .saturating_add(u64::from(rewrite_bytes));
+        } else {
+            self.reclaim_drop_hot_candidate(candidate, stats)?;
+        }
+        Ok(())
+    }
+
+    /// Removes one un-reinserted hot candidate from `RegionIndex` without
+    /// reading its payload from storage.
+    pub fn reclaim_drop_hot_candidate(
+        &self,
+        candidate: HotReclaimCandidate,
+        stats: &mut RegionReclaimStats,
+    ) -> io::Result<()> {
+        if self
+            .index
+            .remove_if_match(candidate.key_hash, candidate.location)
+            .map_err(index_storage_io_error)?
+        {
+            stats.records_removed = stats.records_removed.saturating_add(1);
+        }
+        stats.reinsert_skipped = stats.reinsert_skipped.saturating_add(1);
+        Ok(())
+    }
+
+    /// Computes the aligned per-Region hot-record reinsertion byte budget.
+    pub fn reclaim_reinsert_budget_bytes(used_offset: u64, budget: ReinsertBudget) -> u64 {
+        if budget == ReinsertBudget::Disabled {
+            return 0;
+        }
+        let alignment = u64::from(RECORD_ALIGNMENT);
+        let divisor = if budget == ReinsertBudget::Expanded {
+            4
+        } else {
+            8
+        };
+        let raw_budget = (used_offset / divisor).saturating_sub(DIRECT_IO_ALIGNMENT as u64);
+        raw_budget - raw_budget % alignment
+    }
+
+    /// Scans one exact sealed prefix (retained for unit-test coverage of payload
+    /// validation & budget accounting).
+    #[cfg(test)]
     pub fn scan_reclaim(
         &self,
         receipt: RegionReclaimReceipt,
@@ -959,71 +1312,57 @@ impl RegionStore {
                 return Ok(RegionStageValue::Contended);
             };
             if needs_seal {
-                let needs_rotation = manager
-                    .request_rotation_for_append(shard_id, record_bytes)
-                    .map_err(|error| {
-                        self.health.enter_miss_only();
-                        region_mutation_io_error(error)
-                    })?;
-                return Ok(if needs_rotation {
-                    RegionStageValue::NeedsRotation
-                } else {
-                    RegionStageValue::NeedsFlush
-                });
+                manager.request_rotation(shard_id).map_err(|error| {
+                    self.health.enter_miss_only();
+                    region_mutation_io_error(error)
+                })?;
+                return Ok(RegionStageValue::NeedsRotation);
             }
-            let receipt = match manager.reserve_append(shard_id, record_bytes) {
+            match manager.reserve_append(shard_id, record_bytes) {
                 Ok(receipt) => receipt,
                 Err(RegionMutationError::WouldBlock) => {
                     return Ok(RegionStageValue::NeedsFlush);
                 }
-                Err(RegionMutationError::FlushBeforeRotation) => {
-                    return Ok(RegionStageValue::NeedsRotation);
-                }
-                Err(RegionMutationError::RegionFull) => {
+                Err(RegionMutationError::FlushBeforeRotation | RegionMutationError::RegionFull) => {
                     return Ok(RegionStageValue::NeedsRotation);
                 }
                 Err(error) => {
                     self.health.enter_miss_only();
                     return Err(region_mutation_io_error(error));
                 }
-            };
-            if let Err(error) = manager.stage_reservation(receipt) {
-                self.health.enter_miss_only();
-                staging.close();
-                return Err(region_mutation_io_error(error));
             }
-            receipt
         };
 
-        let staged = staging.encode_reserved(receipt, |destination| {
-            let entry = match reinsert {
-                Some((logical_seqno, _)) => encode_reinsert_into_hashed(
-                    destination,
-                    receipt,
-                    hash,
-                    record_bytes,
-                    payload,
-                    logical_seqno,
-                )?,
-                None => {
-                    encode_value_into_hashed(destination, receipt, hash, record_bytes, payload)?
-                }
-            };
-            Ok::<StagedRecord, RecordEncodeError>(match reinsert {
-                Some((_, previous_location)) => {
-                    StagedRecord::reinsert(hash, entry, receipt.seqno, previous_location)
-                }
-                None => StagedRecord::new(hash, entry, receipt.seqno),
-            })
-        });
+        let previous_location = reinsert.map(|(_, loc)| loc);
+        let staged =
+            staging.encode_reserved(
+                receipt,
+                hash,
+                previous_location,
+                |destination| match reinsert {
+                    Some((logical_seqno, _)) => encode_reinsert_into_hashed(
+                        destination,
+                        receipt,
+                        hash,
+                        record_bytes,
+                        payload,
+                        logical_seqno,
+                    ),
+                    None => {
+                        encode_value_into_hashed(destination, receipt, hash, record_bytes, payload)
+                    }
+                },
+            );
         match staged {
             Ok(StageAppend::Appended {
                 previous_bytes,
                 current_bytes,
+                footerless_full,
             }) => Ok(RegionStageValue::Staged {
                 seqno: receipt.seqno,
                 previous_bytes,
                 current_bytes,
+                footerless_full,
             }),
             Ok(StageAppend::NeedsSeal) => self.fail_preflighted_stage(
                 staging,
@@ -1045,26 +1384,76 @@ impl RegionStore {
         }
     }
 
-    /// Allocates one ordering sequence and removes the current L2 candidate
-    /// with a single non-waiting bounded index probe. No Region bytes are
-    /// reserved or written for a deletion.
-    pub fn try_delete_value(&self, hash: u64) -> io::Result<Option<u64>> {
-        let seqno = {
+    /// Allocates one ordering sequence, appends a 16-byte volatile tombstone
+    /// if the routed shard has unsealed or flushing entries, and removes the
+    /// current L2 index candidate with one non-waiting probe.
+    pub fn try_delete_value(
+        &self,
+        staging: &AppendStaging,
+        hash: u64,
+    ) -> io::Result<DeleteOutcome> {
+        let shard_id = self.append_shard(hash);
+        let _shard_mutation = match self.append_gate(shard_id)?.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return Ok(DeleteOutcome::Contended),
+            Err(TryLockError::Poisoned(_)) => {
+                self.health.enter_miss_only();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "append shard gate is poisoned",
+                ));
+            }
+        };
+        let (region_id, region_generation, seqno) = {
             let Some(mut manager) = self.manager.try_lock()? else {
-                return Ok(None);
+                return Ok(DeleteOutcome::Contended);
             };
-            match manager.allocate_seqno() {
+            let (region_id, region_generation) = match manager.active_region_info(shard_id) {
+                Ok(info) => info,
+                Err(RegionMutationError::FlushBeforeRotation | RegionMutationError::RegionFull) => {
+                    manager.request_rotation(shard_id).map_err(|error| {
+                        self.health.enter_miss_only();
+                        region_mutation_io_error(error)
+                    })?;
+                    return Ok(DeleteOutcome::NeedsRotation { shard_id });
+                }
+                Err(error) => {
+                    self.health.enter_miss_only();
+                    return Err(region_mutation_io_error(error));
+                }
+            };
+            let seqno = match manager.allocate_seqno() {
                 Ok(seqno) => seqno,
                 Err(error) => {
                     self.health.enter_miss_only();
                     return Err(region_mutation_io_error(error));
                 }
-            }
+            };
+            (region_id, region_generation, seqno)
         };
+        match staging.append_tombstone(shard_id, hash, region_id, region_generation, seqno) {
+            Ok(TombstoneAppend::NotNeeded | TombstoneAppend::Appended) => {}
+            Ok(TombstoneAppend::NeedsSeal) => {
+                let Some(mut manager) = self.manager.try_lock()? else {
+                    return Ok(DeleteOutcome::Contended);
+                };
+                manager.request_rotation(shard_id).map_err(|error| {
+                    self.health.enter_miss_only();
+                    region_mutation_io_error(error)
+                })?;
+                return Ok(DeleteOutcome::NeedsRotation { shard_id });
+            }
+            Err(StagingError::WouldBlock) => return Ok(DeleteOutcome::Contended),
+            Err(error) => {
+                self.health.enter_miss_only();
+                staging.close();
+                return Err(staging_io_error(error));
+            }
+        }
         match self.index.try_delete(hash) {
-            Ok(_) => Ok(Some(seqno)),
+            Ok(_) => Ok(DeleteOutcome::Deleted(seqno)),
             Err(IndexStorageError::PageBusy { .. } | IndexStorageError::PartitionBusy { .. }) => {
-                Ok(None)
+                Ok(DeleteOutcome::Contended)
             }
             Err(error) => {
                 enter_miss_only_for_index_error(&self.health, &error);
@@ -1083,140 +1472,240 @@ impl RegionStore {
         Err(io::Error::new(io::ErrorKind::InvalidData, message))
     }
 
-    /// Shard-worker kernel for one complete staging span. It performs no sync:
-    /// RUNNING recovery is safe-empty, and the only durability barrier is the
-    /// later CLEAN data sync. Index entries become visible only after the
-    /// exact owned-buffer write completion succeeds.
+    /// Shard-worker kernel for partial flush, full-Region seal + double-buffer
+    /// rotation, or `close_warm()` partial footer seal.
     pub fn flush_staging_shard(
         &self,
         staging: &AppendStaging,
         engine: &IoEngine,
         shard_id: usize,
+        mode: FlushMode,
         mut attempt: BackgroundIoAttempt<'_>,
-    ) -> io::Result<Option<RegionWriteSpan>> {
+    ) -> io::Result<Option<FlushOutcome>> {
         let shard_mutation = self.lock_shard_mutation(shard_id)?;
-
-        // An already aligned span is sealed under this manager guard. A
-        // non-zero tail receipt remains a shard fence while staging extends its
-        // last record outside the manager lock.
-        let (padding, span) = {
-            let mut manager = self.manager.lock()?;
-            let padding = match manager.reserve_write_padding(shard_id) {
-                Ok(padding) => padding,
-                Err(RegionMutationError::WouldBlock) => return Ok(None),
-                Err(error) => {
-                    self.health.enter_miss_only();
-                    return Err(region_mutation_io_error(error));
-                }
-            };
-            let span = if padding.is_none() {
-                Some(manager.seal_write_span(shard_id).map_err(|error| {
-                    self.health.enter_miss_only();
-                    region_mutation_io_error(error)
-                })?)
-            } else {
-                None
-            };
-            (padding, span)
-        };
-        let span = match span {
-            Some(span) => span,
-            None => {
-                let padding = padding.expect("padding receipt exists when span is unsealed");
-                if let Err(error) = staging.apply_write_padding(padding) {
-                    self.health.enter_miss_only();
-                    staging.close();
-                    return Err(staging_io_error(error));
-                }
-                let mut manager = self.manager.lock()?;
-                match manager.seal_write_span_with_padding(padding) {
-                    Ok(span) => span,
-                    Err(error) => {
-                        drop(manager);
-                        self.health.enter_miss_only();
-                        staging.close();
-                        return Err(region_mutation_io_error(error));
-                    }
-                }
+        let mut rotated_receipt = None;
+        let job = match mode {
+            FlushMode::Partial => {
+                staging.take_partial_flush(shard_id, |region_id, start, end, live, max_seqno| {
+                    self.manager
+                        .lock()
+                        .map_err(|_| StagingError::Failed)?
+                        .begin_partial_span(shard_id, region_id, start, end, live, max_seqno)
+                        .map_err(map_mutation_to_staging_error)
+                })
             }
+            FlushMode::FullSeal => staging.take_full_seal(
+                shard_id,
+                |region_id, start, end, live, max_seqno, footer_len| {
+                    let (span, rotation) = self
+                        .manager
+                        .lock()
+                        .map_err(|_| StagingError::Failed)?
+                        .begin_seal_span(
+                            shard_id, region_id, start, end, live, max_seqno, footer_len, true,
+                        )
+                        .map_err(map_mutation_to_staging_error)?;
+                    rotated_receipt = rotation;
+                    Ok(span)
+                },
+            ),
+            FlushMode::WarmCloseSeal => staging.take_warm_close_seal(
+                shard_id,
+                |region_id, start, end, live, max_seqno, footer_len| {
+                    let (span, _) = self
+                        .manager
+                        .lock()
+                        .map_err(|_| StagingError::Failed)?
+                        .begin_seal_span(
+                            shard_id, region_id, start, end, live, max_seqno, footer_len, false,
+                        )
+                        .map_err(map_mutation_to_staging_error)?;
+                    Ok(span)
+                },
+            ),
         };
-
-        let job = match staging.take_sealed(span) {
-            Ok(Some(job)) => job,
-            Ok(None) => {
+        if let Some(receipt) = rotated_receipt {
+            if let Some(generation) = self
+                .region_generations
+                .get(receipt.activated_region_id as usize)
+            {
+                generation.store(receipt.activated_created_seqno, Ordering::Release);
+            } else {
                 self.health.enter_miss_only();
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "manager sealed a span with no staging bytes",
+                    "rotation activated an untracked Region",
                 ));
             }
+        }
+        let job = match job {
+            Ok(Some(job)) => job,
+            Ok(None) => return Ok(None),
+            Err(StagingError::WouldBlock) => return Ok(None),
             Err(error) => {
                 self.health.enter_miss_only();
                 return Err(staging_io_error(error));
             }
         };
         drop(shard_mutation);
-        let StagedWrite {
+
+        let StagedFlush {
             span,
             buffer,
-            records,
+            kind,
+            footer_base_offset,
+            publish_start_entry,
+            publish_end_entry,
+            reinsert_overrides,
+            footerless_single,
         } = job;
-        let pending = match submit_write(engine, self.geometry, span, buffer, &mut attempt) {
-            Ok(pending) => pending,
-            Err(error) => {
-                let original = error.error;
-                self.fail_staged_span(staging, span, Some(error.buffer), records);
-                return Err(original);
+
+        let mut bytes_written = 0_u64;
+        let mut tail_lease: Option<BufferLease> = None;
+        let io_result: io::Result<()> = (|| {
+            match kind {
+                FlushKind::Partial {
+                    full_pages,
+                    tail_page,
+                } => {
+                    if let Some(segment) = full_pages {
+                        bytes_written =
+                            bytes_written.saturating_add(segment.end_offset - segment.start_offset);
+                        self.execute_write_segment(engine, span.region_id, segment, &mut attempt)?;
+                    }
+                    if let Some(segment) = tail_page {
+                        bytes_written =
+                            bytes_written.saturating_add(segment.end_offset - segment.start_offset);
+                        let returned = self.execute_write_segment_owned(
+                            engine,
+                            span.region_id,
+                            segment,
+                            &mut attempt,
+                        )?;
+                        tail_lease = Some(returned);
+                    }
+                }
+                FlushKind::FullSeal { segment } | FlushKind::WarmCloseSeal { segment } => {
+                    if let Some(segment) = segment {
+                        bytes_written =
+                            bytes_written.saturating_add(segment.end_offset - segment.start_offset);
+                        self.execute_write_segment(engine, span.region_id, segment, &mut attempt)?;
+                    }
+                }
             }
-        };
-        let completion = pending.wait(engine, &mut attempt);
-        let WriteCompletion {
-            span,
-            result,
-            buffer,
-        } = completion;
-        if let Err(error) = result {
-            self.fail_staged_span(staging, span, buffer, records);
+            Ok(())
+        })();
+        if let Err(error) = io_result {
+            self.fail_staged_span(staging, span, tail_lease);
             return Err(error);
         }
-        let Some(buffer) = buffer else {
-            self.fail_staged_span(staging, span, None, records);
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "span completion lost its owned buffer",
-            ));
-        };
 
-        {
+        let sealed_completed = {
             let mut manager = match self.manager.lock() {
                 Ok(manager) => manager,
                 Err(error) => {
-                    self.fail_staged_span(staging, span, Some(buffer), records);
+                    self.fail_staged_span(staging, span, tail_lease);
                     return Err(error);
                 }
             };
-            if let Err(error) = manager.complete_write_span(span) {
-                self.health.enter_miss_only();
-                drop(manager);
-                self.fail_staged_span(staging, span, Some(buffer), records);
-                return Err(region_mutation_io_error(error));
+            match manager.complete_write_span(span) {
+                Ok(sealed_completed) => sealed_completed,
+                Err(error) => {
+                    self.health.enter_miss_only();
+                    drop(manager);
+                    self.fail_staged_span(staging, span, tail_lease);
+                    return Err(region_mutation_io_error(error));
+                }
             }
-        }
+        };
 
-        if let Err(error) = self.publish_completed_records(records.as_slice()) {
-            self.fail_staged_span(staging, span, Some(buffer), records);
+        // Synchronize footerless single-record publication with concurrent
+        // `delete()` calls on the same shard so a delete cannot race between
+        // `is_single_record_deleted()` and `index.upsert`.
+        let _footerless_publish_gate = if footerless_single.is_some() {
+            Some(self.lock_shard_mutation(span.shard_id)?)
+        } else {
+            None
+        };
+        if let Err(error) = self.publish_memtable_entries(
+            span.region_id,
+            &buffer,
+            footer_base_offset,
+            publish_start_entry,
+            publish_end_entry,
+            &reinsert_overrides,
+            footerless_single,
+        ) {
+            drop(_footerless_publish_gate);
+            self.fail_staged_span(staging, span, tail_lease);
             return Err(error);
         }
-        if let Err(error) = staging.finish_success(span, buffer, records) {
+        buffer.advance_flushed_entry_count(publish_end_entry);
+        drop(_footerless_publish_gate);
+        if let Err(error) = staging.finish_success(span, buffer, tail_lease) {
             self.health.enter_miss_only();
             return Err(staging_io_error(error));
         }
         attempt.finish();
-        Ok(Some(span))
+        Ok(Some(FlushOutcome {
+            span,
+            bytes_written,
+            rotated: rotated_receipt.is_some(),
+            sealed_completed,
+        }))
     }
 
-    /// Rotates one empty data shard. Concurrent reads validate the returned
-    /// record identity and may observe either valid generation.
+    fn execute_write_segment(
+        &self,
+        engine: &IoEngine,
+        region_id: u32,
+        segment: IoWriteSegment,
+        attempt: &mut BackgroundIoAttempt<'_>,
+    ) -> io::Result<()> {
+        let pending = submit_write_segment(
+            engine,
+            self.geometry,
+            region_id,
+            segment.start_offset,
+            segment.end_offset,
+            segment.buffer,
+            attempt,
+        )
+        .map_err(|error| error.error)?;
+        let WriteCompletion { result, buffer } = pending.wait(engine, attempt);
+        drop(buffer);
+        result
+    }
+
+    fn execute_write_segment_owned(
+        &self,
+        engine: &IoEngine,
+        region_id: u32,
+        segment: IoWriteSegment,
+        attempt: &mut BackgroundIoAttempt<'_>,
+    ) -> io::Result<BufferLease> {
+        let pending = submit_write_segment(
+            engine,
+            self.geometry,
+            region_id,
+            segment.start_offset,
+            segment.end_offset,
+            segment.buffer,
+            attempt,
+        )
+        .map_err(|error| error.error)?;
+        let WriteCompletion { result, buffer } = pending.wait(engine, attempt);
+        result?;
+        let buffer = buffer.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "owned tail write completion lost its buffer",
+            )
+        })?;
+        Ok(buffer.into_lease())
+    }
+
+    /// Rotates one empty or finalized data shard.
     pub fn rotate_shard(&self, shard_id: usize) -> io::Result<RegionRotation> {
         let _shard_mutation = self.lock_shard_mutation(shard_id)?;
         let mut manager = self.manager.lock()?;
@@ -1248,18 +1737,86 @@ impl RegionStore {
         Ok(RegionRotation::Rotated)
     }
 
-    /// Publishes a completed batch without entering global Region authority.
-    /// A delayed older completion may replace a newer candidate; stale values
-    /// are accepted and exact physical identity is checked after the read.
-    fn publish_completed_records(&self, records: &[StagedRecord]) -> io::Result<()> {
-        for record in records.iter().copied() {
-            let entry = record.entry();
-            let published = match record.previous_location() {
-                Some(previous) => self
-                    .index
-                    .replace_if_match(record.hash(), previous, entry)
-                    .map(|_| ()),
-                None => self.index.upsert(record.hash(), entry),
+    /// Batch-publishes flushed MemTable entries in chronological order
+    /// (`publish_start_entry..publish_end_entry`) into `RegionIndex`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "batch publish coordinates MemTable range, overrides, and footerless single entry"
+    )]
+    fn publish_memtable_entries(
+        &self,
+        region_id: u32,
+        buffer: &MemTableBuffer,
+        footer_base_offset: usize,
+        publish_start_entry: u32,
+        publish_end_entry: u32,
+        reinsert_overrides: &[ReinsertOverride],
+        footerless_single: Option<FooterlessSinglePublish>,
+    ) -> io::Result<()> {
+        if let Some(single) = footerless_single {
+            if publish_start_entry < publish_end_entry {
+                let published = if buffer.is_single_record_deleted() {
+                    self.index.delete(single.key_hash).map(|_| ())
+                } else {
+                    let entry = IndexEntry {
+                        location: single.location,
+                    };
+                    let res = match single.previous_location {
+                        Some(previous) => self
+                            .index
+                            .replace_if_match(single.key_hash, previous, entry)
+                            .map(|_| ()),
+                        None => self.index.upsert(single.key_hash, entry),
+                    };
+                    if res.is_ok() && buffer.is_single_record_deleted() {
+                        self.index.delete(single.key_hash).map(|_| ())
+                    } else {
+                        res
+                    }
+                };
+                if let Err(error) = published {
+                    enter_miss_only_for_index_error(&self.health, &error);
+                    return Err(index_storage_io_error(error));
+                }
+            }
+            return Ok(());
+        }
+
+        let mut override_cursor = 0_usize;
+        for idx in publish_start_entry..publish_end_entry {
+            let Some(entry) = buffer.entry_at(footer_base_offset, idx) else {
+                self.health.enter_miss_only();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "flushed MemTable entry could not be decoded",
+                ));
+            };
+            while override_cursor < reinsert_overrides.len()
+                && reinsert_overrides[override_cursor].entry_idx < idx
+            {
+                override_cursor += 1;
+            }
+            let previous_location = (override_cursor < reinsert_overrides.len()
+                && reinsert_overrides[override_cursor].entry_idx == idx)
+                .then(|| reinsert_overrides[override_cursor].previous_location);
+            let published = if entry.is_tombstone() {
+                self.index.delete(entry.key_hash).map(|_| ())
+            } else {
+                let Some(location) = entry.packed_location(region_id) else {
+                    self.health.enter_miss_only();
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "flushed MemTable entry has invalid location",
+                    ));
+                };
+                let index_entry = IndexEntry { location };
+                match previous_location {
+                    Some(previous) => self
+                        .index
+                        .replace_if_match(entry.key_hash, previous, index_entry)
+                        .map(|_| ()),
+                    None => self.index.upsert(entry.key_hash, index_entry),
+                }
             };
             if let Err(error) = published {
                 enter_miss_only_for_index_error(&self.health, &error);
@@ -1273,11 +1830,19 @@ impl RegionStore {
         &self,
         staging: &AppendStaging,
         span: RegionWriteSpan,
-        buffer: Option<IoBuffer>,
-        records: Vec<StagedRecord>,
+        tail_lease: Option<BufferLease>,
     ) {
         self.health.enter_miss_only();
-        let _ = staging.finish_failure(span, buffer, records);
+        let _ = staging.finish_failure(span, tail_lease);
+    }
+}
+
+fn map_mutation_to_staging_error(error: RegionMutationError) -> StagingError {
+    match error {
+        RegionMutationError::WouldBlock => StagingError::WouldBlock,
+        RegionMutationError::InvalidShard => StagingError::InvalidShard,
+        RegionMutationError::StaleReceipt => StagingError::StaleReceipt,
+        _ => StagingError::Failed,
     }
 }
 

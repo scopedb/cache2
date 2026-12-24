@@ -230,6 +230,114 @@ impl Drop for BufferLease {
     }
 }
 
+/// Fixed-size, 4 KiB-aligned, zero-initialized buffer that can be shared
+/// between a single synchronized writer, lock-free readers, and DMA writes.
+///
+/// The backing allocation is initialized for its full `len()` at construction
+/// and never forms `&mut [u8]` over any exposed or overlapping range while
+/// shared. Callers writing through raw pointers must ensure disjointness with
+/// all concurrent readers and DMA.
+pub struct SharedAlignedBuffer {
+    lease: BufferLease,
+}
+
+// SAFETY: `BufferLease` owns an aligned heap allocation whose address never
+// moves. Concurrent reads of published immutable byte ranges and DMA reads are
+// synchronized externally via atomics or exclusive ownership.
+unsafe impl Send for SharedAlignedBuffer {}
+unsafe impl Sync for SharedAlignedBuffer {}
+
+impl SharedAlignedBuffer {
+    pub fn try_fixed(length: usize) -> Result<Self, ManagedMemoryError> {
+        Ok(Self {
+            lease: BufferLease::try_fixed(length)?,
+        })
+    }
+
+    pub const fn len(&self) -> usize {
+        self.lease.capacity
+    }
+
+    pub const fn as_ptr(&self) -> *const u8 {
+        self.lease.ptr.as_ptr()
+    }
+
+    pub const fn as_mut_ptr(&self) -> *mut u8 {
+        self.lease.ptr.as_ptr()
+    }
+
+    /// Returns a shared slice over an already-published immutable range.
+    ///
+    /// # Safety
+    ///
+    /// `offset + len <= self.len()`, and no concurrent writer may mutate bytes
+    /// within `offset..offset + len` for the lifetime of the returned slice.
+    pub unsafe fn slice_unchecked(&self, offset: usize, len: usize) -> &[u8] {
+        debug_assert!(offset.checked_add(len).is_some_and(|end| end <= self.len()));
+        // SAFETY: caller guarantees bounds and absence of concurrent writes.
+        unsafe { slice::from_raw_parts(self.as_ptr().add(offset), len) }
+    }
+
+    /// Copies `src` into an unexposed byte range starting at `offset`.
+    ///
+    /// # Safety
+    ///
+    /// `offset + src.len() <= self.len()`, and no concurrent reader, writer, or
+    /// DMA operation may access `offset..offset + src.len()`.
+    pub unsafe fn write_bytes_at(&self, offset: usize, src: &[u8]) {
+        debug_assert!(
+            offset
+                .checked_add(src.len())
+                .is_some_and(|end| end <= self.len())
+        );
+        // SAFETY: caller guarantees bounds and exclusive access to this range.
+        unsafe {
+            self.as_mut_ptr()
+                .add(offset)
+                .copy_from_nonoverlapping(src.as_ptr(), src.len());
+        }
+    }
+
+    /// Zeroes an unexposed byte range `offset..offset + len`.
+    ///
+    /// # Safety
+    ///
+    /// `offset + len <= self.len()`, and no concurrent reader, writer, or DMA
+    /// operation may access `offset..offset + len`.
+    pub unsafe fn zero_range(&self, offset: usize, len: usize) {
+        debug_assert!(offset.checked_add(len).is_some_and(|end| end <= self.len()));
+        // SAFETY: caller guarantees bounds and exclusive access to this range.
+        unsafe {
+            self.as_mut_ptr().add(offset).write_bytes(0, len);
+        }
+    }
+
+    /// Copies a byte range within the same buffer (ranges may overlap).
+    ///
+    /// # Safety
+    ///
+    /// Both `src_offset..src_offset + len` and `dst_offset..dst_offset + len`
+    /// must be within `self.len()`, and the caller must have exclusive access.
+    pub unsafe fn copy_within_exclusive(&self, src_offset: usize, dst_offset: usize, len: usize) {
+        debug_assert!(
+            src_offset
+                .checked_add(len)
+                .is_some_and(|end| end <= self.len())
+        );
+        debug_assert!(
+            dst_offset
+                .checked_add(len)
+                .is_some_and(|end| end <= self.len())
+        );
+        // SAFETY: caller guarantees bounds and exclusive access to the buffer.
+        unsafe {
+            self.as_mut_ptr()
+                .add(dst_offset)
+                .copy_from(self.as_ptr().add(src_offset), len);
+        }
+    }
+}
+
 struct MemoryTracker {
     limit: usize,
     current: AtomicUsize,

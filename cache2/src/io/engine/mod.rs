@@ -74,6 +74,7 @@ use crate::io::file::FileIoStatsHandle;
 use crate::io::file::WritePoint;
 use crate::managed_memory::BUFFER_ALIGNMENT;
 use crate::managed_memory::BufferLease;
+use crate::managed_memory::SharedAlignedBuffer;
 use crate::snapshot::CacheIoDirectionSnapshot;
 use crate::stats::recording::IoTiming;
 
@@ -153,9 +154,18 @@ fn validate_buffer_len(length: usize, in_range: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// A logical range of an engine-budgeted aligned buffer lease.
+enum IoBufferBacking {
+    Owned(BufferLease),
+    Shared {
+        buffer: Arc<SharedAlignedBuffer>,
+        offset: usize,
+    },
+}
+
+/// A logical range of an engine-budgeted aligned buffer lease or shared
+/// immutable write buffer.
 pub struct IoBuffer {
-    lease: BufferLease,
+    backing: IoBufferBacking,
     length: usize,
 }
 
@@ -165,14 +175,42 @@ impl IoBuffer {
         if let Err(error) = validate_buffer_len(length, valid) {
             return Err(IoBufferError { error, lease });
         }
-        Ok(Self { lease, length })
+        Ok(Self {
+            backing: IoBufferBacking::Owned(lease),
+            length,
+        })
+    }
+
+    /// Wraps an immutable byte subrange of a shared aligned buffer for a write.
+    ///
+    /// # Safety
+    ///
+    /// No concurrent writer may mutate bytes within `offset..offset + length`
+    /// until this `IoBuffer` is dropped after I/O completion (or quarantined).
+    pub unsafe fn for_shared_write(
+        buffer: Arc<SharedAlignedBuffer>,
+        offset: usize,
+        length: usize,
+    ) -> io::Result<Self> {
+        let valid = offset.is_multiple_of(BUFFER_ALIGNMENT)
+            && offset
+                .checked_add(length)
+                .is_some_and(|end| end <= buffer.len());
+        validate_buffer_len(length, valid)?;
+        Ok(Self {
+            backing: IoBufferBacking::Shared { buffer, offset },
+            length,
+        })
     }
 
     pub fn for_read(lease: BufferLease, length: usize) -> Result<Self, IoBufferError> {
         if let Err(error) = validate_buffer_len(length, lease.has_capacity(length)) {
             return Err(IoBufferError { error, lease });
         }
-        Ok(Self { lease, length })
+        Ok(Self {
+            backing: IoBufferBacking::Owned(lease),
+            length,
+        })
     }
 
     pub const fn len(&self) -> usize {
@@ -180,20 +218,44 @@ impl IoBuffer {
     }
 
     pub fn as_slice(&self) -> io::Result<&[u8]> {
-        self.lease.prepared(self.length).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "buffer lease lost its prepared range",
-            )
-        })
+        match &self.backing {
+            IoBufferBacking::Owned(lease) => lease.prepared(self.length).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "buffer lease lost its prepared range",
+                )
+            }),
+            IoBufferBacking::Shared { buffer, offset } => {
+                // SAFETY: `for_shared_write` verified bounds and immutability
+                // of `offset..offset + self.length` while this `IoBuffer` lives.
+                Ok(unsafe { buffer.slice_unchecked(*offset, self.length) })
+            }
+        }
     }
 
     fn read_target(&self) -> *mut u8 {
-        self.lease.as_mut_ptr()
+        match &self.backing {
+            IoBufferBacking::Owned(lease) => lease.as_mut_ptr(),
+            IoBufferBacking::Shared { .. } => {
+                unreachable!("read operations always own an exclusive BufferLease")
+            }
+        }
+    }
+
+    fn mark_initialized(&mut self, length: usize) -> bool {
+        match &mut self.backing {
+            IoBufferBacking::Owned(lease) => lease.mark_initialized(length),
+            IoBufferBacking::Shared { .. } => false,
+        }
     }
 
     pub fn into_lease(self) -> BufferLease {
-        self.lease
+        match self.backing {
+            IoBufferBacking::Owned(lease) => lease,
+            IoBufferBacking::Shared { .. } => {
+                panic!("cannot extract an exclusive BufferLease from a shared write IoBuffer")
+            }
+        }
     }
 }
 
@@ -209,6 +271,10 @@ impl fmt::Debug for IoBuffer {
 
 pub struct IoBufferError {
     pub error: io::Error,
+    #[expect(
+        dead_code,
+        reason = "retains ownership of the rejected lease for caller recovery or drop"
+    )]
     pub lease: BufferLease,
 }
 
@@ -295,7 +361,7 @@ impl IoOperation {
     fn mark_completed_read(&mut self, bytes_transferred: usize) -> io::Result<()> {
         match self {
             Self::Read { buffer, .. } if bytes_transferred == buffer.len() => {
-                if !buffer.lease.mark_initialized(bytes_transferred) {
+                if !buffer.mark_initialized(bytes_transferred) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "I/O completion exceeds the owned buffer",
