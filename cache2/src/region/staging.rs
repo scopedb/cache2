@@ -32,16 +32,17 @@
 
 use std::error;
 use std::fmt;
-use std::hint::spin_loop;
 use std::mem;
 use std::sync::Arc;
+use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::thread;
 
 use crate::checksum::crc32c;
 use crate::io::engine::IoBuffer;
@@ -528,6 +529,73 @@ enum RecordFit {
     Full,
 }
 
+const READER_STRIPE_COUNT: usize = 64;
+const SLOT_COUNT: usize = 2;
+const SLOT_NONE: u64 = 0b11;
+const SLOT_MASK: u64 = 0b11;
+const ACTIVE_SLOT_SHIFT: u32 = 0;
+const FLUSHING_SLOT_SHIFT: u32 = 2;
+const EPOCH_SHIFT: u32 = 4;
+const EPOCH_MASK: u64 = (1_u64 << (u64::BITS - EPOCH_SHIFT)) - 1;
+
+const SLOT_LIFECYCLE_LIVE: u32 = 0;
+const SLOT_LIFECYCLE_DRAINING: u32 = 1;
+const SLOT_LIFECYCLE_SPARE_IDLE: u32 = 2;
+
+static NEXT_READER_STRIPE: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static READER_STRIPE: usize =
+        NEXT_READER_STRIPE.fetch_add(1, Ordering::Relaxed) % READER_STRIPE_COUNT;
+}
+
+#[inline]
+fn current_reader_stripe() -> usize {
+    READER_STRIPE.try_with(|stripe| *stripe).unwrap_or(0)
+}
+
+#[inline]
+const fn next_epoch(epoch: u64) -> u64 {
+    epoch.wrapping_add(1) & EPOCH_MASK
+}
+
+#[inline]
+const fn pack_lookup_word(epoch: u64, active: Option<usize>, flushing: Option<usize>) -> u64 {
+    let active_bits = match active {
+        Some(idx) => (idx as u64) & SLOT_MASK,
+        None => SLOT_NONE,
+    };
+    let flushing_bits = match flushing {
+        Some(idx) => (idx as u64) & SLOT_MASK,
+        None => SLOT_NONE,
+    };
+    ((epoch & EPOCH_MASK) << EPOCH_SHIFT)
+        | (flushing_bits << FLUSHING_SLOT_SHIFT)
+        | (active_bits << ACTIVE_SLOT_SHIFT)
+}
+
+#[inline]
+const fn unpack_lookup_word(word: u64) -> (Option<usize>, Option<usize>) {
+    let active_bits = (word >> ACTIVE_SLOT_SHIFT) & SLOT_MASK;
+    let flushing_bits = (word >> FLUSHING_SLOT_SHIFT) & SLOT_MASK;
+    let active = if active_bits < SLOT_COUNT as u64 {
+        Some(active_bits as usize)
+    } else {
+        None
+    };
+    let flushing = if flushing_bits < SLOT_COUNT as u64 {
+        Some(flushing_bits as usize)
+    } else {
+        None
+    };
+    (active, flushing)
+}
+
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+type SpareReadyNotifier = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum InFlightMode {
     Partial {
@@ -536,8 +604,12 @@ enum InFlightMode {
         snapshot_physical_record_count: u32,
         used_tail_buffer: bool,
     },
-    FullSeal,
-    WarmCloseSeal,
+    FullSeal {
+        slot_idx: usize,
+    },
+    WarmCloseSeal {
+        slot_idx: usize,
+    },
 }
 
 struct InFlightFlush {
@@ -545,15 +617,105 @@ struct InFlightFlush {
     mode: InFlightMode,
 }
 
-struct ShardLookupSlots {
-    active: Option<Arc<MemTableBuffer>>,
-    flushing: Option<Arc<MemTableBuffer>>,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DrainTarget {
+    None,
+    ReturnToSpare,
+    WarmCloseWait,
+}
+
+struct StagingBufferSlot {
+    buffer: Arc<MemTableBuffer>,
+    lifecycle: CachePadded<AtomicU32>,
+    reader_stripes: Box<[CachePadded<AtomicU64>; READER_STRIPE_COUNT]>,
+}
+
+impl StagingBufferSlot {
+    fn try_new(
+        buffer: Arc<MemTableBuffer>,
+        initial_lifecycle: u32,
+    ) -> Result<Self, ManagedMemoryError> {
+        let mut stripes = Vec::new();
+        stripes
+            .try_reserve_exact(READER_STRIPE_COUNT)
+            .map_err(|_| ManagedMemoryError::Allocation)?;
+        stripes.resize_with(READER_STRIPE_COUNT, || CachePadded(AtomicU64::new(0)));
+        let reader_stripes: Box<[CachePadded<AtomicU64>; READER_STRIPE_COUNT]> = stripes
+            .into_boxed_slice()
+            .try_into()
+            .map_err(|_| ManagedMemoryError::Allocation)?;
+        Ok(Self {
+            buffer,
+            lifecycle: CachePadded(AtomicU32::new(initial_lifecycle)),
+            reader_stripes,
+        })
+    }
+
+    #[inline]
+    fn total_readers_seqcst(&self) -> u64 {
+        let mut total = 0_u64;
+        for stripe in self.reader_stripes.iter() {
+            total = total.wrapping_add(stripe.0.load(Ordering::SeqCst));
+        }
+        total
+    }
+}
+
+struct SlotReadGuard<'a> {
+    shard: &'a ShardStaging,
+    slot_idx: usize,
+    stripe: usize,
+}
+
+impl SlotReadGuard<'_> {
+    #[inline]
+    fn buffer(&self) -> &MemTableBuffer {
+        &self.shard.slots[self.slot_idx].buffer
+    }
+}
+
+impl Drop for SlotReadGuard<'_> {
+    fn drop(&mut self) {
+        let slot = &self.shard.slots[self.slot_idx];
+        slot.reader_stripes[self.stripe]
+            .0
+            .fetch_sub(1, Ordering::SeqCst);
+        if slot.lifecycle.0.load(Ordering::SeqCst) == SLOT_LIFECYCLE_DRAINING {
+            try_complete_slot_drain(self.shard, self.slot_idx);
+        }
+    }
+}
+
+#[inline]
+fn try_enter_slot(
+    shard: &ShardStaging,
+    slot_idx: usize,
+    stripe: usize,
+    expected_word: u64,
+) -> Option<SlotReadGuard<'_>> {
+    let slot = &shard.slots[slot_idx];
+    slot.reader_stripes[stripe].0.fetch_add(1, Ordering::SeqCst);
+    let guard = SlotReadGuard {
+        shard,
+        slot_idx,
+        stripe,
+    };
+    if slot.lifecycle.0.load(Ordering::SeqCst) == SLOT_LIFECYCLE_LIVE
+        && shard.lookup_word.0.load(Ordering::Acquire) == expected_word
+    {
+        Some(guard)
+    } else {
+        drop(guard);
+        None
+    }
 }
 
 struct ShardState {
-    active: Option<Arc<MemTableBuffer>>,
+    active_slot: Option<usize>,
+    spare_slot: Option<usize>,
+    drain_targets: [DrainTarget; SLOT_COUNT],
+    lookup_epoch: u64,
     cursor: ActiveCursor,
-    spare: Option<Arc<MemTableBuffer>>,
     tail_page_buffer: Option<BufferLease>,
     in_flight: Option<InFlightFlush>,
     failed: bool,
@@ -561,8 +723,11 @@ struct ShardState {
 }
 
 struct ShardStaging {
-    lookup_slots: Mutex<ShardLookupSlots>,
+    lookup_word: CachePadded<AtomicU64>,
+    slots: [StagingBufferSlot; SLOT_COUNT],
     state: Mutex<ShardState>,
+    slot_drained: Condvar,
+    spare_ready_notify: OnceLock<SpareReadyNotifier>,
 }
 
 /// Shard-local, fixed-memory two-ended MemTable staging.
@@ -622,23 +787,31 @@ impl AppendStaging {
             .try_reserve_exact(shard_count)
             .map_err(|_| ManagedMemoryError::Allocation)?;
         for _ in 0..shard_count {
-            let active = Arc::new(MemTableBuffer::try_new(chunk_bytes)?);
-            let spare = Arc::new(MemTableBuffer::try_new(chunk_bytes)?);
+            let slot0 = StagingBufferSlot::try_new(
+                Arc::new(MemTableBuffer::try_new(chunk_bytes)?),
+                SLOT_LIFECYCLE_LIVE,
+            )?;
+            let slot1 = StagingBufferSlot::try_new(
+                Arc::new(MemTableBuffer::try_new(chunk_bytes)?),
+                SLOT_LIFECYCLE_SPARE_IDLE,
+            )?;
             let tail_page_buffer = BufferLease::try_fixed(BUFFER_ALIGNMENT)?;
             shards.push(ShardStaging {
-                lookup_slots: Mutex::new(ShardLookupSlots {
-                    active: Some(Arc::clone(&active)),
-                    flushing: None,
-                }),
+                lookup_word: CachePadded(AtomicU64::new(pack_lookup_word(0, Some(0), None))),
+                slots: [slot0, slot1],
                 state: Mutex::new(ShardState {
-                    active: Some(active),
+                    active_slot: Some(0),
+                    spare_slot: Some(1),
+                    drain_targets: [DrainTarget::None; SLOT_COUNT],
+                    lookup_epoch: 0,
                     cursor: ActiveCursor::default(),
-                    spare: Some(spare),
                     tail_page_buffer: Some(tail_page_buffer),
                     in_flight: None,
                     failed: false,
                     closed: false,
                 }),
+                slot_drained: Condvar::new(),
+                spare_ready_notify: OnceLock::new(),
             });
         }
 
@@ -648,6 +821,14 @@ impl AppendStaging {
             region_size,
             reservation,
         })
+    }
+
+    /// Registers a per-shard callback invoked when an asynchronously draining
+    /// slot finishes and restores the shard's `spare` buffer.
+    pub fn set_spare_ready_notifier(&self, shard_id: usize, notifier: SpareReadyNotifier) {
+        if let Some(shard) = self.shards.get(shard_id) {
+            let _ = shard.spare_ready_notify.set(notifier);
+        }
     }
 
     pub const fn chunk_bytes(&self) -> usize {
@@ -694,10 +875,10 @@ impl AppendStaging {
                 "restored tail bytes exceed data_end",
             ));
         }
-        let active = state
-            .active
-            .as_ref()
+        let active_idx = state
+            .active_slot
             .ok_or(StagingError::Invariant("staging lost active buffer"))?;
+        let active = &shard.slots[active_idx].buffer;
         // SAFETY: startup restore runs before any worker or reader starts.
         unsafe {
             if !restored.tail_bytes.is_empty() {
@@ -724,8 +905,9 @@ impl AppendStaging {
 
     /// Lock-free volatile lookup for one key routed to `shard_id`.
     ///
-    /// Probes `active` first, then `flushing`. Never blocks on I/O or shard
-    /// write locks.
+    /// Probes `active` first, then `flushing` only on `active` miss. Uses a
+    /// generation-tagged lookup word and 64 cache-line-padded reader stripes
+    /// with zero mutexes or `Arc::clone` on the read path.
     pub fn lookup_volatile<R>(
         &self,
         shard_id: usize,
@@ -736,20 +918,31 @@ impl AppendStaging {
         let Some(shard) = self.shards.get(shard_id) else {
             return VolatileLookup::Miss;
         };
-        let (active, flushing) = {
-            let slots = lock_unpoisoned(&shard.lookup_slots);
-            (slots.active.clone(), slots.flushing.clone())
-        };
-        if let Some(active) = active {
-            match active.probe_volatile(hash, key, &mut on_hit) {
-                VolatileLookup::Miss => {}
-                found => return found,
+        let stripe = current_reader_stripe();
+        loop {
+            let word = shard.lookup_word.0.load(Ordering::Acquire);
+            let (active_idx, flushing_idx) = unpack_lookup_word(word);
+
+            if let Some(slot_idx) = active_idx {
+                let Some(guard) = try_enter_slot(shard, slot_idx, stripe, word) else {
+                    continue;
+                };
+                match guard.buffer().probe_volatile(hash, key, &mut on_hit) {
+                    VolatileLookup::Miss => {}
+                    found => return found,
+                }
+                drop(guard);
             }
+
+            if let Some(slot_idx) = flushing_idx {
+                let Some(guard) = try_enter_slot(shard, slot_idx, stripe, word) else {
+                    continue;
+                };
+                return guard.buffer().probe_volatile(hash, key, &mut on_hit);
+            }
+
+            return VolatileLookup::Miss;
         }
-        if let Some(flushing) = flushing {
-            return flushing.probe_volatile(hash, key, on_hit);
-        }
-        VolatileLookup::Miss
     }
 
     /// Checks whether `shard_id` currently holds any unflushed volatile entry
@@ -760,23 +953,30 @@ impl AppendStaging {
             .shards
             .get(shard_id)
             .ok_or(StagingError::InvalidShard)?;
-        let (active, flushing) = {
-            let slots = lock_unpoisoned(&shard.lookup_slots);
-            (slots.active.clone(), slots.flushing.clone())
-        };
-        if active
-            .as_ref()
-            .is_some_and(|buffer| buffer.has_unflushed_hash(hash))
-        {
-            return Ok(true);
+        let stripe = current_reader_stripe();
+        loop {
+            let word = shard.lookup_word.0.load(Ordering::Acquire);
+            let (active_idx, flushing_idx) = unpack_lookup_word(word);
+
+            if let Some(slot_idx) = active_idx {
+                let Some(guard) = try_enter_slot(shard, slot_idx, stripe, word) else {
+                    continue;
+                };
+                if guard.buffer().has_unflushed_hash(hash) {
+                    return Ok(true);
+                }
+                drop(guard);
+            }
+
+            if let Some(slot_idx) = flushing_idx {
+                let Some(guard) = try_enter_slot(shard, slot_idx, stripe, word) else {
+                    continue;
+                };
+                return Ok(guard.buffer().has_unflushed_hash(hash));
+            }
+
+            return Ok(false);
         }
-        if flushing
-            .as_ref()
-            .is_some_and(|buffer| buffer.has_unflushed_hash(hash))
-        {
-            return Ok(true);
-        }
-        Ok(false)
     }
 
     /// Checks whether the active MemTable can admit `record_bytes` under the
@@ -802,7 +1002,7 @@ impl AppendStaging {
             .ok_or(StagingError::InvalidShard)?;
         let state = lock_unpoisoned(&shard.state);
         ensure_open(&state)?;
-        if state.active.is_none() {
+        if state.active_slot.is_none() {
             return Err(StagingError::WouldBlock);
         }
         match state.cursor.can_fit_record(self.region_size, record_bytes) {
@@ -898,10 +1098,11 @@ impl AppendStaging {
             return Ok(StageAppend::NeedsSeal);
         }
 
-        let ShardState { active, cursor, .. } = &mut *state;
-        let active = active
-            .as_ref()
+        let active_idx = state
+            .active_slot
             .ok_or(StagingError::Invariant("staging active lost its buffer"))?;
+        let active = &shard.slots[active_idx].buffer;
+        let cursor = &mut state.cursor;
         let offset = receipt.offset as usize;
         let len = receipt.record_bytes as usize;
         let previous_unflushed = cursor.unflushed_bytes();
@@ -1044,17 +1245,24 @@ impl AppendStaging {
             .shards
             .get(shard_id)
             .ok_or(StagingError::InvalidShard)?;
-        let flushing_active = lock_unpoisoned(&shard.lookup_slots).flushing.is_some();
         let mut state = lock_unpoisoned(&shard.state);
         ensure_open(&state)?;
-        let ShardState { active, cursor, .. } = &mut *state;
-        let has_unflushed = cursor.unflushed_entries() > 0;
+        let flushing_active = matches!(
+            state.in_flight,
+            Some(InFlightFlush {
+                mode: InFlightMode::FullSeal { .. },
+                ..
+            })
+        );
+        let has_unflushed = state.cursor.unflushed_entries() > 0;
         if !force && !has_unflushed && !flushing_active {
             return Ok(TombstoneAppend::NotNeeded);
         }
-        let Some(active) = active.as_ref() else {
+        let Some(active_idx) = state.active_slot else {
             return Err(StagingError::WouldBlock);
         };
+        let active = &shard.slots[active_idx].buffer;
+        let cursor = &mut state.cursor;
         if cursor.footerless {
             if active.single_record_hash.load(Ordering::Acquire) == hash {
                 active.single_record_deleted.store(true, Ordering::SeqCst);
@@ -1111,12 +1319,10 @@ impl AppendStaging {
         if state.cursor.unflushed_entries() == 0 {
             return Ok(None);
         }
-        let active = Arc::clone(
-            state
-                .active
-                .as_ref()
-                .ok_or(StagingError::Invariant("staging active lost its buffer"))?,
-        );
+        let active_idx = state
+            .active_slot
+            .ok_or(StagingError::Invariant("staging active lost its buffer"))?;
+        let active = Arc::clone(&shard.slots[active_idx].buffer);
         let region_id = state.cursor.region_id;
         let start_logical = u64::from(state.cursor.flushed_data_cursor);
         let end_logical = u64::from(state.cursor.data_end);
@@ -1235,16 +1441,14 @@ impl AppendStaging {
         if state.cursor.is_empty() {
             return Ok(None);
         }
-        let Some(spare) = state.spare.take() else {
+        let Some(spare_idx) = state.spare_slot else {
             return Err(StagingError::WouldBlock);
         };
-        let active = match state.active.take() {
-            Some(active) => active,
-            None => {
-                state.spare = Some(spare);
-                return Err(StagingError::Invariant("staging active lost its buffer"));
-            }
-        };
+        let active_idx = state
+            .active_slot
+            .ok_or(StagingError::Invariant("staging active lost its buffer"))?;
+        debug_assert_ne!(active_idx, spare_idx);
+        let active = &shard.slots[active_idx].buffer;
 
         let region_id = state.cursor.region_id;
         let region_generation = state.cursor.region_generation;
@@ -1313,26 +1517,19 @@ impl AppendStaging {
             (self.chunk_bytes, footer_len, entry_count)
         };
 
-        let span = match make_span(
+        let span = make_span(
             region_id,
             u64::from(flushed_data_cursor),
             used_offset as u64,
             delta_live,
             max_seqno,
             footer_len,
-        ) {
-            Ok(span) => span,
-            Err(error) => {
-                state.active = Some(active);
-                state.spare = Some(spare);
-                return Err(error);
-            }
-        };
+        )?;
 
         let write_start = align_down_4k(flushed_data_cursor as usize);
         let segment = if used_offset > write_start {
             // SAFETY: `active` is moving to `flushing` and will never be
-            // written again until recycled after I/O completion and strong_count == 1.
+            // written again until recycled after I/O completion and reader drain.
             let buffer = unsafe {
                 IoBuffer::for_shared_write(
                     Arc::clone(&active.data),
@@ -1352,19 +1549,26 @@ impl AppendStaging {
 
         let reinsert_overrides = mem::take(&mut state.cursor.reinsert_overrides);
         state.cursor.reset();
-        state.active = Some(Arc::clone(&spare));
-        {
-            let mut slots = lock_unpoisoned(&shard.lookup_slots);
-            slots.flushing = Some(Arc::clone(&active));
-            slots.active = Some(spare);
-        }
+        state.spare_slot = None;
+        state.active_slot = Some(spare_idx);
+        shard.slots[spare_idx]
+            .lifecycle
+            .0
+            .store(SLOT_LIFECYCLE_LIVE, Ordering::SeqCst);
+        state.lookup_epoch = next_epoch(state.lookup_epoch);
+        shard.lookup_word.0.store(
+            pack_lookup_word(state.lookup_epoch, Some(spare_idx), Some(active_idx)),
+            Ordering::Release,
+        );
         state.in_flight = Some(InFlightFlush {
             span,
-            mode: InFlightMode::FullSeal,
+            mode: InFlightMode::FullSeal {
+                slot_idx: active_idx,
+            },
         });
         Ok(Some(StagedFlush {
             span,
-            buffer: active,
+            buffer: Arc::clone(active),
             kind: FlushKind::FullSeal { segment },
             footer_base_offset: self.chunk_bytes,
             publish_start_entry: publish_start,
@@ -1374,10 +1578,10 @@ impl AppendStaging {
         }))
     }
 
-    /// Detaches the active MemTable during `close_warm()`, waits for all
-    /// in-flight volatile readers to release their `Arc`, compacts its footer
-    /// to `used_offset = align_up_4k(data_end + footer_len)`, and returns one
-    /// final aligned write segment.
+    /// Detaches the active MemTable during `close_warm()`, waits via condvar
+    /// for all in-flight volatile readers on that slot to exit, compacts its
+    /// footer to `used_offset = align_up_4k(data_end + footer_len)`, and
+    /// returns one final aligned write segment.
     pub fn take_warm_close_seal(
         &self,
         shard_id: usize,
@@ -1388,7 +1592,8 @@ impl AppendStaging {
             .get(shard_id)
             .ok_or(StagingError::InvalidShard)?;
         let (
-            mut active,
+            active_idx,
+            active,
             region_id,
             region_generation,
             data_end,
@@ -1410,14 +1615,10 @@ impl AppendStaging {
             if !state.cursor.has_unsealed_data_for_warm_close() {
                 return Ok(None);
             }
-            let active = state
-                .active
+            let active_idx = state
+                .active_slot
                 .take()
                 .ok_or(StagingError::Invariant("staging active lost its buffer"))?;
-            {
-                let mut slots = lock_unpoisoned(&shard.lookup_slots);
-                slots.active = None;
-            }
             let region_id = state.cursor.region_id;
             let region_generation = state.cursor.region_generation;
             let data_end = state.cursor.data_end;
@@ -1433,7 +1634,34 @@ impl AppendStaging {
             let footerless_single = state.cursor.footerless_single;
             let reinsert_overrides = mem::take(&mut state.cursor.reinsert_overrides);
             state.cursor.reset();
+
+            // Detach from lookup_word and transition to DRAINING with SeqCst
+            // Dekker ordering before checking reader stripes.
+            state.lookup_epoch = next_epoch(state.lookup_epoch);
+            shard.lookup_word.0.store(
+                pack_lookup_word(state.lookup_epoch, None, None),
+                Ordering::Release,
+            );
+            state.drain_targets[active_idx] = DrainTarget::WarmCloseWait;
+            shard.slots[active_idx]
+                .lifecycle
+                .0
+                .store(SLOT_LIFECYCLE_DRAINING, Ordering::SeqCst);
+            while shard.slots[active_idx].total_readers_seqcst() != 0 {
+                state = wait_unpoisoned(&shard.slot_drained, state);
+            }
+            state.drain_targets[active_idx] = DrainTarget::None;
+
+            let slot = &shard.slots[active_idx];
+            if Arc::strong_count(&slot.buffer) != 1 || Arc::strong_count(&slot.buffer.data) != 1 {
+                state.failed = true;
+                return Err(StagingError::Invariant(
+                    "warm-close staging buffer still referenced",
+                ));
+            }
+            let active = Arc::clone(&slot.buffer);
             (
+                active_idx,
                 active,
                 region_id,
                 region_generation,
@@ -1449,10 +1677,6 @@ impl AppendStaging {
                 reinsert_overrides,
             )
         };
-
-        // Wait for any concurrent volatile `get()` that cloned `active` before
-        // `close_warm()` detached it. Readers hold `Arc` for < 1 us.
-        wait_for_exclusive_buffer(&mut active);
 
         let (used_offset, footer_len, publish_end) = if physical_record_count == 0 {
             (0_usize, 0_u32, entry_count)
@@ -1552,7 +1776,9 @@ impl AppendStaging {
         let mut state = lock_unpoisoned(&shard.state);
         state.in_flight = Some(InFlightFlush {
             span,
-            mode: InFlightMode::WarmCloseSeal,
+            mode: InFlightMode::WarmCloseSeal {
+                slot_idx: active_idx,
+            },
         });
         Ok(Some(StagedFlush {
             span,
@@ -1573,101 +1799,110 @@ impl AppendStaging {
     pub fn finish_success(
         &self,
         span: RegionWriteSpan,
-        mut buffer: Arc<MemTableBuffer>,
+        buffer: Arc<MemTableBuffer>,
         tail_lease: Option<BufferLease>,
     ) -> Result<(), StagingError> {
         let shard = self
             .shards
             .get(span.shard_id)
             .ok_or(StagingError::InvalidShard)?;
-        let mode = {
-            let mut state = lock_unpoisoned(&shard.state);
-            let Some(in_flight) = state.in_flight.take() else {
-                state.failed = true;
-                return Err(StagingError::StaleReceipt);
-            };
-            if in_flight.span != span {
-                state.failed = true;
-                return Err(StagingError::StaleReceipt);
-            }
-            match in_flight.mode {
-                InFlightMode::Partial {
-                    snapshot_data_end,
-                    snapshot_entry_count,
-                    snapshot_physical_record_count,
-                    used_tail_buffer,
-                } => {
-                    if used_tail_buffer {
-                        let Some(lease) = tail_lease else {
-                            state.failed = true;
-                            return Err(StagingError::StaleReceipt);
-                        };
-                        state.tail_page_buffer = Some(lease);
-                    }
-                    state.cursor.flushed_data_cursor = snapshot_data_end;
-                    state.cursor.flushed_entry_count = snapshot_entry_count;
-                    state.cursor.flushed_physical_record_count = snapshot_physical_record_count;
-                    if state.failed {
-                        return Err(StagingError::Failed);
-                    }
-                    if state.closed {
-                        return Err(StagingError::Closed);
-                    }
-                    return Ok(());
-                }
-                mode => mode,
-            }
+        let mut state = lock_unpoisoned(&shard.state);
+        let Some(in_flight) = state.in_flight.take() else {
+            state.failed = true;
+            return Err(StagingError::StaleReceipt);
         };
-
-        match mode {
-            InFlightMode::FullSeal => {
-                // Remove from reader lookup slots first, then wait until all
-                // transient readers drop their Arc before resetting and
-                // returning the buffer to `spare`.
-                {
-                    let mut slots = lock_unpoisoned(&shard.lookup_slots);
-                    slots.flushing = None;
+        if in_flight.span != span {
+            state.failed = true;
+            return Err(StagingError::StaleReceipt);
+        }
+        match in_flight.mode {
+            InFlightMode::Partial {
+                snapshot_data_end,
+                snapshot_entry_count,
+                snapshot_physical_record_count,
+                used_tail_buffer,
+            } => {
+                drop(buffer);
+                if used_tail_buffer {
+                    let Some(lease) = tail_lease else {
+                        state.failed = true;
+                        return Err(StagingError::StaleReceipt);
+                    };
+                    state.tail_page_buffer = Some(lease);
                 }
-                wait_for_exclusive_buffer(&mut buffer);
-                // SAFETY: `wait_for_exclusive_buffer` confirmed unique ownership.
-                unsafe {
-                    buffer.reset_exclusive();
+                state.cursor.flushed_data_cursor = snapshot_data_end;
+                state.cursor.flushed_entry_count = snapshot_entry_count;
+                state.cursor.flushed_physical_record_count = snapshot_physical_record_count;
+            }
+            InFlightMode::FullSeal { slot_idx } => {
+                if !Arc::ptr_eq(&buffer, &shard.slots[slot_idx].buffer) {
+                    state.failed = true;
+                    return Err(StagingError::StaleReceipt);
                 }
-                let mut state = lock_unpoisoned(&shard.state);
-                if state.spare.is_some() {
+                drop(buffer);
+                if state.spare_slot.is_some() {
                     state.failed = true;
                     return Err(StagingError::Invariant(
                         "staging completion found occupied spare buffer",
                     ));
                 }
-                state.spare = Some(buffer);
-                if state.failed {
-                    Err(StagingError::Failed)
-                } else if state.closed {
-                    Err(StagingError::Closed)
-                } else {
-                    Ok(())
+                // Detach from lookup_word first, then transition lifecycle to
+                // DRAINING with SeqCst Dekker ordering before checking readers.
+                // If readers are still active, return immediately without
+                // spinning; the last `SlotReadGuard::drop` completes reset and
+                // returns `spare_slot`.
+                state.lookup_epoch = next_epoch(state.lookup_epoch);
+                shard.lookup_word.0.store(
+                    pack_lookup_word(state.lookup_epoch, state.active_slot, None),
+                    Ordering::Release,
+                );
+                state.drain_targets[slot_idx] = DrainTarget::ReturnToSpare;
+                shard.slots[slot_idx]
+                    .lifecycle
+                    .0
+                    .store(SLOT_LIFECYCLE_DRAINING, Ordering::SeqCst);
+                if shard.slots[slot_idx].total_readers_seqcst() == 0 {
+                    let _ = complete_return_to_spare_locked(shard, &mut state, slot_idx)?;
                 }
             }
-            InFlightMode::WarmCloseSeal => {
-                // Reinstall clean buffer as `active` in case the caller keeps
-                // inspecting staging before drop; session close finishes right after.
-                wait_for_exclusive_buffer(&mut buffer);
-                // SAFETY: `wait_for_exclusive_buffer` confirmed unique ownership.
+            InFlightMode::WarmCloseSeal { slot_idx } => {
+                if !Arc::ptr_eq(&buffer, &shard.slots[slot_idx].buffer) {
+                    state.failed = true;
+                    return Err(StagingError::StaleReceipt);
+                }
+                drop(buffer);
+                let slot = &shard.slots[slot_idx];
+                if slot.total_readers_seqcst() != 0
+                    || Arc::strong_count(&slot.buffer) != 1
+                    || Arc::strong_count(&slot.buffer.data) != 1
+                {
+                    state.failed = true;
+                    return Err(StagingError::Invariant(
+                        "warm-close staging buffer still referenced on completion",
+                    ));
+                }
+                // SAFETY: `take_warm_close_seal` detached this slot and waited
+                // until all readers exited; both strong counts are confirmed 1.
                 unsafe {
-                    buffer.reset_exclusive();
+                    slot.buffer.reset_exclusive();
                 }
-                let mut state = lock_unpoisoned(&shard.state);
-                state.active = Some(buffer);
-                if state.failed {
-                    Err(StagingError::Failed)
-                } else if state.closed {
-                    Err(StagingError::Closed)
-                } else {
-                    Ok(())
-                }
+                slot.lifecycle
+                    .0
+                    .store(SLOT_LIFECYCLE_LIVE, Ordering::SeqCst);
+                state.active_slot = Some(slot_idx);
+                state.lookup_epoch = next_epoch(state.lookup_epoch);
+                shard.lookup_word.0.store(
+                    pack_lookup_word(state.lookup_epoch, Some(slot_idx), None),
+                    Ordering::Release,
+                );
             }
-            InFlightMode::Partial { .. } => unreachable!("handled above"),
+        }
+        if state.failed {
+            Err(StagingError::Failed)
+        } else if state.closed {
+            Err(StagingError::Closed)
+        } else {
+            Ok(())
         }
     }
 
@@ -1680,18 +1915,27 @@ impl AppendStaging {
             .shards
             .get(span.shard_id)
             .ok_or(StagingError::InvalidShard)?;
-        {
-            let mut slots = lock_unpoisoned(&shard.lookup_slots);
-            slots.flushing = None;
-        }
         let mut state = lock_unpoisoned(&shard.state);
         state.failed = true;
-        if let Some(in_flight) = state.in_flight.take()
-            && in_flight.span == span
-            && let Some(lease) = tail_lease
-        {
-            state.tail_page_buffer = Some(lease);
+        state.lookup_epoch = next_epoch(state.lookup_epoch);
+        shard.lookup_word.0.store(
+            pack_lookup_word(state.lookup_epoch, state.active_slot, None),
+            Ordering::Release,
+        );
+        if let Some(in_flight) = state.in_flight.take() {
+            if let InFlightMode::FullSeal { slot_idx } = in_flight.mode {
+                shard.slots[slot_idx]
+                    .lifecycle
+                    .0
+                    .store(SLOT_LIFECYCLE_DRAINING, Ordering::SeqCst);
+            }
+            if in_flight.span == span
+                && let Some(lease) = tail_lease
+            {
+                state.tail_page_buffer = Some(lease);
+            }
         }
+        shard.slot_drained.notify_all();
         Ok(())
     }
 
@@ -1766,21 +2010,80 @@ fn validate_volatile_record<'a>(
     Some((&record[key_end..payload_end], header.seqno))
 }
 
-fn wait_for_exclusive_buffer(buffer: &mut Arc<MemTableBuffer>) {
-    let mut spins = 0_u32;
-    loop {
-        if let Some(inner) = Arc::get_mut(buffer)
-            && Arc::get_mut(&mut inner.data).is_some()
-        {
+fn complete_return_to_spare_locked(
+    shard: &ShardStaging,
+    state: &mut ShardState,
+    slot_idx: usize,
+) -> Result<Option<SpareReadyNotifier>, StagingError> {
+    let slot = &shard.slots[slot_idx];
+    if Arc::strong_count(&slot.buffer) != 1 || Arc::strong_count(&slot.buffer.data) != 1 {
+        state.failed = true;
+        return Err(StagingError::Invariant(
+            "staging buffer still referenced after readers drained",
+        ));
+    }
+    // SAFETY: `slot_idx` was detached from `lookup_word`, its lifecycle is
+    // `DRAINING`, all 64 reader stripes summed to 0 under SeqCst Dekker
+    // ordering, and both `slot.buffer` and `slot.buffer.data` have sole
+    // strong ownership (strong_count == 1).
+    unsafe {
+        slot.buffer.reset_exclusive();
+    }
+    slot.lifecycle
+        .0
+        .store(SLOT_LIFECYCLE_SPARE_IDLE, Ordering::Release);
+    state.drain_targets[slot_idx] = DrainTarget::None;
+    if state.spare_slot.is_some() {
+        state.failed = true;
+        return Err(StagingError::Invariant(
+            "staging completion found occupied spare buffer",
+        ));
+    }
+    state.spare_slot = Some(slot_idx);
+    shard.slot_drained.notify_all();
+    Ok(shard.spare_ready_notify.get().cloned())
+}
+
+fn try_complete_slot_drain(shard: &ShardStaging, slot_idx: usize) {
+    let notify = {
+        let mut state = lock_unpoisoned(&shard.state);
+        let target = state.drain_targets[slot_idx];
+        if target == DrainTarget::None {
             return;
         }
-        if spins < 64 {
-            spin_loop();
-            spins += 1;
-        } else {
-            thread::yield_now();
+        let slot = &shard.slots[slot_idx];
+        if slot.lifecycle.0.load(Ordering::SeqCst) != SLOT_LIFECYCLE_DRAINING {
+            return;
         }
+        if slot.total_readers_seqcst() != 0 {
+            return;
+        }
+        match target {
+            DrainTarget::None => return,
+            DrainTarget::WarmCloseWait => {
+                shard.slot_drained.notify_all();
+                None
+            }
+            DrainTarget::ReturnToSpare => {
+                match complete_return_to_spare_locked(shard, &mut state, slot_idx) {
+                    Ok(notify) => notify,
+                    Err(_) => {
+                        shard.slot_drained.notify_all();
+                        None
+                    }
+                }
+            }
+        }
+    };
+    if let Some(notify) = notify {
+        notify();
     }
+}
+
+fn wait_unpoisoned<'a, T>(condvar: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+    condvar
+        .wait(guard)
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn ensure_open(state: &ShardState) -> Result<(), StagingError> {
@@ -2407,5 +2710,332 @@ mod tests {
         staging
             .finish_success(warm_job.span, warm_job.buffer, None)
             .unwrap();
+    }
+
+    #[test]
+    fn slow_reader_does_not_block_full_seal_finish_and_restores_spare_asynchronously() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+        use std::time::Instant;
+
+        let region_bytes = 64 * 1024;
+        let managed = managed_memory(4 * 1024 * 1024);
+        let staging = Arc::new(
+            AppendStaging::try_new(1, region_bytes, region_bytes as u64, &managed).unwrap(),
+        );
+        let spare_notified = Arc::new(AtomicUsize::new(0));
+        {
+            let notified = Arc::clone(&spare_notified);
+            staging.set_spare_ready_notifier(
+                0,
+                Arc::new(move || {
+                    notified.fetch_add(1, Ordering::SeqCst);
+                }),
+            );
+        }
+
+        let make_span = |region_id, start, end, live, max_seqno, footer_len| {
+            Ok(RegionWriteSpan {
+                shard_id: 0,
+                region_id,
+                start_offset: start,
+                end_offset: end,
+                record_count: live,
+                max_seqno,
+                footer_len,
+                seal: true,
+            })
+        };
+
+        let key1 = b"slow-reader-key-1";
+        let val1 = b"slow-reader-value-1";
+        let hash1 = hash_key(1, key1);
+        let len1 = required_record_bytes(key1.len(), val1.len()).unwrap();
+        let receipt1 = RegionAppendReservation {
+            shard_id: 0,
+            region_id: 1,
+            region_created_seqno: 1,
+            offset: 0,
+            record_bytes: len1,
+            seqno: 10,
+        };
+        let payload1 = RecordPayload::new(key1, val1);
+        staging
+            .encode_reserved(receipt1, hash1, None, |dst| {
+                encode_value_into_hashed(dst, receipt1, hash1, len1, &payload1)
+            })
+            .unwrap();
+
+        // Seal slot 0 -> moves to `flushing`; slot 1 becomes `active`.
+        let seal1 = staging.take_full_seal(0, make_span).unwrap().unwrap();
+        drop(seal1.kind);
+
+        // Spawn a reader that enters slot 0 (`flushing`) and blocks inside
+        // `on_hit` for at least 50 ms until released.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let reader_staging = Arc::clone(&staging);
+        let reader = thread::spawn(move || {
+            reader_staging.lookup_volatile(0, hash1, key1, |value, seqno| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                thread::sleep(Duration::from_millis(50));
+                (value.to_vec(), seqno)
+            })
+        });
+
+        entered_rx.recv().unwrap();
+
+        // `finish_success` must detach slot 0 and return immediately without
+        // waiting on the 50 ms slow reader.
+        let finish_started = Instant::now();
+        staging
+            .finish_success(seal1.span, seal1.buffer, None)
+            .unwrap();
+        let finish_elapsed = finish_started.elapsed();
+        assert!(
+            finish_elapsed < Duration::from_millis(25),
+            "finish_success unexpectedly blocked on slow reader: {finish_elapsed:?}"
+        );
+        assert_eq!(spare_notified.load(Ordering::SeqCst), 0);
+
+        // Detached slot 0 is no longer visible via volatile lookup, while new
+        // writes into slot 1 (`active`) continue normally.
+        assert_eq!(
+            staging.lookup_volatile(0, hash1, key1, |v, s| (v.to_vec(), s)),
+            VolatileLookup::Miss
+        );
+        let key2 = b"next-active-key-2";
+        let val2 = b"next-active-value-2";
+        let hash2 = hash_key(1, key2);
+        let len2 = required_record_bytes(key2.len(), val2.len()).unwrap();
+        let receipt2 = RegionAppendReservation {
+            shard_id: 0,
+            region_id: 2,
+            region_created_seqno: 2,
+            offset: 0,
+            record_bytes: len2,
+            seqno: 20,
+        };
+        let payload2 = RecordPayload::new(key2, val2);
+        staging
+            .encode_reserved(receipt2, hash2, None, |dst| {
+                encode_value_into_hashed(dst, receipt2, hash2, len2, &payload2)
+            })
+            .unwrap();
+        assert_eq!(
+            staging.lookup_volatile(0, hash2, key2, |v, s| (v.to_vec(), s)),
+            VolatileLookup::Hit((val2.to_vec(), 20))
+        );
+
+        // Next rotation sees `WouldBlock` until the slow reader releases slot 0.
+        assert!(matches!(
+            staging.take_full_seal(0, make_span),
+            Err(StagingError::WouldBlock)
+        ));
+
+        // Release the slow reader; once it exits, slot 0 must be reset and
+        // returned to `spare_slot` and trigger the spare-ready notifier.
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            reader.join().unwrap(),
+            VolatileLookup::Hit((val1.to_vec(), 10))
+        );
+        assert_eq!(spare_notified.load(Ordering::SeqCst), 1);
+
+        // Rotation now succeeds immediately using the recycled slot 0.
+        let seal2 = staging.take_full_seal(0, make_span).unwrap().unwrap();
+        drop(seal2.kind);
+        staging
+            .finish_success(seal2.span, seal2.buffer, None)
+            .unwrap();
+    }
+
+    #[test]
+    fn warm_close_seal_waits_via_condvar_for_active_reader_without_corruption() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let region_bytes = 64 * 1024;
+        let managed = managed_memory(4 * 1024 * 1024);
+        let staging = Arc::new(
+            AppendStaging::try_new(1, region_bytes, region_bytes as u64, &managed).unwrap(),
+        );
+
+        let key = b"warm-close-reader-key";
+        let val = b"warm-close-reader-value";
+        let hash = hash_key(9, key);
+        let len = required_record_bytes(key.len(), val.len()).unwrap();
+        let receipt = RegionAppendReservation {
+            shard_id: 0,
+            region_id: 1,
+            region_created_seqno: 1,
+            offset: 0,
+            record_bytes: len,
+            seqno: 7,
+        };
+        let payload = RecordPayload::new(key, val);
+        staging
+            .encode_reserved(receipt, hash, None, |dst| {
+                encode_value_into_hashed(dst, receipt, hash, len, &payload)
+            })
+            .unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let reader_staging = Arc::clone(&staging);
+        let reader = thread::spawn(move || {
+            reader_staging.lookup_volatile(0, hash, key, |value, seqno| {
+                entered_tx.send(()).unwrap();
+                thread::sleep(Duration::from_millis(30));
+                (value.to_vec(), seqno)
+            })
+        });
+        entered_rx.recv().unwrap();
+
+        let warm = staging
+            .take_warm_close_seal(0, |region_id, start, end, live, max_seqno, footer_len| {
+                Ok(RegionWriteSpan {
+                    shard_id: 0,
+                    region_id,
+                    start_offset: start,
+                    end_offset: end,
+                    record_count: live,
+                    max_seqno,
+                    footer_len,
+                    seal: true,
+                })
+            })
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            reader.join().unwrap(),
+            VolatileLookup::Hit((val.to_vec(), 7))
+        );
+        let decoded = warm
+            .buffer
+            .entry_at(warm.footer_base_offset, 0)
+            .expect("warm-close footer entry must remain intact");
+        assert_eq!(decoded.key_hash, hash);
+        drop(warm.kind);
+        staging
+            .finish_success(warm.span, warm.buffer, None)
+            .unwrap();
+    }
+
+    #[test]
+    fn concurrent_volatile_lookups_survive_rapid_rotations_and_async_drains() {
+        use std::sync::Barrier;
+        use std::thread;
+        use std::time::Duration;
+
+        let region_bytes = 64 * 1024;
+        let managed = managed_memory(4 * 1024 * 1024);
+        let staging = Arc::new(
+            AppendStaging::try_new(1, region_bytes, region_bytes as u64, &managed).unwrap(),
+        );
+        let done = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(Barrier::new(9));
+
+        let keys: Vec<Vec<u8>> = (0..16_u32)
+            .map(|i| format!("rot-key-{i:02}").into_bytes())
+            .collect();
+        let hashes: Vec<u64> = keys.iter().map(|k| hash_key(42, k)).collect();
+
+        let mut readers = Vec::new();
+        for tid in 0..8_usize {
+            let staging = Arc::clone(&staging);
+            let done = Arc::clone(&done);
+            let start = Arc::clone(&start);
+            let keys = keys.clone();
+            let hashes = hashes.clone();
+            readers.push(thread::spawn(move || {
+                start.wait();
+                let mut iter = 0_usize;
+                while !done.load(Ordering::Relaxed) {
+                    let idx = (tid + iter) % keys.len();
+                    let k = &keys[idx];
+                    let h = hashes[idx];
+                    let res = staging.lookup_volatile(0, h, k, |value, seqno| {
+                        // Occasionally hold the guard briefly to exercise the
+                        // asynchronous slow-reader drain path.
+                        if tid == 0 && iter.is_multiple_of(512) {
+                            thread::sleep(Duration::from_micros(200));
+                        }
+                        assert_eq!(value.len(), 16);
+                        let encoded_idx = u32::from_le_bytes(value[0..4].try_into().unwrap());
+                        let encoded_seq = u64::from_le_bytes(value[8..16].try_into().unwrap());
+                        assert_eq!(encoded_idx as usize, idx);
+                        assert_eq!(encoded_seq, seqno);
+                        seqno
+                    });
+                    if let VolatileLookup::Hit(seqno) = res {
+                        assert!(seqno > 0);
+                    }
+                    iter += 1;
+                }
+            }));
+        }
+
+        let make_span = |region_id, start_off, end_off, live, max_seqno, footer_len| {
+            Ok(RegionWriteSpan {
+                shard_id: 0,
+                region_id,
+                start_offset: start_off,
+                end_offset: end_off,
+                record_count: live,
+                max_seqno,
+                footer_len,
+                seal: true,
+            })
+        };
+
+        start.wait();
+        let mut seqno = 1_u64;
+        for round in 1_u32..=60 {
+            let mut offset = 0_u32;
+            for (idx, (key, &hash)) in keys.iter().zip(&hashes).enumerate() {
+                let mut val = [0_u8; 16];
+                val[0..4].copy_from_slice(&(idx as u32).to_le_bytes());
+                val[8..16].copy_from_slice(&seqno.to_le_bytes());
+                let len = required_record_bytes(key.len(), val.len()).unwrap();
+                let receipt = RegionAppendReservation {
+                    shard_id: 0,
+                    region_id: round,
+                    region_created_seqno: u64::from(round),
+                    offset,
+                    record_bytes: len,
+                    seqno,
+                };
+                let payload = RecordPayload::new(key, &val);
+                staging
+                    .encode_reserved(receipt, hash, None, |dst| {
+                        encode_value_into_hashed(dst, receipt, hash, len, &payload)
+                    })
+                    .unwrap();
+                offset += len;
+                seqno += 1;
+            }
+            let seal = loop {
+                match staging.take_full_seal(0, make_span) {
+                    Ok(Some(job)) => break job,
+                    Err(StagingError::WouldBlock) => {
+                        thread::sleep(Duration::from_micros(50));
+                    }
+                    other => panic!("unexpected take_full_seal result: {:?}", other.err()),
+                }
+            };
+            drop(seal.kind);
+            staging
+                .finish_success(seal.span, seal.buffer, None)
+                .unwrap();
+        }
+
+        done.store(true, Ordering::Relaxed);
+        for reader in readers {
+            reader.join().unwrap();
+        }
     }
 }

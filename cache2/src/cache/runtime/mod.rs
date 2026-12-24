@@ -1185,31 +1185,20 @@ impl CacheRuntime {
             }
         };
         let shard_id = state.regions.append_shard(hash);
+        enum VolatileCopy {
+            Empty { seqno: u64 },
+            Buffered(RegionValue),
+        }
+        // Keep the volatile slot reader guard strictly bounded to copying out
+        // the value bytes; run L1 promotion (shard lock + eviction scan) after
+        // `lookup_volatile` returns so slow promotion cannot block slot drain.
         match state
             .staging
             .lookup_volatile(shard_id, hash, key, |value, seqno| {
-                if let Some(promoted) = state.memory.promote(read_token, hash, key, value, seqno) {
-                    return Ok(Some((CacheRead::PromotedL2(promoted), true)));
-                }
                 if value.is_empty() {
-                    return Ok(Some((CacheRead::VolatileL2(Box::default()), false)));
+                    return Some(VolatileCopy::Empty { seqno });
                 }
-                let Some(mut lease) = state.managed_memory.try_read_buffer(value.len()) else {
-                    if !state.read_wait_timeout.is_zero() {
-                        if state.activity_counters {
-                            state.metrics.record_read_overload();
-                        }
-                        return Err(io::Error::new(
-                            io::ErrorKind::OutOfMemory,
-                            "L2 volatile read could not reserve its bounded buffer",
-                        ));
-                    }
-                    if let Some(activity) = activity {
-                        RuntimeMetrics::increment(&activity.l2_misses);
-                        RuntimeMetrics::increment(&activity.l2_read_memory_misses);
-                    }
-                    return Ok(None);
-                };
+                let mut lease = state.managed_memory.try_read_buffer(value.len())?;
                 // SAFETY: `lease` is exclusively owned and its capacity is rounded
                 // up to `BUFFER_ALIGNMENT >= value.len()`.
                 unsafe {
@@ -1219,12 +1208,37 @@ impl CacheRuntime {
                 }
                 let initialized = lease.mark_initialized(value.len());
                 debug_assert!(initialized);
-                Ok(Some((
-                    CacheRead::L2(RegionValue::from_volatile_buffer(lease, value.len(), seqno)),
-                    false,
+                Some(VolatileCopy::Buffered(RegionValue::from_volatile_buffer(
+                    lease,
+                    value.len(),
+                    seqno,
                 )))
             }) {
-            VolatileLookup::Hit(Ok(Some((read, promoted)))) => {
+            VolatileLookup::Hit(Some(copied)) => {
+                let (read, promoted) = match copied {
+                    VolatileCopy::Empty { seqno } => {
+                        if let Some(promoted) =
+                            state.memory.promote(read_token, hash, key, &[], seqno)
+                        {
+                            (CacheRead::PromotedL2(promoted), true)
+                        } else {
+                            (CacheRead::VolatileL2(Box::default()), false)
+                        }
+                    }
+                    VolatileCopy::Buffered(region_value) => {
+                        let seqno = region_value.seqno();
+                        if let Some(promoted) =
+                            state
+                                .memory
+                                .promote(read_token, hash, key, region_value.value(), seqno)
+                        {
+                            drop(region_value);
+                            (CacheRead::PromotedL2(promoted), true)
+                        } else {
+                            (CacheRead::L2(region_value), false)
+                        }
+                    }
+                };
                 if let Some(activity) = activity {
                     if promoted {
                         RuntimeMetrics::increment(&activity.l1_promotions);
@@ -1234,8 +1248,22 @@ impl CacheRuntime {
                 }
                 return Ok(PreparedGet::Complete(Some(read)));
             }
-            VolatileLookup::Hit(Ok(None)) => return Ok(PreparedGet::Complete(None)),
-            VolatileLookup::Hit(Err(error)) => return Err(error),
+            VolatileLookup::Hit(None) => {
+                if !state.read_wait_timeout.is_zero() {
+                    if state.activity_counters {
+                        state.metrics.record_read_overload();
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::OutOfMemory,
+                        "L2 volatile read could not reserve its bounded buffer",
+                    ));
+                }
+                if let Some(activity) = activity {
+                    RuntimeMetrics::increment(&activity.l2_misses);
+                    RuntimeMetrics::increment(&activity.l2_read_memory_misses);
+                }
+                return Ok(PreparedGet::Complete(None));
+            }
             VolatileLookup::Deleted => {
                 if let Some(activity) = activity {
                     RuntimeMetrics::increment(&activity.l2_misses);
@@ -1753,6 +1781,15 @@ fn start_workers(
             io::Error::new(io::ErrorKind::OutOfMemory, "cannot allocate shard controls")
         })?;
     append_controls.resize_with(shard_count, || Arc::new(AppendWorkerControl::new()));
+    for (shard_id, control) in append_controls.iter().enumerate() {
+        let control = Arc::clone(control);
+        staging.set_spare_ready_notifier(
+            shard_id,
+            Arc::new(move || {
+                let _ = control.notify(WAKE_ROTATE);
+            }),
+        );
+    }
     let fill_control = FillController::new(
         options.fill_control,
         shard_count + reclaim_worker_count,
@@ -4312,6 +4349,41 @@ mod tests {
         if let Some(found) = runtime.get(hot_overwrite_key).unwrap() {
             assert_eq!(found.value(), val_v2.as_slice());
         }
+        session.close_fast().unwrap();
+    }
+
+    #[test]
+    fn volatile_hit_promotes_to_l1_after_releasing_staging_guard_and_transient_lease() {
+        let region_size = 64 * 1024;
+        let (mut session, _dir) = runtime_store(
+            region_size,
+            RuntimeOptions {
+                append_shards: 1,
+                l1_capacity_bytes: 1024 * 1024,
+                write_flush_threshold_bytes: 32 * 1024,
+                ..RuntimeOptions::default()
+            },
+        );
+        let runtime = session.runtime().unwrap();
+        let key = b"volatile-promote-key";
+        let value = vec![0x7C_u8; 4096];
+        eventually_admitted(|| runtime.put_l2(key, &value));
+        let _gate = runtime.regions().lock_append_for_test(0);
+        let hash = hash_key(runtime.data.hash_seed, key);
+        assert!(runtime.state.staging.has_unflushed_hash(0, hash).unwrap());
+
+        let before_bytes = runtime.state.managed_memory.snapshot().current_bytes;
+        let read = runtime.get(key).unwrap().unwrap();
+        assert!(matches!(read, CacheRead::PromotedL2(_)));
+        assert_eq!(read.value(), value.as_slice());
+        // The transient volatile read BufferLease must already be released once
+        // promotion to L1 succeeds, even while `read` is still held by caller.
+        assert_eq!(
+            runtime.state.managed_memory.snapshot().current_bytes,
+            before_bytes
+        );
+        drop(read);
+        drop(_gate);
         session.close_fast().unwrap();
     }
 }
