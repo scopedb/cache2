@@ -374,6 +374,13 @@ fn storage_with_entry_size_uses_format_v2_physical_density() {
     // 32 MiB Regions hold 481 Format v2 page-aligned 64 KiB records (vs 512 naive).
     assert_eq!(layout.region_count(), 32);
     assert_eq!(layout.index_slots(), 32 * 481 * 2);
+
+    // Reject explicit entry sizes whose encoded record exceeds the Region size.
+    let mut oversized = StorageOptions::with_entry_size(1024 * 1024, 32, 64 * 1024);
+    oversized.region_size_bytes = 32 * 1024;
+    let error = oversized.build().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert_eq!(error.operation(), ErrorOperation::BuildStorage);
 }
 
 #[test]
@@ -383,9 +390,21 @@ fn config_plan_satisfies_budgets_across_small_and_multi_tb_matrix() {
     const GIB_USIZE: usize = 1024 * 1024 * 1024;
     const TIB: u64 = 1024 * GIB;
 
+    // Platform default io_mode: Direct on Linux, Buffered elsewhere.
+    let default_io = CacheConfig::plan(SizingOptions::new(64 * 1024 * 1024, 32 * MIB)).unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(default_io.runtime().io_mode, IoMode::Direct);
+    #[cfg(not(target_os = "linux"))]
+    assert_eq!(default_io.runtime().io_mode, IoMode::Buffered);
+
     let matrix = [
         SizingOptions::new(512 * 1024 * 1024, 32 * MIB).io_mode(IoMode::Buffered),
         SizingOptions::new(10 * GIB, 32 * MIB).io_mode(IoMode::Buffered),
+        SizingOptions::new(4 * TIB, 64 * MIB).io_mode(IoMode::Buffered),
+        SizingOptions::new(u64::MAX, 256 * MIB).io_mode(IoMode::Buffered),
+        SizingOptions::new(4 * GIB, 64 * MIB)
+            .avg_value_bytes(10 * 1024 * 1024)
+            .io_mode(IoMode::Buffered),
         SizingOptions::new(500 * GIB, GIB_USIZE)
             .avg_value_bytes(16 * 1024)
             .io_mode(IoMode::Buffered),

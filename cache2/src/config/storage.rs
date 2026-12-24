@@ -81,8 +81,9 @@ pub fn format_v2_record_stride(
 }
 
 /// Estimates how many Format v2 records physically fit in one Region, accounting
-/// for the 64-byte footer trailer, 16-byte footer entries, 4 KiB alignment at
-/// `>= 64 KiB`, and the single-record footerless boundary.
+/// for the 64-byte footer trailer, 16-byte footer entries, 4 KiB start alignment
+/// at `>= 64 KiB` (including the final record's unpadded tail slack), and the
+/// single-record footerless boundary.
 pub const fn estimate_region_entries(
     region_size_bytes: u64,
     record_bytes: u64,
@@ -91,12 +92,16 @@ pub const fn estimate_region_entries(
     if record_bytes > region_size_bytes {
         return 0;
     }
-    let footer_usable = region_size_bytes.saturating_sub(FOOTER_TRAILER_SIZE as u64);
+    if region_size_bytes < FOOTER_TRAILER_SIZE as u64 {
+        return 1;
+    }
+    let tail_slack = data_stride.saturating_sub(record_bytes);
+    let numerator = (region_size_bytes - FOOTER_TRAILER_SIZE as u64).saturating_add(tail_slack);
     let entry_span = data_stride.saturating_add(FOOTER_ENTRY_SIZE as u64);
     if entry_span == 0 {
         return 0;
     }
-    let with_footer = footer_usable / entry_span;
+    let with_footer = numerator / entry_span;
     if with_footer == 0 { 1 } else { with_footer }
 }
 
@@ -119,25 +124,27 @@ pub struct StorageOptions {
     /// [`Self::avg_value_bytes`], [`Self::region_size_bytes`], and
     /// [`Self::capacity_bytes`].
     pub expected_entries: Option<usize>,
-    /// Expected average key size in bytes (at most 4 KiB) used when
-    /// [`Self::expected_entries`] is `None`. Defaults to 32 bytes.
-    pub avg_key_bytes: usize,
-    /// Expected average value size in bytes used when
-    /// [`Self::expected_entries`] is `None`. Defaults to 16 KiB.
-    pub avg_value_bytes: usize,
+    /// Optional expected average key size in bytes (at most 4 KiB) used when
+    /// [`Self::expected_entries`] is `None`. Defaults to 32 bytes when `None`.
+    pub avg_key_bytes: Option<usize>,
+    /// Optional expected average value size in bytes used when
+    /// [`Self::expected_entries`] is `None`. Defaults to 16 KiB when `None`.
+    pub avg_value_bytes: Option<usize>,
 }
 
 impl StorageOptions {
     /// Selects a Region capacity with default Region and Format v2 index sizing.
     pub const fn new(capacity_bytes: u64) -> Self {
-        Self::with_entry_size(
+        Self {
             capacity_bytes,
-            DEFAULT_AVG_KEY_BYTES,
-            DEFAULT_AVG_VALUE_BYTES,
-        )
+            region_size_bytes: DEFAULT_REGION_SIZE,
+            expected_entries: None,
+            avg_key_bytes: None,
+            avg_value_bytes: None,
+        }
     }
 
-    /// Selects a Region capacity and expected average key and value sizes for
+    /// Selects a Region capacity and explicit average key and value sizes for
     /// Format v2 physical density index estimation.
     pub const fn with_entry_size(
         capacity_bytes: u64,
@@ -148,8 +155,8 @@ impl StorageOptions {
             capacity_bytes,
             region_size_bytes: DEFAULT_REGION_SIZE,
             expected_entries: None,
-            avg_key_bytes,
-            avg_value_bytes,
+            avg_key_bytes: Some(avg_key_bytes),
+            avg_value_bytes: Some(avg_value_bytes),
         }
     }
 
@@ -161,18 +168,25 @@ impl StorageOptions {
     /// # Errors
     ///
     /// Returns [`ErrorOperation::BuildStorage`] if the geometry or index cannot
-    /// be represented, disk accounting overflows, or bounded layout allocation
-    /// fails.
+    /// be represented, an explicit average entry size exceeds the Region size,
+    /// disk accounting overflows, or bounded layout allocation fails.
     pub fn build(self) -> Result<StorageLayout, Error> {
         let build = || {
             let region_count = validate_geometry(self.capacity_bytes, self.region_size_bytes)?;
             let entries = match self.expected_entries {
                 Some(entries) => entries,
                 None => {
+                    let explicit_entry_size =
+                        self.avg_key_bytes.is_some() || self.avg_value_bytes.is_some();
+                    let avg_key_bytes = self.avg_key_bytes.unwrap_or(DEFAULT_AVG_KEY_BYTES);
+                    let avg_value_bytes = self.avg_value_bytes.unwrap_or(DEFAULT_AVG_VALUE_BYTES);
                     let (record_bytes, data_stride) =
-                        format_v2_record_stride(self.avg_key_bytes, self.avg_value_bytes)?;
+                        format_v2_record_stride(avg_key_bytes, avg_value_bytes)?;
                     let per_region =
                         estimate_region_entries(self.region_size_bytes, record_bytes, data_stride);
+                    if per_region == 0 && explicit_entry_size {
+                        return Err(invalid_config("average encoded record exceeds Region size"));
+                    }
                     let total = u64::from(region_count)
                         .checked_mul(per_region)
                         .ok_or_else(|| invalid_config("expected entries overflow"))?;
@@ -354,6 +368,14 @@ mod tests {
             481
         );
 
+        // The final >= 64 KiB record does not pad its trailing page before the
+        // footer, so two (16 MiB - 2048 B) values fit in a 32 MiB Region.
+        let (rec16m, stride16m) = format_v2_record_stride(32, 16 * 1024 * 1024 - 2048).unwrap();
+        assert_eq!(
+            estimate_region_entries(DEFAULT_REGION_SIZE, rec16m, stride16m),
+            2
+        );
+
         // A single full-Region record leaves no footer room and occupies the
         // Region as FooterlessSingle.
         let (big_rec, big_stride) =
@@ -368,5 +390,11 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(layout.index_slots(), 32 * 481 * 2);
+
+        let mut oversized = StorageOptions::with_entry_size(1024 * 1024, 32, 64 * 1024);
+        oversized.region_size_bytes = 32 * 1024;
+        let error = oversized.build().unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::InvalidInput);
+        assert_eq!(error.operation(), ErrorOperation::BuildStorage);
     }
 }

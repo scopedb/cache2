@@ -90,6 +90,9 @@ pub struct SizingOptions {
     /// Optional target percentage of [`Self::memory_budget_bytes`] allocated to
     /// L1 retained bytes (`0..=80`). `Some(0)` disables L1; `None` selects an
     /// automatic share and disables L1 under tight memory or oversized entries.
+    /// Even when a nonzero percentage is requested, L1 falls back to `0` if the
+    /// expected entry charge exceeds the 1 MiB L1 limit or if `>= 256 KiB`
+    /// entries cannot fit at least 16 entries in L1.
     pub l1_memory_percent: Option<u8>,
 }
 
@@ -140,7 +143,9 @@ impl SizingOptions {
     }
 
     /// Sets the target percentage of [`Self::memory_budget_bytes`] reserved for
-    /// L1 retained bytes (`0..=80`).
+    /// L1 retained bytes (`0..=80`). Falls back to `0` when the expected entry
+    /// charge exceeds the 1 MiB L1 cap or when `>= 256 KiB` entries have less
+    /// than `16` average entries of L1 budget.
     pub const fn l1_memory_percent(mut self, percent: u8) -> Self {
         self.l1_memory_percent = Some(percent);
         self
@@ -224,93 +229,61 @@ fn plan_inner(sizing: SizingOptions) -> io::Result<CacheConfig> {
         ));
     }
 
-    let min_region_size = if data_stride.saturating_mul(2) <= MAX_PACKED_REGION_SIZE {
+    let preferred_min_region = if data_stride.saturating_mul(2) <= MAX_PACKED_REGION_SIZE {
         data_stride.saturating_mul(2)
     } else {
         record_bytes
     };
-
     let tight = sizing.memory_budget_bytes <= TIGHT_MEMORY_THRESHOLD_BYTES;
-    let smallest_fitting_region = REGION_SIZE_LADDER
+    let smallest_preferred_region = REGION_SIZE_LADDER
         .into_iter()
         .rev()
-        .find(|&size| size >= min_region_size)
+        .find(|&size| size >= preferred_min_region)
         .unwrap_or(MAX_PACKED_REGION_SIZE);
     let max_preferred_region =
-        ((sizing.memory_budget_bytes as u64) / 8).max(smallest_fitting_region);
+        ((sizing.memory_budget_bytes as u64) / 8).max(smallest_preferred_region);
     let preferred_headroom = if tight {
         (4 * MIB).min(sizing.memory_budget_bytes / 8)
     } else {
         0
     };
 
-    // Pass 1: full Format v2 index density with balanced Region size and preferred headroom.
+    // Pass 1: full Format v2 index density, >= 2 records per Region, balanced Region cap.
     if let Some(config) = search_candidates(
         sizing,
         record_bytes,
         data_stride,
-        min_region_size,
+        preferred_min_region,
         max_preferred_region,
         tight,
         preferred_headroom,
-        false,
     ) {
         return Ok(config);
     }
 
-    // Pass 2: full Format v2 index density without Region cap or extra headroom floor.
+    // Pass 2: relax Region cap and allow single-record Regions down to `record_bytes`.
     if let Some(config) = search_candidates(
         sizing,
         record_bytes,
         data_stride,
-        min_region_size,
+        record_bytes,
         MAX_PACKED_REGION_SIZE,
         tight,
         0,
-        false,
     ) {
         return Ok(config);
     }
 
-    // Pass 3: step down to tight worker counts while keeping full index density.
+    // Pass 3: step down to tight POSIX workers and immediate read admission.
     if !tight
         && let Some(config) = search_candidates(
             sizing,
             record_bytes,
             data_stride,
-            min_region_size,
-            MAX_PACKED_REGION_SIZE,
-            true,
-            0,
-            false,
-        )
-    {
-        return Ok(config);
-    }
-
-    // Pass 4: cap index slots to the available memory budget when RAM/disk ratio is extreme.
-    if let Some(config) = search_candidates(
-        sizing,
-        record_bytes,
-        data_stride,
-        min_region_size,
-        max_preferred_region,
-        tight,
-        0,
-        true,
-    ) {
-        return Ok(config);
-    }
-    if !tight
-        && let Some(config) = search_candidates(
-            sizing,
             record_bytes,
-            data_stride,
-            min_region_size,
             MAX_PACKED_REGION_SIZE,
             true,
             0,
-            true,
         )
     {
         return Ok(config);
@@ -321,10 +294,6 @@ fn plan_inner(sizing: SizingOptions) -> io::Result<CacheConfig> {
     ))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal pure search helper keeps pass bounds explicit"
-)]
 fn search_candidates(
     sizing: SizingOptions,
     record_bytes: u64,
@@ -332,15 +301,14 @@ fn search_candidates(
     min_region_size: u64,
     max_region_size: u64,
     tight_topology: bool,
-    min_spare_bytes: usize,
-    allow_index_shrink: bool,
+    extra_spare_bytes: usize,
 ) -> Option<CacheConfig> {
-    let (target_read, target_write, target_reclaim, shard_ladder, read_admission) =
+    let (target_read, target_write, reclaim_ladder, shard_ladder, read_admission) =
         if tight_topology {
             (
                 2_usize,
                 1_usize,
-                1_usize,
+                [1_usize, 0],
                 shard_candidates(4),
                 ReadAdmission::Immediate,
             )
@@ -349,11 +317,11 @@ fn search_candidates(
             let write_workers = (sizing.concurrency / 4).clamp(2, 8);
             let reclaim_workers = if sizing.disk_budget_bytes >= MULTI_RECLAIM_DISK_THRESHOLD_BYTES
             {
-                2
+                [2_usize, 1]
             } else {
-                1
+                [1_usize, 0]
             };
-            let target_shards = (sizing.concurrency / 4).clamp(1, 8).max(reclaim_workers) as u32;
+            let target_shards = (sizing.concurrency / 4).clamp(1, 8).max(reclaim_workers[0]) as u32;
             (
                 read_workers,
                 write_workers,
@@ -378,24 +346,41 @@ fn search_candidates(
             if append_shards == 0 {
                 continue;
             }
-            let posix = PosixIoOptions {
-                read_workers: target_read,
-                write_workers: target_write,
-                reclaim_workers: target_reclaim.min(append_shards as usize),
-            };
-            if let Some(config) = try_build_candidate(
-                sizing,
-                region_size,
-                entries_per_region,
-                data_stride,
-                append_shards,
-                posix,
-                read_admission,
-                tight_topology,
-                min_spare_bytes,
-                allow_index_shrink,
-            ) {
-                return Some(config);
+            let mut tried_reclaim = 0_usize;
+            for &reclaim_candidate in &reclaim_ladder {
+                if reclaim_candidate == 0 {
+                    continue;
+                }
+                let reclaim_workers = reclaim_candidate.min(append_shards as usize);
+                if reclaim_workers == tried_reclaim {
+                    continue;
+                }
+                tried_reclaim = reclaim_workers;
+                let posix = PosixIoOptions {
+                    read_workers: target_read,
+                    write_workers: target_write,
+                    reclaim_workers,
+                };
+                if let Some(config) = try_build_candidate(
+                    sizing,
+                    region_size,
+                    entries_per_region,
+                    data_stride,
+                    append_shards,
+                    posix,
+                    read_admission,
+                    tight_topology,
+                    extra_spare_bytes,
+                ) {
+                    // Only spend extra memory on a second reclaim worker when the
+                    // planned storage actually reaches multi-TB scale; otherwise
+                    // let the next iteration use 1 reclaim worker so disk-budget
+                    // growth never shrinks memory-bound capacity.
+                    if reclaim_workers > 1 && config.storage().capacity_bytes() < 3 * TIB {
+                        continue;
+                    }
+                    return Some(config);
+                }
             }
         }
     }
@@ -437,8 +422,7 @@ fn try_build_candidate(
     posix: PosixIoOptions,
     read_admission: ReadAdmission,
     tight_topology: bool,
-    min_spare_bytes: usize,
-    allow_index_shrink: bool,
+    extra_spare_bytes: usize,
 ) -> Option<CacheConfig> {
     let min_regions = append_shards.checked_add(1)?.max(2);
     let max_regions = u32::try_from(
@@ -464,39 +448,25 @@ fn try_build_candidate(
         ..RuntimeOptions::default()
     };
 
-    let (storage, base_config) = if !allow_index_shrink {
-        let storage = max_storage_for_disk(
-            sizing.disk_budget_bytes,
-            region_size,
-            min_regions,
-            max_regions,
-            entries_per_region,
-            None,
-        )?;
-        let config = CacheConfig::new(storage.clone(), base_runtime.clone()).ok()?;
-        (storage, config)
-    } else {
-        let full_entries =
-            usize::try_from(u64::from(max_regions).saturating_mul(entries_per_region))
-                .unwrap_or(usize::MAX / 2)
-                .min(usize::MAX / 2);
-        let max_slots = full_entries.saturating_mul(2).max(MIN_INDEX_SLOTS);
-        fit_shrunk_index_for_budgets(
-            sizing.disk_budget_bytes,
-            region_size,
-            min_regions,
-            max_regions,
-            entries_per_region,
-            max_slots,
-            &base_runtime,
-        )?
-    };
+    let required_read_headroom = required_dynamic_read_headroom(
+        sizing.memory_budget_bytes,
+        region_size,
+        data_stride,
+        posix.read_workers,
+        read_admission,
+    );
+    let required_spare = required_read_headroom.max(extra_spare_bytes);
 
-    let base_floor = base_config.minimum_memory_bytes();
-    let spare_memory = sizing.memory_budget_bytes.saturating_sub(base_floor);
-    if spare_memory < min_spare_bytes {
-        return None;
-    }
+    let (storage, base_config) = max_feasible_storage(
+        sizing.disk_budget_bytes,
+        sizing.memory_budget_bytes,
+        region_size,
+        min_regions,
+        max_regions,
+        entries_per_region,
+        &base_runtime,
+        required_spare,
+    )?;
 
     Some(attach_l1(
         sizing,
@@ -506,101 +476,73 @@ fn try_build_candidate(
         region_size,
         data_stride,
         posix.read_workers,
+        required_read_headroom,
         tight_topology,
     ))
 }
 
-fn max_storage_for_disk(
-    disk_budget_bytes: u64,
+fn required_dynamic_read_headroom(
+    memory_budget_bytes: usize,
     region_size: u64,
-    min_regions: u32,
-    max_regions: u32,
-    entries_per_region: u64,
-    slot_cap: Option<usize>,
-) -> Option<StorageLayout> {
-    let mut lo = min_regions;
-    let mut hi = max_regions;
-    let mut best: Option<StorageLayout> = None;
-
-    while lo <= hi {
-        let mid = lo + (hi - lo) / 2;
-        let candidate = build_storage_for_regions(region_size, mid, entries_per_region, slot_cap);
-        match candidate {
-            Some(layout) if layout.peak_disk_bytes() <= disk_budget_bytes => {
-                best = Some(layout);
-                if mid == u32::MAX {
-                    break;
-                }
-                lo = mid + 1;
-            }
-            _ => {
-                if mid == 0 {
-                    break;
-                }
-                hi = mid - 1;
-            }
+    data_stride: u64,
+    read_workers: usize,
+    read_admission: ReadAdmission,
+) -> usize {
+    let per_read_buf = usize::try_from(data_stride)
+        .unwrap_or(usize::MAX)
+        .max(BUFFER_ALIGNMENT)
+        .next_multiple_of(BUFFER_ALIGNMENT);
+    // `minimum_memory_bytes()` already reserves one `region_size` foreground
+    // read allowance. Ensure concurrent read buffers above that allowance fit.
+    let extra_read_buffers = read_workers
+        .saturating_mul(per_read_buf)
+        .saturating_sub(region_size as usize)
+        .min(memory_budget_bytes / 4);
+    match read_admission {
+        ReadAdmission::Immediate => extra_read_buffers,
+        ReadAdmission::Wait { .. } => {
+            let wait_cushion = per_read_buf
+                .saturating_mul(read_workers.min(4))
+                .min(memory_budget_bytes / 8)
+                .max(BUFFER_ALIGNMENT);
+            extra_read_buffers.max(wait_cushion)
         }
     }
-    best
 }
 
-fn build_storage_for_regions(
-    region_size: u64,
-    region_count: u32,
-    entries_per_region: u64,
-    slot_cap: Option<usize>,
-) -> Option<StorageLayout> {
-    let capacity_bytes = region_size.checked_mul(u64::from(region_count))?;
-    let natural_entries = u64::from(region_count).checked_mul(entries_per_region)?;
-    let natural_slots = usize::try_from(natural_entries.checked_mul(2)?)
-        .ok()
-        .map(|slots| slots.max(MIN_INDEX_SLOTS));
-    let index_slots = match (natural_slots, slot_cap) {
-        (Some(natural), Some(cap)) => natural.min(cap).max(MIN_INDEX_SLOTS),
-        (Some(natural), None) => natural,
-        (None, Some(cap)) => cap.max(MIN_INDEX_SLOTS),
-        (None, None) => return None,
-    };
-    StorageLayout::new(capacity_bytes, region_size, index_slots).ok()
-}
-
-fn fit_shrunk_index_for_budgets(
+/// Finds the largest `region_count` in `min_regions..=max_regions` that keeps
+/// full Format v2 index density while satisfying both the disk budget and the
+/// managed-memory budget (including dynamic read headroom).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal pure binary-search helper keeps budget invariants explicit"
+)]
+fn max_feasible_storage(
     disk_budget_bytes: u64,
+    memory_budget_bytes: usize,
     region_size: u64,
     min_regions: u32,
     max_regions: u32,
     entries_per_region: u64,
-    max_slots: usize,
     base_runtime: &RuntimeOptions,
+    required_spare_bytes: usize,
 ) -> Option<(StorageLayout, CacheConfig)> {
-    // Verify the smallest index can fit both budgets before searching upward.
-    let min_storage = max_storage_for_disk(
-        disk_budget_bytes,
-        region_size,
-        min_regions,
-        max_regions,
-        entries_per_region,
-        Some(MIN_INDEX_SLOTS),
-    )?;
-    let min_config = CacheConfig::new(min_storage.clone(), base_runtime.clone()).ok()?;
-
-    let mut lo = MIN_INDEX_SLOTS;
-    let mut hi = max_slots.max(MIN_INDEX_SLOTS);
-    let mut best = (min_storage, min_config);
+    let mut lo = min_regions;
+    let mut hi = max_regions;
+    let mut best: Option<(StorageLayout, CacheConfig)> = None;
 
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
-        if let Some(storage) = max_storage_for_disk(
-            disk_budget_bytes,
-            region_size,
-            min_regions,
-            max_regions,
-            entries_per_region,
-            Some(mid),
-        ) && let Ok(config) = CacheConfig::new(storage.clone(), base_runtime.clone())
-        {
-            best = (storage, config);
-            if mid == usize::MAX {
+        let feasible = build_storage_for_regions(region_size, mid, entries_per_region)
+            .filter(|layout| layout.peak_disk_bytes() <= disk_budget_bytes)
+            .and_then(|layout| {
+                let config = CacheConfig::new(layout.clone(), base_runtime.clone()).ok()?;
+                let spare = memory_budget_bytes.saturating_sub(config.minimum_memory_bytes());
+                (spare >= required_spare_bytes).then_some((layout, config))
+            });
+        if let Some(pair) = feasible {
+            best = Some(pair);
+            if mid == u32::MAX {
                 break;
             }
             lo = mid + 1;
@@ -611,8 +553,20 @@ fn fit_shrunk_index_for_budgets(
             hi = mid - 1;
         }
     }
+    best
+}
 
-    Some(best)
+fn build_storage_for_regions(
+    region_size: u64,
+    region_count: u32,
+    entries_per_region: u64,
+) -> Option<StorageLayout> {
+    let capacity_bytes = region_size.checked_mul(u64::from(region_count))?;
+    let expected_entries = u64::from(region_count).checked_mul(entries_per_region)?;
+    let index_slots = usize::try_from(expected_entries.checked_mul(2)?)
+        .ok()?
+        .max(MIN_INDEX_SLOTS);
+    StorageLayout::new(capacity_bytes, region_size, index_slots).ok()
 }
 
 #[expect(
@@ -627,6 +581,7 @@ fn attach_l1(
     region_size: u64,
     data_stride: u64,
     read_workers: usize,
+    required_read_headroom: usize,
     tight_topology: bool,
 ) -> CacheConfig {
     let spare_memory = sizing
@@ -637,6 +592,15 @@ fn attach_l1(
         .saturating_add(sizing.avg_value_bytes)
         .saturating_add(MEMORY_ENTRY_OVERHEAD_BYTES);
 
+    // Entries above the 1 MiB HighHitRate cap always bypass L1; never allocate
+    // an unusable L1 tier even when a nonzero percentage is requested.
+    if expected_l1_entry_bytes > HIGH_HIT_RATE_L1_ENTRY_LIMIT {
+        return base_config;
+    }
+
+    let need_high_hit_rate = sizing.avg_value_bytes >= DEFAULT_L1_ENTRY_LIMIT
+        || expected_l1_entry_bytes > DEFAULT_L1_ENTRY_LIMIT;
+
     let per_read_buf = usize::try_from(data_stride)
         .unwrap_or(usize::MAX)
         .max(BUFFER_ALIGNMENT)
@@ -646,18 +610,24 @@ fn attach_l1(
         .saturating_sub(region_size as usize);
     let dynamic_headroom = extra_read_headroom
         .max(spare_memory / 5)
-        .min(spare_memory / 2);
+        .min(spare_memory / 2)
+        .max(required_read_headroom);
 
     let (target_l1, min_l1_floor) = match sizing.l1_memory_percent {
         Some(0) => return base_config,
         Some(percent) => {
             let requested = (u128::from(sizing.memory_budget_bytes as u64) * u128::from(percent)
                 / 100) as usize;
-            let cap = spare_memory.saturating_sub(spare_memory / 16);
-            (requested.min(cap), expected_l1_entry_bytes)
+            let cap = spare_memory.saturating_sub(required_read_headroom);
+            let floor = if need_high_hit_rate {
+                expected_l1_entry_bytes.saturating_mul(MIN_AUTO_L1_ENTRIES)
+            } else {
+                expected_l1_entry_bytes
+            };
+            (requested.min(cap), floor)
         }
         None => {
-            if tight_topology || expected_l1_entry_bytes > HIGH_HIT_RATE_L1_ENTRY_LIMIT {
+            if tight_topology {
                 return base_config;
             }
             let min_admissible = expected_l1_entry_bytes.saturating_mul(MIN_AUTO_L1_ENTRIES);
@@ -674,27 +644,31 @@ fn attach_l1(
         return base_config;
     }
 
-    let need_high_hit_rate = sizing.avg_value_bytes >= DEFAULT_L1_ENTRY_LIMIT
-        || expected_l1_entry_bytes > DEFAULT_L1_ENTRY_LIMIT;
-
     for _ in 0..8 {
         if l1_bytes < min_l1_floor {
             return base_config;
         }
         let l1_shards = choose_l1_shards(l1_bytes, expected_l1_entry_bytes, need_high_hit_rate);
-        let mut runtime = base_runtime.clone();
-        runtime.l1_capacity_bytes = l1_bytes;
-        runtime.l1_shards = l1_shards;
-        runtime.cache_policy = if need_high_hit_rate {
-            CachePolicy::HighHitRate
-        } else {
-            CachePolicy::LowLatency
+        let runtime = RuntimeOptions {
+            l1_capacity_bytes: l1_bytes,
+            l1_shards,
+            cache_policy: if need_high_hit_rate {
+                CachePolicy::HighHitRate
+            } else {
+                CachePolicy::LowLatency
+            },
+            ..base_runtime.clone()
         };
 
-        if let Ok(config) = CacheConfig::new(storage.clone(), runtime) {
+        if let Ok(config) = CacheConfig::new(storage.clone(), runtime)
+            && sizing
+                .memory_budget_bytes
+                .saturating_sub(config.minimum_memory_bytes())
+                >= required_read_headroom
+        {
             return config;
         }
-        // Account for L1 slot/policy metadata by stepping down retained bytes.
+        // Account for L1 slot/policy metadata while preserving dynamic read headroom.
         let step = (l1_bytes / 10).max(BUFFER_ALIGNMENT);
         l1_bytes = align_down(l1_bytes.saturating_sub(step), BUFFER_ALIGNMENT);
     }
@@ -760,6 +734,37 @@ mod tests {
             config.runtime().managed_memory_limit_bytes
         );
         assert_eq!(config.runtime().io_mode, sizing.io_mode);
+        let (record_bytes, data_stride) =
+            format_v2_record_stride(sizing.avg_key_bytes, sizing.avg_value_bytes).unwrap();
+        let per_region = estimate_region_entries(
+            config.storage().region_size_bytes(),
+            record_bytes,
+            data_stride,
+        );
+        let expected_slots = usize::try_from(
+            u64::from(config.storage().region_count())
+                .checked_mul(per_region)
+                .unwrap()
+                .checked_mul(2)
+                .unwrap(),
+        )
+        .unwrap()
+        .max(MIN_INDEX_SLOTS);
+        assert_eq!(
+            config.storage().index_slots(),
+            expected_slots,
+            "planned config must keep full Format v2 index density without empty shell files"
+        );
+        if matches!(config.runtime().read_admission, ReadAdmission::Wait { .. }) {
+            let spare = config
+                .runtime()
+                .managed_memory_limit_bytes
+                .saturating_sub(config.minimum_memory_bytes());
+            assert!(
+                spare >= BUFFER_ALIGNMENT,
+                "ReadAdmission::Wait must retain dynamic read headroom, got {spare} bytes"
+            );
+        }
     }
 
     #[test]
@@ -784,6 +789,30 @@ mod tests {
                     reclaim_workers: 1,
                 })
             );
+        }
+    }
+
+    #[test]
+    fn increasing_disk_budget_never_breaks_planning_or_headroom() {
+        let cases = [
+            (32 * MIB, [10 * GIB, 4 * TIB, u64::MAX]),
+            (64 * MIB, [10 * GIB, 4 * TIB, u64::MAX]),
+            (256 * MIB, [500 * GIB, 32 * TIB, u64::MAX]),
+            (GIB_USIZE, [500 * GIB, 4 * TIB, u64::MAX]),
+        ];
+        for (mem, disks) in cases {
+            let mut prev_capacity = 0_u64;
+            for disk in disks {
+                let sizing = SizingOptions::new(disk, mem).io_mode(IoMode::Buffered);
+                let config = CacheConfig::plan(sizing)
+                    .unwrap_or_else(|error| panic!("({disk}, {mem}) failed: {error}"));
+                assert_invariants(sizing, &config);
+                assert!(
+                    config.storage().capacity_bytes() >= prev_capacity,
+                    "capacity shrank when disk budget grew for mem={mem}, disk={disk}"
+                );
+                prev_capacity = config.storage().capacity_bytes();
+            }
         }
     }
 
@@ -819,8 +848,12 @@ mod tests {
                     .concurrency(32),
             ),
             (
-                "10TiB_64KiB_2GiB_extreme_ratio",
+                "10TiB_64KiB_2GiB_memory_capped_disk",
                 SizingOptions::new(10 * TIB, 2 * GIB_USIZE).avg_value_bytes(64 * 1024),
+            ),
+            (
+                "4GiB_10MiB_64MiB_single_record_region_fallback",
+                SizingOptions::new(4 * GIB, 64 * MIB).avg_value_bytes(10 * 1024 * 1024),
             ),
         ];
 
@@ -878,10 +911,30 @@ mod tests {
     }
 
     #[test]
+    fn explicit_l1_percent_enforces_entry_cap_and_admissible_floor() {
+        // 2 MiB values exceed the 1 MiB HighHitRate L1 entry cap, so even an
+        // explicit 50% L1 request must degrade to L1 = 0.
+        let oversized = SizingOptions::new(100 * GIB, 4 * GIB_USIZE)
+            .avg_value_bytes(2 * 1024 * 1024)
+            .l1_memory_percent(50)
+            .io_mode(IoMode::Buffered);
+        let cfg_oversized = CacheConfig::plan(oversized).unwrap();
+        assert_invariants(oversized, &cfg_oversized);
+        assert_eq!(cfg_oversized.runtime().l1_capacity_bytes, 0);
+
+        // 5% of 64 MiB is ~3.2 MiB, which is below 16 * (256 KiB + 32 + 64), so
+        // 256 KiB values would 100% bypass L1; must degrade to L1 = 0.
+        let undersized = SizingOptions::new(10 * GIB, 64 * MIB)
+            .avg_value_bytes(256 * 1024)
+            .l1_memory_percent(5)
+            .io_mode(IoMode::Buffered);
+        let cfg_undersized = CacheConfig::plan(undersized).unwrap();
+        assert_invariants(undersized, &cfg_undersized);
+        assert_eq!(cfg_undersized.runtime().l1_capacity_bytes, 0);
+    }
+
+    #[test]
     fn automatic_l1_disables_when_below_minimum_admissible_floor() {
-        // 512 KiB values need at least 16 * (512 KiB + 32 + 64) > 8 MiB of L1.
-        // With 256 MiB RAM and ~500 GiB/64KiB-equivalent or tight spare RAM,
-        // ensure an undersized L1 never allocates unusable memory.
         let sizing = SizingOptions::new(200 * GIB, 200 * MIB)
             .avg_value_bytes(512 * 1024)
             .io_mode(IoMode::Buffered);

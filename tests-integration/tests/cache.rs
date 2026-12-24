@@ -44,6 +44,7 @@ use cache2::Error;
 use cache2::ErrorKind;
 use cache2::ErrorOperation;
 use cache2::IoEngineOptions;
+use cache2::IoMode;
 use cache2::IoOutcome;
 use cache2::IoRole;
 use cache2::L1EvictionPolicy;
@@ -54,6 +55,7 @@ use cache2::RequestLatencyScope;
 use cache2::RequestOperation;
 use cache2::RequestOutcome;
 use cache2::RuntimeOptions;
+use cache2::SizingOptions;
 use cache2::StartupMode;
 use cache2::StorageOptions;
 use cache2::Value;
@@ -994,6 +996,59 @@ async fn reported_peak_disk_bytes_covers_atomic_warm_publication() {
     .sum::<u64>();
 
     assert_eq!(logical_bytes, peak_disk_bytes);
+}
+
+#[tokio::test]
+async fn planned_config_respects_disk_budget_and_recovers_warm() {
+    const MIB: usize = 1024 * 1024;
+    let files = TestCache::new("planned-disk-budget");
+    let disk_budget = 32 * 1024 * 1024_u64;
+    let memory_budget = 32 * MIB;
+
+    // Verify default platform io_mode without calling `.io_mode(...)`.
+    let default_config = CacheConfig::plan(SizingOptions::new(disk_budget, memory_budget)).unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(default_config.runtime().io_mode, IoMode::Direct);
+    #[cfg(not(target_os = "linux"))]
+    assert_eq!(default_config.runtime().io_mode, IoMode::Buffered);
+
+    // Open with Buffered so the test runs reliably on any test filesystem
+    // (including tmpfs/overlayfs that may reject O_DIRECT).
+    let sizing = SizingOptions::new(disk_budget, memory_budget).io_mode(IoMode::Buffered);
+    let config = CacheConfig::plan(sizing).unwrap();
+    let payload = vec![0x5c_u8; 16 * 1024];
+
+    let cache = Cache::open(&files.data, config.clone()).await.unwrap();
+    cache.put(b"planned-key", &payload).unwrap();
+    assert_eq!(
+        cache.get(b"planned-key").await.unwrap().unwrap().as_ref(),
+        payload.as_slice()
+    );
+    cache.close_warm().await.unwrap();
+
+    // Include both the installed clean image and a simulated temporary image
+    // during atomic replacement to verify peak directory disk usage.
+    let image = files.sidecar(".image");
+    let total_disk_bytes = fs::metadata(&files.data).unwrap().len()
+        + fs::metadata(files.sidecar(".state")).unwrap().len()
+        + fs::metadata(&image).unwrap().len() * 2;
+    assert!(
+        total_disk_bytes <= disk_budget,
+        "actual peak disk usage {total_disk_bytes} exceeded disk_budget {disk_budget}"
+    );
+
+    let reopened = Cache::open(&files.data, config).await.unwrap();
+    assert_eq!(reopened.startup_mode(), StartupMode::Warm);
+    assert_eq!(
+        reopened
+            .get(b"planned-key")
+            .await
+            .unwrap()
+            .unwrap()
+            .as_ref(),
+        payload.as_slice()
+    );
+    reopened.close_fast().await.unwrap();
 }
 
 #[tokio::test]

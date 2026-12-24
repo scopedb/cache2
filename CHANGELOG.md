@@ -19,7 +19,7 @@
 
 ### Improvements
 
-- Guard hot-record reinsertion under the canonical append shard gate so reclaim never resurrects a value superseded by a newer `put` or `delete`, backed by mechanized Lean 4 protocol proofs and trace verification (`Cache2Protocol`).
+- Guard hot-record reinsertion under the canonical append shard gate so reclaim never resurrects a value superseded by a newer `put` or `delete`.
 
 ### Performance improvements
 
