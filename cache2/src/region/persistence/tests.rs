@@ -2952,6 +2952,131 @@ fn contended_delete_on_footerless_active_never_reports_unrecorded_success() {
     assert_eq!(regions.lookup_snapshot(target_hash), Some(target_entry));
 }
 
+#[test]
+fn flushed_tombstone_only_active_region_rotates_cleanly_without_stale_receipt() {
+    let directory = TestDirectory::new("runtime-tombstone-only-rotate");
+    let region_size = 64 * 1024;
+    // 2 Regions with 1 append shard gives `free_regions == 1` initially and
+    // `free_regions == 0` right after the first rotation until reclaim runs.
+    let data = DataSuperblock {
+        generation: 1,
+        cache_uuid: persistent_id(0x88),
+        data_identity: persistent_id(0x89),
+        hash_seed: 0x0f1e_2d3c_4b5a_6978,
+        geometry: DataGeometry {
+            data_file_len: DataGeometry::expected_file_len(region_size, 2).unwrap(),
+            region_size,
+            region_count: 2,
+        },
+        storage_fingerprint: 0x8889_0098,
+    };
+    let options = RuntimeOptions {
+        append_shards: 1,
+        l1_capacity_bytes: 0,
+        write_flush_threshold_bytes: 4096,
+        io_engine: IoEngineOptions::Posix(PosixIoOptions {
+            read_workers: 1,
+            write_workers: 1,
+            reclaim_workers: 1,
+            ..PosixIoOptions::default()
+        }),
+        ..RuntimeOptions::default()
+    };
+    let mut session =
+        CacheSession::for_test_with_options(directory.paths.clone(), data, 256, options.clone())
+            .unwrap();
+
+    {
+        let runtime = session.runtime().unwrap().clone();
+
+        // Round 1 (`free_regions == 1`): contended delete on empty Active Region
+        // appends a 16B volatile tombstone (`data_end == 0, entry_count == 1`),
+        // and `drain()` flushes it via `FlushMode::Partial` (`unflushed == 0`).
+        let del_key_1 = b"contended-tomb-1";
+        let del_hash_1 = hash_key(data.hash_seed, del_key_1);
+        let held_1 = runtime
+            .regions()
+            .index
+            .storage()
+            .write_hash_partition(del_hash_1)
+            .unwrap();
+        eventually_admitted(|| runtime.delete(del_key_1));
+        drop(held_1);
+        runtime.drain().unwrap();
+
+        // `FooterlessSingle` put (`record_bytes == region_size - 32 > region_size - 80`)
+        // requires `entry_count == 0`, triggering `NeedsRotation` on the
+        // flushed tombstone-only Region.
+        let footerless_key = b"footerless-after-tomb";
+        let footerless_val = vec![0x5a_u8; (region_size as usize) - 64 - footerless_key.len()];
+        eventually_admitted(|| runtime.put_l2(footerless_key, &footerless_val));
+        runtime.drain().unwrap();
+        assert_eq!(runtime.snapshot().health, crate::CacheHealth::Running);
+        assert!(runtime.regions().is_healthy());
+        assert_eq!(
+            runtime.get(footerless_key).unwrap().unwrap().value(),
+            footerless_val.as_slice()
+        );
+
+        // Round 2 (`free_regions == 0` until reclaim completes on the sealed
+        // `FooterlessSingle` Region): stage two contended 16B tombstones onto
+        // the newly rotated empty Active Region (`data_end == 0, entry_count == 2`),
+        // then `drain()` via `FlushMode::Partial`.
+        for del_key in [
+            b"contended-tomb-2a".as_slice(),
+            b"contended-tomb-2b".as_slice(),
+        ] {
+            let del_hash = hash_key(data.hash_seed, del_key);
+            let held = runtime
+                .regions()
+                .index
+                .storage()
+                .write_hash_partition(del_hash)
+                .unwrap();
+            eventually_admitted(|| runtime.delete(del_key));
+            drop(held);
+        }
+        runtime.drain().unwrap();
+
+        // 32B-aligned boundary normal record (`record_bytes == region_size - 96`)
+        // fits normally when `entry_count <= 1` (`+ 80 <= region_size`), but
+        // exceeds `region_size` when `entry_count == 2` (`+ 112 > region_size`),
+        // triggering rotation of the flushed tombstone-only Region!
+        let boundary_key = b"boundary-r-minus-96";
+        let boundary_val =
+            vec![0x7c_u8; (region_size as usize) - 96 - RECORD_HEADER_SIZE - boundary_key.len()];
+        assert_eq!(
+            required_record_bytes(boundary_key.len(), boundary_val.len()).unwrap() as u64,
+            region_size - 96
+        );
+        eventually_admitted(|| runtime.put_l2(boundary_key, &boundary_val));
+        let tail_key = b"tail-normal-key";
+        let tail_val = b"tail-normal-value";
+        eventually_admitted(|| runtime.put_l2(tail_key, tail_val));
+        runtime.drain().unwrap();
+        assert_eq!(runtime.snapshot().health, crate::CacheHealth::Running);
+        assert!(runtime.regions().is_healthy());
+        assert_eq!(
+            runtime.get(tail_key).unwrap().unwrap().value(),
+            tail_val.as_slice()
+        );
+    }
+
+    session.close_warm().unwrap();
+    let mut reopened =
+        CacheSession::for_test_with_options(directory.paths.clone(), data, 256, options).unwrap();
+    assert_eq!(reopened.startup(), StartupMode::Warm);
+    assert_eq!(
+        reopened
+            .get_value(b"tail-normal-key")
+            .unwrap()
+            .unwrap()
+            .value(),
+        b"tail-normal-value"
+    );
+    reopened.close_fast().unwrap();
+}
+
 #[cfg(feature = "test-utils")]
 #[path = "protocol_trace_tests.rs"]
 mod protocol_trace_tests;

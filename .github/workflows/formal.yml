@@ -52,8 +52,6 @@ jobs:
           --profile minimal
           --no-self-update
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - name: Verify Lean 4 proofs, axiom footprint, and negative controls
-        run: ./formal/verify.sh
       - name: Export Rust protocol execution traces
         env:
           CACHE2_TRACE_OUT_DIR: ${{ runner.temp }}/cache2-rust-traces
@@ -63,5 +61,5 @@ jobs:
           --lib
           --features test-utils
           protocol_trace_tests
-      - name: Replay Rust execution traces against Cache2Protocol
+      - name: Verify Lean 4 proofs, axiom footprint, negative controls, and Rust traces
         run: ./formal/verify.sh --rust-traces-dir "${RUNNER_TEMP}/cache2-rust-traces"

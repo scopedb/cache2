@@ -217,7 +217,6 @@ impl ProtocolHarness {
             .unwrap();
         let RegionStageValue::Staged {
             seqno,
-            current_bytes,
             footerless_full,
             ..
         } = staged
@@ -232,7 +231,7 @@ impl ProtocolHarness {
         self.next_model_offset[shard] += 32;
         self.active_entries[shard] += 1;
         self.active_physical_records[shard] += 1;
-        self.active_data_end[shard] = current_bytes;
+        self.active_data_end[shard] += rec_bytes as usize;
         self.active_footerless[shard] = footerless_full;
 
         self.trace.push(format!(
@@ -260,7 +259,6 @@ impl ProtocolHarness {
             .unwrap();
         let RegionStageValue::Staged {
             seqno,
-            current_bytes,
             footerless_full,
             ..
         } = staged
@@ -275,7 +273,7 @@ impl ProtocolHarness {
         self.next_model_offset[shard] += 32;
         self.active_entries[shard] += 1;
         self.active_physical_records[shard] += 1;
-        self.active_data_end[shard] = current_bytes;
+        self.active_data_end[shard] += rec_bytes as usize;
         self.active_footerless[shard] = footerless_full;
 
         self.trace.push(format!(
@@ -576,12 +574,17 @@ impl ProtocolHarness {
                 hot_with_slices.push((candidate, region_bytes[start..end].to_vec()));
             }
         } else {
+            let region_abs = self.regions.reclaim_absolute(receipt).unwrap();
+            let read_len = 4096.min(receipt.used_offset as usize);
+            let mut header_page = vec![0_u8; read_len];
+            let inspect = File::open(&self.data_path).unwrap();
+            read_exact_file_at(&inspect, &mut header_page, region_abs).unwrap();
+            stats = self
+                .regions
+                .reclaim_single_footerless_header(receipt, &header_page, ReinsertBudget::Standard)
+                .unwrap();
             for c in cold_evicted {
                 if c.region_id == receipt.region_id {
-                    let loc =
-                        PackedLocation::new(c.region_id, 0, self.data.geometry.region_size as u32)
-                            .unwrap();
-                    let _ = self.regions.index.remove_if_match(c.hash, loc).unwrap();
                     self.trace.push(format!(
                         "{{\"op\":\"reclaim_cold_evict\",\"key\":{},\"region\":{},\"offset\":{}}}",
                         c.hash, c.region_id, c.model_offset
@@ -620,15 +623,13 @@ impl ProtocolHarness {
                 &mut stats,
                 |record| {
                     let expected_shard = regions.append_shard(record.hash);
+                    let record_bytes = record.record_bytes as usize;
                     let (canonical_shard, outcome) = regions.try_stage_reinsert(staging, record)?;
                     assert_eq!(canonical_shard, expected_shard);
                     Ok(match outcome {
-                        RegionStageReinsert::Value(RegionStageValue::Staged {
-                            current_bytes,
-                            ..
-                        }) => {
+                        RegionStageReinsert::Value(RegionStageValue::Staged { .. }) => {
                             observed_staged = true;
-                            staged_shard_and_bytes = Some((canonical_shard, current_bytes));
+                            staged_shard_and_bytes = Some((canonical_shard, record_bytes));
                             ReinsertStageOutcome::Staged
                         }
                         RegionStageReinsert::SkippedStale { index_removed } => {
@@ -641,12 +642,12 @@ impl ProtocolHarness {
             .unwrap();
 
         assert_eq!(observed_staged, expect_staged);
-        if let Some((shard, current_bytes)) = staged_shard_and_bytes {
+        if let Some((shard, record_bytes)) = staged_shard_and_bytes {
             self.staged_reinsert_count += 1;
             self.next_model_offset[shard] += 32;
             self.active_entries[shard] += 1;
             self.active_physical_records[shard] += 1;
-            self.active_data_end[shard] = current_bytes;
+            self.active_data_end[shard] += record_bytes;
         }
 
         self.trace.push(format!(
@@ -1129,20 +1130,41 @@ fn trace_12_footerless_single_delete_and_reclaim(out_dir: &Path) {
         2,
         1,
     );
-    let k_big = h.key_for_shard(0, 120);
-    let k_other = h.key_for_shard(1, 121);
-    let payload_len = (region_size as usize) - 64 - k_big.len();
-    let meta_big = h.put(&k_big, 12_001, payload_len);
+    let k_big_deleted = h.key_for_shard(0, 120);
+    let k_big_cold = h.key_for_shard(1, 121);
+    let k_other = h.key_for_shard(0, 122);
+    let payload_del_len = (region_size as usize) - 64 - k_big_deleted.len();
+    let payload_cold_len = (region_size as usize) - 64 - k_big_cold.len();
+    h.put(&k_big_deleted, 12_001, payload_del_len);
     assert!(h.active_footerless[0]);
-    h.put(&k_other, 12_002, 128);
+    let meta_cold = h.put(&k_big_cold, 12_002, payload_cold_len);
+    assert!(h.active_footerless[1]);
     h.flush_full_seal(0);
     h.flush_full_seal(1);
-    h.l1_evict(&k_big);
-    let (receipt, hot, _) = h.prepare_reclaim_one(&[meta_big]);
-    assert!(hot.is_empty());
-    h.finish_reclaim(receipt);
-    h.get(&k_big, true, None);
-    h.get(&k_other, true, Some(12_002));
+    h.put(&k_other, 12_003, 128);
+    // Delete the sealed footerless single-record entry on Region 0, then reclaim
+    // both footerless Regions via 4 KiB header-only `reclaim_single_footerless_header`!
+    h.delete(&k_big_deleted);
+    h.get(&k_big_deleted, true, None);
+    h.l1_evict(&k_big_cold);
+    let (receipt_del, hot_del, stats_del) = h.prepare_reclaim_one(&[]);
+    assert!(hot_del.is_empty());
+    assert_eq!(stats_del.records_scanned, 1);
+    assert_eq!(stats_del.records_removed, 0);
+    assert_eq!(stats_del.bytes_read, 4096);
+    h.finish_reclaim(receipt_del);
+    h.flush_full_seal(0);
+
+    let (receipt_cold, hot_cold, stats_cold) = h.prepare_reclaim_one(&[meta_cold]);
+    assert!(hot_cold.is_empty());
+    assert_eq!(stats_cold.records_scanned, 1);
+    assert_eq!(stats_cold.records_removed, 1);
+    assert_eq!(stats_cold.bytes_read, 4096);
+    h.finish_reclaim(receipt_cold);
+
+    h.get(&k_big_deleted, true, None);
+    h.get(&k_big_cold, true, None);
+    h.get(&k_other, true, Some(12_003));
     h.trace.write_to_dir(out_dir);
 }
 
@@ -1753,7 +1775,7 @@ fn trace_28_legacy_format_v1_crdata_silent_cold_reset(out_dir: &Path) {
 #[test]
 fn export_formal_protocol_traces() {
     let fallback_dir = TestDirectory::new("formal-protocol-traces");
-    let out_dir = match env::var_os("CACHE2_TRACE_OUT_DIR") {
+    let out_dir = match std::env::var_os("CACHE2_TRACE_OUT_DIR") {
         Some(raw) if !raw.is_empty() => {
             let dir = PathBuf::from(raw);
             fs::create_dir_all(&dir).unwrap();

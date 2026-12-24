@@ -90,6 +90,7 @@ pub enum TombstoneAppend {
 pub struct ShardFillSnapshot {
     pub bytes: usize,
     pub records: usize,
+    pub has_cursor_entries: bool,
     pub has_unsealed_footer: bool,
     pub footerless_full: bool,
 }
@@ -805,13 +806,14 @@ impl AppendStaging {
         if state.in_flight.is_some() {
             return Err(StagingError::WouldBlock);
         }
-        let unflushed_entries = state.cursor.unflushed_entries() as usize;
-        if unflushed_entries == 0 && !state.cursor.has_unsealed_data_for_warm_close() {
+        if state.cursor.is_empty() {
             return Ok(None);
         }
+        let unflushed_entries = state.cursor.unflushed_entries() as usize;
         Ok(Some(ShardFillSnapshot {
             bytes: state.cursor.unflushed_bytes(),
             records: unflushed_entries,
+            has_cursor_entries: true,
             has_unsealed_footer: state.cursor.physical_record_count > 0,
             footerless_full: state.cursor.footerless,
         }))

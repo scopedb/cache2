@@ -2493,29 +2493,226 @@ theorem applyVolEntryToIdx_preserves_phase3
   · rw [applyVolEntryToIdx_other hek] at hie
     exact hidx ie hie
 
+/-- Suffix-barrier freshness predicate: `xs` contains an unconditional barrier
+    (`.live k ...` or `.tomb k`) such that the barrier and every newer entry to
+    its right satisfy `VolEntryFresh`. Older entries to the left of the barrier
+    may carry arbitrary stale sequence numbers because reverse bucket probing
+    encounters the barrier first and index publication overwrites `st.idx k`
+    when `publishedCut` reaches the barrier. -/
+def HasFreshBarrierSuffix (st : State) (k : Key) (minSeq : Seqno) : List VolEntry → Prop
+  | [] => False
+  | e :: rest =>
+      HasFreshBarrierSuffix st k minSeq rest ∨
+      (isUnconditionalBarrier k e = true ∧
+        VolEntryFresh st k minSeq e ∧
+        ∀ x ∈ rest, VolEntryFresh st k minSeq x)
+
+theorem hasUnconditionalBarrier_of_hasFreshBarrierSuffix
+    {st : State} {k : Key} {minSeq : Seqno} {xs : List VolEntry}
+    (hsuf : HasFreshBarrierSuffix st k minSeq xs) :
+    hasUnconditionalBarrier xs k = true := by
+  induction xs with
+  | nil => cases hsuf
+  | cons e rest ih =>
+      unfold hasUnconditionalBarrier at ih ⊢
+      rw [List.any_cons]
+      rcases hsuf with hrest | ⟨hbar, _, _⟩
+      · rw [ih hrest]; simp
+      · rw [hbar]; simp
+
+theorem hasFreshBarrierSuffix_lift
+    {st st' : State} {k : Key} {minSeq : Seqno} {xs : List VolEntry}
+    (hlift : ∀ x, VolEntryFresh st k minSeq x → VolEntryFresh st' k minSeq x)
+    (hsuf : HasFreshBarrierSuffix st k minSeq xs) :
+    HasFreshBarrierSuffix st' k minSeq xs := by
+  induction xs with
+  | nil => cases hsuf
+  | cons e rest ih =>
+      rcases hsuf with hrest | ⟨hbar, he_fr, hall⟩
+      · left; exact ih hrest
+      · right
+        exact ⟨hbar, hlift e he_fr, fun x hx => hlift x (hall x hx)⟩
+
+theorem hasFreshBarrierSuffix_append_barrier
+    {st : State} {k : Key} {minSeq : Seqno} (xs : List VolEntry) {e : VolEntry}
+    (hbar : isUnconditionalBarrier k e = true)
+    (hvef : VolEntryFresh st k minSeq e) :
+    HasFreshBarrierSuffix st k minSeq (xs ++ [e]) := by
+  induction xs with
+  | nil =>
+      right
+      exact ⟨hbar, hvef, by intro x hx; cases hx⟩
+  | cons a rest ih =>
+      left
+      exact ih
+
+theorem hasFreshBarrierSuffix_append_fresh
+    {st : State} {k : Key} {minSeq : Seqno} {xs : List VolEntry} {e : VolEntry}
+    (hsuf : HasFreshBarrierSuffix st k minSeq xs)
+    (hvef : VolEntryFresh st k minSeq e) :
+    HasFreshBarrierSuffix st k minSeq (xs ++ [e]) := by
+  induction xs with
+  | nil => cases hsuf
+  | cons a rest ih =>
+      rcases hsuf with hrest | ⟨hbar, ha_fr, hall⟩
+      · left; exact ih hrest
+      · right
+        refine ⟨hbar, ha_fr, ?_⟩
+        intro x hx
+        rcases List.mem_append.mp hx with hx1 | hx2
+        · exact hall x hx1
+        · simp at hx2; subst hx2; exact hvef
+
+def VolListFresh (st : State) (k : Key) (minSeq : Seqno) (xs : List VolEntry) : Prop :=
+  (∀ x ∈ xs, VolEntryFresh st k minSeq x) ∨ HasFreshBarrierSuffix st k minSeq xs
+
+theorem probeEntriesRev_freshGe_of_all_fresh
+    {st : State} {k : Key} {minSeq : Seqno} {xs : List VolEntry}
+    (hall : ∀ x ∈ xs, VolEntryFresh st k minSeq x) :
+    (probeEntriesRev xs k).freshGe minSeq := by
+  induction xs with
+  | nil =>
+      simp [probeEntriesRev, VolLookup.freshGe]
+  | cons e rest ih =>
+      simp only [probeEntriesRev]
+      have hrest := ih (fun x hx => hall x (List.mem_cons_of_mem e hx))
+      cases hr : probeEntriesRev rest k with
+      | hit v' s' =>
+          rw [hr] at hrest
+          exact hrest
+      | deleted =>
+          trivial
+      | miss =>
+          have he_fr := hall e (List.mem_cons_self ..)
+          cases e with
+          | tomb ek =>
+              by_cases hek : ek = k <;> simp [probeSingle, hek, VolLookup.freshGe]
+          | live ek v' sq lc =>
+              by_cases hek : ek = k
+              · subst hek
+                simp [probeSingle, VolLookup.freshGe, (he_fr rfl).1]
+              · simp [probeSingle, hek, VolLookup.freshGe]
+          | reinsert ek v' sq pLoc lc =>
+              by_cases hek : ek = k
+              · subst hek
+                simp [probeSingle, VolLookup.freshGe, (he_fr rfl).1]
+              · simp [probeSingle, hek, VolLookup.freshGe]
+
+theorem probeEntriesRev_freshGe_of_hasFreshBarrierSuffix
+    {st : State} {k : Key} {minSeq : Seqno} {xs : List VolEntry}
+    (hsuf : HasFreshBarrierSuffix st k minSeq xs) :
+    (probeEntriesRev xs k).freshGe minSeq := by
+  induction xs with
+  | nil => cases hsuf
+  | cons e rest ih =>
+      rcases hsuf with hrest | ⟨_, he_fr, hall⟩
+      · have hne :=
+          probeEntriesRev_ne_miss_of_hasUnconditionalBarrier
+            (hasUnconditionalBarrier_of_hasFreshBarrierSuffix hrest)
+        have hfr := ih hrest
+        simp only [probeEntriesRev]
+        cases hr : probeEntriesRev rest k with
+        | miss => exact absurd hr hne
+        | deleted => trivial
+        | hit v' s' => rw [hr] at hfr; exact hfr
+      · apply probeEntriesRev_freshGe_of_all_fresh (st := st)
+        intro x hx
+        rcases List.mem_cons.mp hx with rfl | hx_rest
+        · exact he_fr
+        · exact hall x hx_rest
+
+theorem probeEntriesRev_freshGe_of_volListFresh
+    {st : State} {k : Key} {minSeq : Seqno} {xs : List VolEntry}
+    (hvlf : VolListFresh st k minSeq xs) :
+    (probeEntriesRev xs k).freshGe minSeq := by
+  rcases hvlf with hall | hsuf
+  · exact probeEntriesRev_freshGe_of_all_fresh hall
+  · exact probeEntriesRev_freshGe_of_hasFreshBarrierSuffix hsuf
+
+theorem volListFresh_lift
+    {st st' : State} {k : Key} {minSeq : Seqno} {xs : List VolEntry}
+    (hlift : ∀ x, VolEntryFresh st k minSeq x → VolEntryFresh st' k minSeq x)
+    (hvlf : VolListFresh st k minSeq xs) :
+    VolListFresh st' k minSeq xs := by
+  rcases hvlf with hall | hsuf
+  · left; exact fun x hx => hlift x (hall x hx)
+  · right; exact hasFreshBarrierSuffix_lift hlift hsuf
+
+theorem volListFresh_tail
+    {st : State} {k : Key} {minSeq : Seqno} {e : VolEntry} {rest : List VolEntry}
+    (hvlf : VolListFresh st k minSeq (e :: rest)) :
+    VolListFresh st k minSeq rest := by
+  rcases hvlf with hall | hsuf
+  · left; exact fun x hx => hall x (List.mem_cons_of_mem e hx)
+  · rcases hsuf with hrest | ⟨_, _, hall⟩
+    · right; exact hrest
+    · left; exact hall
+
+theorem volListFresh_drop_succ
+    {st : State} {k : Key} {minSeq : Seqno} {xs : List VolEntry} {c : Nat}
+    (hvlf : VolListFresh st k minSeq (xs.drop c)) :
+    VolListFresh st k minSeq (xs.drop (c + 1)) := by
+  induction xs generalizing c with
+  | nil =>
+      left; intro x hx; simp at hx
+  | cons a rest ih =>
+      cases c with
+      | zero =>
+          simpa using volListFresh_tail hvlf
+      | succ c' =>
+          simp only [List.drop_succ_cons] at hvlf ⊢
+          exact ih hvlf
+
+theorem volListFresh_append_barrier
+    {st : State} {k : Key} {minSeq : Seqno} (xs : List VolEntry) {e : VolEntry}
+    (hbar : isUnconditionalBarrier k e = true)
+    (hvef : VolEntryFresh st k minSeq e) :
+    VolListFresh st k minSeq (xs ++ [e]) :=
+  Or.inr (hasFreshBarrierSuffix_append_barrier xs hbar hvef)
+
+theorem volListFresh_append_fresh
+    {st : State} {k : Key} {minSeq : Seqno} {xs : List VolEntry} {e : VolEntry}
+    (hvlf : VolListFresh st k minSeq xs)
+    (hvef : VolEntryFresh st k minSeq e) :
+    VolListFresh st k minSeq (xs ++ [e]) := by
+  rcases hvlf with hall | hsuf
+  · left
+    intro x hx
+    rcases List.mem_append.mp hx with hx1 | hx2
+    · exact hall x hx1
+    · simp at hx2; subst hx2; exact hvef
+  · right
+    exact hasFreshBarrierSuffix_append_fresh hsuf hvef
+
 /-- 3-phase monotonic write freshness invariant (`ActiveBarrier` -> `FlushingBarrier`
-    -> `IndexFresh`) holding after `Put(k, v)` or `PutL2(k, v)` at `minSeq`. -/
+    -> `IndexFresh`) holding after `Put(k, v)` or `PutL2(k, v)` at `minSeq`, even
+    when `active` already contained older unpublished entries for `k`. -/
 structure MonotonicFreshInv (cfg : Config) (st : State) (k : Key) (minSeq : Seqno) : Prop where
   min_lt_next : minSeq < st.nextSeq
   gen_wf : DiskGenWf st
   routing : CanonicalRoutingWf cfg st.shards k
   cuts : ShardCutsWf (st.shards (appendShard cfg k))
   l1_fresh : ∀ e, st.l1 k = some e → minSeq ≤ e.seq
-  active_probe_fresh : (probeBuffer (st.shards (appendShard cfg k)).active k).freshGe minSeq
-  active_unpublished_fresh :
-    ∀ e ∈ (st.shards (appendShard cfg k)).active.entries.drop
-      (st.shards (appendShard cfg k)).active.publishedCut,
-      VolEntryFresh st k minSeq e
+  active_flushed_fresh :
+    VolListFresh st k minSeq
+      ((st.shards (appendShard cfg k)).active.entries.drop
+        (st.shards (appendShard cfg k)).active.flushedCut)
   phase :
-    (hasUnconditionalBarrier ((st.shards (appendShard cfg k)).active.entries.drop
-      (st.shards (appendShard cfg k)).active.publishedCut) k = true) ∨
-    (∃ fb, (st.shards (appendShard cfg k)).flushing = some fb ∧
-      (probeBuffer fb k).freshGe minSeq ∧
-      hasUnconditionalBarrier (fb.entries.drop fb.publishedCut) k = true ∧
-      ∀ e ∈ fb.entries.drop fb.publishedCut, VolEntryFresh st k minSeq e) ∨
-    ((∀ ie, st.idx k = some ie → DiskFreshAt st k minSeq ie.loc) ∧
+    HasFreshBarrierSuffix st k minSeq
+      ((st.shards (appendShard cfg k)).active.entries.drop
+        (st.shards (appendShard cfg k)).active.publishedCut) ∨
+    ((∀ e ∈ (st.shards (appendShard cfg k)).active.entries.drop
+        (st.shards (appendShard cfg k)).active.publishedCut,
+        VolEntryFresh st k minSeq e) ∧
+      ∃ fb, (st.shards (appendShard cfg k)).flushing = some fb ∧
+        VolListFresh st k minSeq (fb.entries.drop fb.flushedCut) ∧
+        HasFreshBarrierSuffix st k minSeq (fb.entries.drop fb.publishedCut)) ∨
+    ((∀ e ∈ (st.shards (appendShard cfg k)).active.entries.drop
+        (st.shards (appendShard cfg k)).active.publishedCut,
+        VolEntryFresh st k minSeq e) ∧
+      (∀ ie, st.idx k = some ie → DiskFreshAt st k minSeq ie.loc) ∧
       ∀ fb, (st.shards (appendShard cfg k)).flushing = some fb →
-        (probeBuffer fb k).freshGe minSeq ∧
+        VolListFresh st k minSeq (fb.entries.drop fb.flushedCut) ∧
         ∀ e ∈ fb.entries.drop fb.publishedCut, VolEntryFresh st k minSeq e)
 
 theorem evalGet_fresh_of_monotonicFreshInv
@@ -2523,6 +2720,8 @@ theorem evalGet_fresh_of_monotonicFreshInv
     (hinv : MonotonicFreshInv cfg st k minSeq)
     (hget : evalGet cfg st k = some (v, seq)) :
     minSeq ≤ seq := by
+  have hact_probe_fr : (probeBuffer (st.shards (appendShard cfg k)).active k).freshGe minSeq :=
+    probeEntriesRev_freshGe_of_volListFresh hinv.active_flushed_fresh
   unfold evalGet at hget
   cases hl1 : st.l1 k with
   | some e =>
@@ -2534,8 +2733,10 @@ theorem evalGet_fresh_of_monotonicFreshInv
   | none =>
       rw [hl1] at hget
       dsimp at hget
-      rcases hinv.phase with hact_bar | ⟨fb, hfl, hfb_fr, hfb_bar, _⟩ | ⟨hidx_fr, hfb_all⟩
-      · have hact_ne := probeEntriesRev_ne_miss_of_hasUnconditionalBarrier hact_bar
+      rcases hinv.phase with hact_suf | ⟨_, fb, hfl, hfb_vlf, hfb_suf⟩ | ⟨_, hidx_fr, hfb_all⟩
+      · have hact_ne :=
+          probeEntriesRev_ne_miss_of_hasUnconditionalBarrier
+            (hasUnconditionalBarrier_of_hasFreshBarrierSuffix hact_suf)
         have hsplit := list_drop_split_at (st.shards (appendShard cfg k)).active.entries
           hinv.cuts.act_flush_le_pub
         have hp_ne : probeBuffer (st.shards (appendShard cfg k)).active k ≠ .miss := by
@@ -2550,23 +2751,23 @@ theorem evalGet_fresh_of_monotonicFreshInv
         | miss => exact absurd hp_act hp_ne
         | deleted => rw [hp_act] at hget; cases hget
         | hit v' s' =>
-            rw [hp_act] at hget
+            rw [hp_act] at hget hact_probe_fr
             injection hget with hp2
             injection hp2 with _ hs
             subst hs
-            have hfr := hinv.active_probe_fresh
-            rw [hp_act] at hfr
-            exact hfr
-      · have hfb_ne := probeEntriesRev_ne_miss_of_hasUnconditionalBarrier hfb_bar
+            exact hact_probe_fr
+      · have hfb_ne :=
+          probeEntriesRev_ne_miss_of_hasUnconditionalBarrier
+            (hasUnconditionalBarrier_of_hasFreshBarrierSuffix hfb_suf)
+        have hfb_fr : (probeBuffer fb k).freshGe minSeq :=
+          probeEntriesRev_freshGe_of_volListFresh hfb_vlf
         cases hp_act : probeBuffer (st.shards (appendShard cfg k)).active k with
         | hit v' s' =>
-            rw [hp_act] at hget
+            rw [hp_act] at hget hact_probe_fr
             injection hget with hp2
             injection hp2 with _ hs
             subst hs
-            have hfr := hinv.active_probe_fresh
-            rw [hp_act] at hfr
-            exact hfr
+            exact hact_probe_fr
         | deleted => rw [hp_act] at hget; cases hget
         | miss =>
             rw [hp_act] at hget
@@ -2593,13 +2794,11 @@ theorem evalGet_fresh_of_monotonicFreshInv
                 exact hfb_fr
       · cases hp_act : probeBuffer (st.shards (appendShard cfg k)).active k with
         | hit v' s' =>
-            rw [hp_act] at hget
+            rw [hp_act] at hget hact_probe_fr
             injection hget with hp2
             injection hp2 with _ hs
             subst hs
-            have hfr := hinv.active_probe_fresh
-            rw [hp_act] at hfr
-            exact hfr
+            exact hact_probe_fr
         | deleted => rw [hp_act] at hget; cases hget
         | miss =>
             rw [hp_act] at hget
@@ -2616,15 +2815,15 @@ theorem evalGet_fresh_of_monotonicFreshInv
             | some fb =>
                 rw [hfl] at hget
                 dsimp at hget
+                have hfb_fr : (probeBuffer fb k).freshGe minSeq :=
+                  probeEntriesRev_freshGe_of_volListFresh (hfb_all fb hfl).1
                 cases hp_fb : probeBuffer fb k with
                 | hit v' s' =>
-                    rw [hp_fb] at hget
+                    rw [hp_fb] at hget hfb_fr
                     injection hget with hp2
                     injection hp2 with _ hs
                     subst hs
-                    have hfr := (hfb_all fb hfl).1
-                    rw [hp_fb] at hfr
-                    exact hfr
+                    exact hfb_fr
                 | deleted => rw [hp_fb] at hget; cases hget
                 | miss =>
                     rw [hp_fb] at hget
@@ -2641,23 +2840,54 @@ theorem monotonicFreshInv_after_put
     (hgen : DiskGenWf st)
     (hrouting : CanonicalRoutingWf cfg st.shards k)
     (hcuts : ShardCutsWf (st.shards (appendShard cfg k)))
-    (hact_prev : ∀ e ∈ (st.shards (appendShard cfg k)).active.entries.drop
-        (st.shards (appendShard cfg k)).active.publishedCut,
-        VolEntryFresh st k minSeq e)
     (hstep : step cfg st (.put k v) = some st') :
     MonotonicFreshInv cfg st' k minSeq := by
   have hgen' := diskGenWf_step hgen hstep
   have hrout' := canonicalRoutingWf_step hrouting hstep
   have hcuts' := shardCutsWf_step hcuts hstep
   simp only [step] at hstep; cases hstep
+  have hnew_vef :
+      VolEntryFresh
+        { st with
+          nextSeq := st.nextSeq + 1
+          l1 := l1Publish st.l1 k v st.nextSeq
+          shards := updateShard st.shards (appendShard cfg k)
+            { (st.shards (appendShard cfg k)) with
+              active :=
+                { (st.shards (appendShard cfg k)).active with
+                  entries :=
+                    (st.shards (appendShard cfg k)).active.entries ++
+                      [.live k v st.nextSeq
+                        { regionId := (st.shards (appendShard cfg k)).active.regionId
+                          offset := (st.shards (appendShard cfg k)).nextOffset
+                          sizeClass := 1 }] }
+              nextOffset := (st.shards (appendShard cfg k)).nextOffset + 32 }
+          disk := writeDisk st.disk
+            { regionId := (st.shards (appendShard cfg k)).active.regionId
+              offset := (st.shards (appendShard cfg k)).nextOffset
+              sizeClass := 1 }
+            { regionGen := (st.shards (appendShard cfg k)).active.regionGen
+              key := k, val := v, seq := st.nextSeq, crcValid := true } }
+        k minSeq
+        (.live k v st.nextSeq
+          { regionId := (st.shards (appendShard cfg k)).active.regionId
+            offset := (st.shards (appendShard cfg k)).nextOffset
+            sizeClass := 1 }) := by
+    intro _
+    refine ⟨hle_seq, ?_⟩
+    intro v' s' hread
+    simp only [readDiskValidated_mk, readDiskWithGen, writeDisk_self] at hread
+    split at hread; · cases hread
+    split at hread
+    · injection hread with hp; injection hp with _ hs; subst hs; exact hle_seq
+    · cases hread
   refine
     { min_lt_next := Nat.lt_succ_of_le hle_seq
       gen_wf := hgen'
       routing := hrout'
       cuts := hcuts'
       l1_fresh := ?_
-      active_probe_fresh := ?_
-      active_unpublished_fresh := ?_
+      active_flushed_fresh := ?_
       phase := ?_ }
   · intro e he
     simp only [l1Publish, ↓reduceIte] at he
@@ -2672,40 +2902,16 @@ theorem monotonicFreshInv_after_put
           exact Nat.le_trans hle_seq hle_cur
         · simp only [hle_cur, ↓reduceIte] at he
           injection he with he_eq; subst he_eq; exact hle_seq
-  · simp only [updateShard_self, probeBuffer]
+  · simp only [updateShard_self]
     have hle : (st.shards (appendShard cfg k)).active.flushedCut ≤
         (st.shards (appendShard cfg k)).active.entries.length := by
       have := hcuts.act_flush_le_pub; have := hcuts.act_pub_le_len; omega
-    rw [List.drop_append_of_le_length hle, probeEntriesRev_append]
-    simp [probeEntriesRev, probeSingle, VolLookup.freshGe, hle_seq]
-  · simp only [updateShard_self]
-    rw [List.drop_append_of_le_length hcuts.act_pub_le_len]
-    intro e he
-    rcases List.mem_append.mp he with he1 | he2
-    · have hold := hact_prev e he1
-      cases e with
-      | tomb _ => trivial
-      | live ek _ sq lc =>
-          intro hek; rcases hold hek with ⟨hsq, hdf⟩
-          exact ⟨hsq, diskFreshAt_writeDisk_fresh (fun _ => hle_seq) hdf⟩
-      | reinsert ek _ sq _ lc =>
-          intro hek; rcases hold hek with ⟨hsq, hdf⟩
-          exact ⟨hsq, diskFreshAt_writeDisk_fresh (fun _ => hle_seq) hdf⟩
-    · simp at he2; subst he2
-      intro _
-      refine ⟨hle_seq, ?_⟩
-      intro v' s' hread
-      simp only [readDiskValidated_mk, readDiskWithGen, writeDisk_self] at hread
-      split at hread; · cases hread
-      split at hread
-      · injection hread with hp; injection hp with _ hs; subst hs; exact hle_seq
-      · cases hread
+    rw [List.drop_append_of_le_length hle]
+    exact volListFresh_append_barrier _ (by simp [isUnconditionalBarrier]) hnew_vef
   · left
     simp only [updateShard_self]
     rw [List.drop_append_of_le_length hcuts.act_pub_le_len]
-    unfold hasUnconditionalBarrier
-    rw [List.any_append]
-    simp [isUnconditionalBarrier]
+    exact hasFreshBarrierSuffix_append_barrier _ (by simp [isUnconditionalBarrier]) hnew_vef
 
 theorem monotonicFreshInv_after_putL2
     {cfg : Config} {st st' : State} {k : Key} {v : Val} {minSeq : Seqno}
@@ -2713,23 +2919,54 @@ theorem monotonicFreshInv_after_putL2
     (hgen : DiskGenWf st)
     (hrouting : CanonicalRoutingWf cfg st.shards k)
     (hcuts : ShardCutsWf (st.shards (appendShard cfg k)))
-    (hact_prev : ∀ e ∈ (st.shards (appendShard cfg k)).active.entries.drop
-        (st.shards (appendShard cfg k)).active.publishedCut,
-        VolEntryFresh st k minSeq e)
     (hstep : step cfg st (.putL2 k v) = some st') :
     MonotonicFreshInv cfg st' k minSeq := by
   have hgen' := diskGenWf_step hgen hstep
   have hrout' := canonicalRoutingWf_step hrouting hstep
   have hcuts' := shardCutsWf_step hcuts hstep
   simp only [step] at hstep; cases hstep
+  have hnew_vef :
+      VolEntryFresh
+        { st with
+          nextSeq := st.nextSeq + 1
+          l1 := l1Delete st.l1 k st.nextSeq
+          shards := updateShard st.shards (appendShard cfg k)
+            { (st.shards (appendShard cfg k)) with
+              active :=
+                { (st.shards (appendShard cfg k)).active with
+                  entries :=
+                    (st.shards (appendShard cfg k)).active.entries ++
+                      [.live k v st.nextSeq
+                        { regionId := (st.shards (appendShard cfg k)).active.regionId
+                          offset := (st.shards (appendShard cfg k)).nextOffset
+                          sizeClass := 1 }] }
+              nextOffset := (st.shards (appendShard cfg k)).nextOffset + 32 }
+          disk := writeDisk st.disk
+            { regionId := (st.shards (appendShard cfg k)).active.regionId
+              offset := (st.shards (appendShard cfg k)).nextOffset
+              sizeClass := 1 }
+            { regionGen := (st.shards (appendShard cfg k)).active.regionGen
+              key := k, val := v, seq := st.nextSeq, crcValid := true } }
+        k minSeq
+        (.live k v st.nextSeq
+          { regionId := (st.shards (appendShard cfg k)).active.regionId
+            offset := (st.shards (appendShard cfg k)).nextOffset
+            sizeClass := 1 }) := by
+    intro _
+    refine ⟨hle_seq, ?_⟩
+    intro v' s' hread
+    simp only [readDiskValidated_mk, readDiskWithGen, writeDisk_self] at hread
+    split at hread; · cases hread
+    split at hread
+    · injection hread with hp; injection hp with _ hs; subst hs; exact hle_seq
+    · cases hread
   refine
     { min_lt_next := Nat.lt_succ_of_le hle_seq
       gen_wf := hgen'
       routing := hrout'
       cuts := hcuts'
       l1_fresh := ?_
-      active_probe_fresh := ?_
-      active_unpublished_fresh := ?_
+      active_flushed_fresh := ?_
       phase := ?_ }
   · intro e he
     simp only [l1Delete, ↓reduceIte] at he
@@ -2742,40 +2979,16 @@ theorem monotonicFreshInv_after_putL2
         · simp only [hle_cur, ↓reduceIte] at he
           injection he with he_eq; subst he_eq
           exact Nat.le_trans hle_seq (Nat.le_of_not_le hle_cur)
-  · simp only [updateShard_self, probeBuffer]
+  · simp only [updateShard_self]
     have hle : (st.shards (appendShard cfg k)).active.flushedCut ≤
         (st.shards (appendShard cfg k)).active.entries.length := by
       have := hcuts.act_flush_le_pub; have := hcuts.act_pub_le_len; omega
-    rw [List.drop_append_of_le_length hle, probeEntriesRev_append]
-    simp [probeEntriesRev, probeSingle, VolLookup.freshGe, hle_seq]
-  · simp only [updateShard_self]
-    rw [List.drop_append_of_le_length hcuts.act_pub_le_len]
-    intro e he
-    rcases List.mem_append.mp he with he1 | he2
-    · have hold := hact_prev e he1
-      cases e with
-      | tomb _ => trivial
-      | live ek _ sq lc =>
-          intro hek; rcases hold hek with ⟨hsq, hdf⟩
-          exact ⟨hsq, diskFreshAt_writeDisk_fresh (fun _ => hle_seq) hdf⟩
-      | reinsert ek _ sq _ lc =>
-          intro hek; rcases hold hek with ⟨hsq, hdf⟩
-          exact ⟨hsq, diskFreshAt_writeDisk_fresh (fun _ => hle_seq) hdf⟩
-    · simp at he2; subst he2
-      intro _
-      refine ⟨hle_seq, ?_⟩
-      intro v' s' hread
-      simp only [readDiskValidated_mk, readDiskWithGen, writeDisk_self] at hread
-      split at hread; · cases hread
-      split at hread
-      · injection hread with hp; injection hp with _ hs; subst hs; exact hle_seq
-      · cases hread
+    rw [List.drop_append_of_le_length hle]
+    exact volListFresh_append_barrier _ (by simp [isUnconditionalBarrier]) hnew_vef
   · left
     simp only [updateShard_self]
     rw [List.drop_append_of_le_length hcuts.act_pub_le_len]
-    unfold hasUnconditionalBarrier
-    rw [List.any_append]
-    simp [isUnconditionalBarrier]
+    exact hasFreshBarrierSuffix_append_barrier _ (by simp [isUnconditionalBarrier]) hnew_vef
 
 theorem gReinsert_false_of_stale_reinsert
     {cfg : Config} {st : State} {k : Key} {minSeq : Seqno}
@@ -2785,8 +2998,10 @@ theorem gReinsert_false_of_stale_reinsert
     (hstale : origSeq < minSeq) :
     ((!shardHasUnflushed (st.shards (appendShard cfg k)) k) &&
       idxContainsExact st.idx k prevLoc) = false := by
-  rcases hinv.phase with hact_bar | ⟨fb, hfl, _, hfb_bar, _⟩ | ⟨hidx_fr, _⟩
-  · have hact_ne := probeEntriesRev_ne_miss_of_hasUnconditionalBarrier hact_bar
+  rcases hinv.phase with hact_suf | ⟨_, fb, hfl, _, hfb_suf⟩ | ⟨_, hidx_fr, _⟩
+  · have hact_ne :=
+      probeEntriesRev_ne_miss_of_hasUnconditionalBarrier
+        (hasUnconditionalBarrier_of_hasFreshBarrierSuffix hact_suf)
     have hsplit := list_drop_split_at (st.shards (appendShard cfg k)).active.entries
       hinv.cuts.act_flush_le_pub
     have hp_ne : probeBuffer (st.shards (appendShard cfg k)).active k ≠ .miss := by
@@ -2799,7 +3014,9 @@ theorem gReinsert_false_of_stale_reinsert
       | deleted => intro hc; cases hc
     have hunf := bufHasUnflushed_true_of_probe_ne_miss hp_ne
     simp [shardHasUnflushed, hunf]
-  · have hfb_ne := probeEntriesRev_ne_miss_of_hasUnconditionalBarrier hfb_bar
+  · have hfb_ne :=
+      probeEntriesRev_ne_miss_of_hasUnconditionalBarrier
+        (hasUnconditionalBarrier_of_hasFreshBarrierSuffix hfb_suf)
     have hfb_cuts := hinv.cuts.flushing_cuts fb hfl
     have hsplit := list_drop_split_at fb.entries hfb_cuts.1
     have hp_ne : probeBuffer fb k ≠ .miss := by
@@ -2828,6 +3045,40 @@ private theorem volEntryFresh_sameDisk
     VolEntryFresh
       { st with nextSeq := ns', l1 := l1', shards := shards', idx := idx' } k minSeq e := by
   cases e <;> exact hold
+
+private theorem monotonicFreshInv_sameShardsSameDisk
+    {cfg : Config} {st : State} {k : Key} {minSeq : Seqno}
+    {ns' : Seqno} {l1' : Key → Option L1Entry} {idx' : Key → Option IdxEntry}
+    (hinv : MonotonicFreshInv cfg st k minSeq)
+    (hmin_lt : minSeq < ns')
+    (hgen' : DiskGenWf { st with nextSeq := ns', l1 := l1', idx := idx' })
+    (hl1' : ∀ en, l1' k = some en → minSeq ≤ en.seq)
+    (hidx_pres : (∀ ie, st.idx k = some ie → DiskFreshAt st k minSeq ie.loc) →
+      ∀ ie, idx' k = some ie → DiskFreshAt st k minSeq ie.loc) :
+    MonotonicFreshInv cfg { st with nextSeq := ns', l1 := l1', idx := idx' } k minSeq := by
+  refine
+    { min_lt_next := hmin_lt
+      gen_wf := hgen'
+      routing := hinv.routing
+      cuts := hinv.cuts
+      l1_fresh := hl1'
+      active_flushed_fresh :=
+        volListFresh_lift (fun _ => volEntryFresh_sameDisk) hinv.active_flushed_fresh
+      phase := ?_ }
+  rcases hinv.phase with h1 | ⟨hact_uf, fb, hfl, hfb_vlf, hfb_suf⟩ | ⟨hact_uf, hidx, hfb_all⟩
+  · left
+    exact hasFreshBarrierSuffix_lift (fun _ => volEntryFresh_sameDisk) h1
+  · right; left
+    exact ⟨fun x hx => volEntryFresh_sameDisk (hact_uf x hx),
+      fb, hfl,
+      volListFresh_lift (fun _ => volEntryFresh_sameDisk) hfb_vlf,
+      hasFreshBarrierSuffix_lift (fun _ => volEntryFresh_sameDisk) hfb_suf⟩
+  · right; right
+    exact ⟨fun x hx => volEntryFresh_sameDisk (hact_uf x hx),
+      hidx_pres hidx,
+      fun fb hfb =>
+        ⟨volListFresh_lift (fun _ => volEntryFresh_sameDisk) (hfb_all fb hfb).1,
+         fun x hx => volEntryFresh_sameDisk ((hfb_all fb hfb).2 x hx)⟩⟩
 
 private theorem monotonicFreshInv_append_entry
     {cfg : Config} {st : State} {k : Key} {minSeq : Seqno}
@@ -2859,7 +3110,6 @@ private theorem monotonicFreshInv_append_entry
               active := { (st.shards s').active with entries := (st.shards s').active.entries ++ [e] }
               nextOffset := nextOff },
           idx := idx', disk := disk' } k minSeq loc)
-    (he_probe : (probeSingle e k).freshGe minSeq)
     (he_fresh : VolEntryFresh
       { st with
         nextSeq := ns', l1 := l1',
@@ -2903,7 +3153,12 @@ private theorem monotonicFreshInv_append_entry
     | reinsert ek _ sq _ lc =>
         intro hek; rcases hx hek with ⟨hsq, hdf⟩; exact ⟨hsq, hdisk_pres lc hdf⟩
   by_cases hs : appendShard cfg k = s'
-  · refine
+  · have hpub_le : (st.shards s').active.publishedCut ≤ (st.shards s').active.entries.length :=
+      hs ▸ hinv.cuts.act_pub_le_len
+    have hfl_le : (st.shards s').active.flushedCut ≤ (st.shards s').active.entries.length := by
+      have h1 := hs ▸ hinv.cuts.act_flush_le_pub
+      omega
+    refine
       { min_lt_next := hmin_lt
         gen_wf := hgen'
         routing := hrout'
@@ -2911,65 +3166,56 @@ private theorem monotonicFreshInv_append_entry
           dsimp; rw [hs, updateShard_self]
           exact shardCutsWf_append_active e nextOff (hs ▸ hinv.cuts)
         l1_fresh := hl1'
-        active_probe_fresh := ?_
-        active_unpublished_fresh := ?_
+        active_flushed_fresh := ?_
         phase := ?_ }
-    · dsimp; rw [hs, updateShard_self]
-      unfold probeBuffer
-      have hle : (st.shards s').active.flushedCut ≤ (st.shards s').active.entries.length := by
-        have h1 := hs ▸ hinv.cuts.act_flush_le_pub
-        have h2 := hs ▸ hinv.cuts.act_pub_le_len
-        omega
-      rw [List.drop_append_of_le_length hle, probeEntriesRev_append]
-      simp only [probeEntriesRev]
-      cases hps : probeSingle e k with
-      | miss => exact hs ▸ hinv.active_probe_fresh
-      | deleted => trivial
-      | hit _ _ => rw [hps] at he_probe; exact he_probe
-    · dsimp; rw [hs, updateShard_self]
-      have hpub_le : (st.shards s').active.publishedCut ≤ (st.shards s').active.entries.length :=
-        hs ▸ hinv.cuts.act_pub_le_len
-      rw [List.drop_append_of_le_length hpub_le]
-      intro x hx
-      rcases List.mem_append.mp hx with hx1 | hx2
-      · exact lift_vef x ((hs ▸ hinv.active_unpublished_fresh) x hx1)
-      · simp at hx2; subst hx2; exact he_fresh
-    · dsimp; rw [hs, updateShard_self]
-      have hpub_le : (st.shards s').active.publishedCut ≤ (st.shards s').active.entries.length :=
-        hs ▸ hinv.cuts.act_pub_le_len
-      rw [List.drop_append_of_le_length hpub_le]
+    · dsimp; rw [hs, updateShard_self, List.drop_append_of_le_length hfl_le]
+      exact volListFresh_append_fresh
+        (volListFresh_lift lift_vef (hs ▸ hinv.active_flushed_fresh)) he_fresh
+    · dsimp; rw [hs, updateShard_self, List.drop_append_of_le_length hpub_le]
       have hphase := hinv.phase; rw [hs] at hphase
-      rcases hphase with h1 | ⟨fb, hfl, hfb_fr, hfb_bar, hfb_uf⟩ | ⟨hidx, hfb_all⟩
+      rcases hphase with h1 | ⟨hact_uf, fb, hfl, hfb_vlf, hfb_suf⟩ | ⟨hact_uf, hidx, hfb_all⟩
       · left
-        unfold hasUnconditionalBarrier at h1 ⊢
-        rw [List.any_append, h1]
-        simp
+        exact hasFreshBarrierSuffix_append_fresh (hasFreshBarrierSuffix_lift lift_vef h1) he_fresh
       · right; left
-        exact ⟨fb, hfl, hfb_fr, hfb_bar, fun x hx => lift_vef x (hfb_uf x hx)⟩
+        refine ⟨?_, fb, hfl, volListFresh_lift lift_vef hfb_vlf,
+          hasFreshBarrierSuffix_lift lift_vef hfb_suf⟩
+        intro x hx
+        rcases List.mem_append.mp hx with hx1 | hx2
+        · exact lift_vef x (hact_uf x hx1)
+        · simp at hx2; subst hx2; exact he_fresh
       · right; right
-        refine ⟨hidx_pres hidx, ?_⟩
-        intro fb hfb
-        exact ⟨(hfb_all fb hfb).1, fun x hx => lift_vef x ((hfb_all fb hfb).2 x hx)⟩
+        refine ⟨?_, hidx_pres hidx, fun fb hfb =>
+          ⟨volListFresh_lift lift_vef (hfb_all fb hfb).1,
+           fun x hx => lift_vef x ((hfb_all fb hfb).2 x hx)⟩⟩
+        intro x hx
+        rcases List.mem_append.mp hx with hx1 | hx2
+        · exact lift_vef x (hact_uf x hx1)
+        · simp at hx2; subst hx2; exact he_fresh
   · refine
       { min_lt_next := hmin_lt
         gen_wf := hgen'
         routing := hrout'
         cuts := by dsimp; rw [updateShard_ne _ _ hs]; exact hinv.cuts
         l1_fresh := hl1'
-        active_probe_fresh := by dsimp; rw [updateShard_ne _ _ hs]; exact hinv.active_probe_fresh
-        active_unpublished_fresh := by
+        active_flushed_fresh := by
           dsimp; rw [updateShard_ne _ _ hs]
-          intro x hx; exact lift_vef x (hinv.active_unpublished_fresh x hx)
+          exact volListFresh_lift lift_vef hinv.active_flushed_fresh
         phase := ?_ }
     dsimp; rw [updateShard_ne _ _ hs]
-    rcases hinv.phase with h1 | ⟨fb, hfl, hfb_fr, hfb_bar, hfb_uf⟩ | ⟨hidx, hfb_all⟩
-    · left; exact h1
+    rcases hinv.phase with h1 | ⟨hact_uf, fb, hfl, hfb_vlf, hfb_suf⟩ | ⟨hact_uf, hidx, hfb_all⟩
+    · left
+      exact hasFreshBarrierSuffix_lift lift_vef h1
     · right; left
-      exact ⟨fb, hfl, hfb_fr, hfb_bar, fun x hx => lift_vef x (hfb_uf x hx)⟩
+      exact ⟨fun x hx => lift_vef x (hact_uf x hx),
+        fb, hfl,
+        volListFresh_lift lift_vef hfb_vlf,
+        hasFreshBarrierSuffix_lift lift_vef hfb_suf⟩
     · right; right
-      refine ⟨hidx_pres hidx, ?_⟩
-      intro fb hfb
-      exact ⟨(hfb_all fb hfb).1, fun x hx => lift_vef x ((hfb_all fb hfb).2 x hx)⟩
+      exact ⟨fun x hx => lift_vef x (hact_uf x hx),
+        hidx_pres hidx,
+        fun fb hfb =>
+          ⟨volListFresh_lift lift_vef (hfb_all fb hfb).1,
+           fun x hx => lift_vef x ((hfb_all fb hfb).2 x hx)⟩⟩
 
 theorem monotonicFreshInv_step
     {cfg : Config} {st st' : State} {k : Key} {minSeq : Seqno} {ev : Event}
@@ -2985,26 +3231,24 @@ theorem monotonicFreshInv_step
       by_cases hk : k' = k
       · subst hk
         exact monotonicFreshInv_after_put hle_next
-          hinv.gen_wf hinv.routing hinv.cuts hinv.active_unpublished_fresh hstep
+          hinv.gen_wf hinv.routing hinv.cuts hstep
       · simp only [step] at hstep; cases hstep
         exact monotonicFreshInv_append_entry hinv
           (Nat.lt_succ_of_lt hinv.min_lt_next) hgen' hrout'
           (by intro en hen; simp [l1Publish, Ne.symm hk] at hen; exact hinv.l1_fresh en hen)
           (fun _ hdf => diskFreshAt_writeDisk_fresh (fun h => absurd h hk) hdf)
-          (by simp [probeSingle, hk, VolLookup.freshGe])
           (by intro h; exact absurd h hk)
           (fun hidx ie hie => diskFreshAt_writeDisk_fresh (fun h => absurd h hk) (hidx ie hie))
   | putL2 k' v' =>
       by_cases hk : k' = k
       · subst hk
         exact monotonicFreshInv_after_putL2 hle_next
-          hinv.gen_wf hinv.routing hinv.cuts hinv.active_unpublished_fresh hstep
+          hinv.gen_wf hinv.routing hinv.cuts hstep
       · simp only [step] at hstep; cases hstep
         exact monotonicFreshInv_append_entry hinv
           (Nat.lt_succ_of_lt hinv.min_lt_next) hgen' hrout'
           (by intro en hen; simp [l1Delete, Ne.symm hk] at hen; exact hinv.l1_fresh en hen)
           (fun _ hdf => diskFreshAt_writeDisk_fresh (fun h => absurd h hk) hdf)
-          (by simp [probeSingle, hk, VolLookup.freshGe])
           (by intro h; exact absurd h hk)
           (fun hidx ie hie => diskFreshAt_writeDisk_fresh (fun h => absurd h hk) (hidx ie hie))
   | delete k' contended =>
@@ -3028,44 +3272,27 @@ theorem monotonicFreshInv_step
       · cases hstep
         by_cases hk : k' = k
         · subst hk
-          by_cases hcont : contended = true
-          · refine
-              { min_lt_next := Nat.lt_succ_of_lt hinv.min_lt_next
-                gen_wf := hgen'
-                routing := hrout'
-                cuts := hcuts'
-                l1_fresh := hl1'
-                active_probe_fresh := by
-                  simp only [updateShard_self, probeBuffer]
-                  have hle : (st.shards (appendShard cfg k')).active.flushedCut ≤
-                      (st.shards (appendShard cfg k')).active.entries.length := by
-                    have := hinv.cuts.act_flush_le_pub; have := hinv.cuts.act_pub_le_len; omega
-                  rw [List.drop_append_of_le_length hle, probeEntriesRev_append]
-                  simp [probeEntriesRev, probeSingle, VolLookup.freshGe]
-                active_unpublished_fresh := by
-                  simp only [updateShard_self]
-                  rw [List.drop_append_of_le_length hinv.cuts.act_pub_le_len]
-                  intro x hx
-                  rcases List.mem_append.mp hx with hx1 | hx2
-                  · exact volEntryFresh_sameDisk (hinv.active_unpublished_fresh x hx1)
-                  · simp at hx2; subst hx2; trivial
-                phase := ?_ }
-            left
-            simp only [updateShard_self]
-            rw [List.drop_append_of_le_length hinv.cuts.act_pub_le_len]
-            unfold hasUnconditionalBarrier
-            rw [List.any_append]
-            simp [isUnconditionalBarrier]
-          · exact monotonicFreshInv_append_entry hinv
-              (Nat.lt_succ_of_lt hinv.min_lt_next) hgen' hrout' hl1'
-              (fun _ hdf => hdf)
-              (by simp [probeSingle, VolLookup.freshGe])
-              trivial
-              (by intro _ ie hie; simp [hcont, idxDelete] at hie)
+          refine
+            { min_lt_next := Nat.lt_succ_of_lt hinv.min_lt_next
+              gen_wf := hgen'
+              routing := hrout'
+              cuts := hcuts'
+              l1_fresh := hl1'
+              active_flushed_fresh := by
+                simp only [updateShard_self]
+                have hle : (st.shards (appendShard cfg k')).active.flushedCut ≤
+                    (st.shards (appendShard cfg k')).active.entries.length := by
+                  have := hinv.cuts.act_flush_le_pub; have := hinv.cuts.act_pub_le_len; omega
+                rw [List.drop_append_of_le_length hle]
+                exact volListFresh_append_barrier _ (by simp [isUnconditionalBarrier]) trivial
+              phase := ?_ }
+          left
+          simp only [updateShard_self]
+          rw [List.drop_append_of_le_length hinv.cuts.act_pub_le_len]
+          exact hasFreshBarrierSuffix_append_barrier _ (by simp [isUnconditionalBarrier]) trivial
         · exact monotonicFreshInv_append_entry hinv
             (Nat.lt_succ_of_lt hinv.min_lt_next) hgen' hrout' hl1'
             (fun _ hdf => hdf)
-            (by simp [probeSingle, hk, VolLookup.freshGe])
             trivial
             (by
               intro hidx ie hie
@@ -3073,39 +3300,16 @@ theorem monotonicFreshInv_step
               · exact hidx ie hie
               · simp [idxDelete, Ne.symm hk] at hie; exact hidx ie hie)
       · cases hstep
-        refine
-          { min_lt_next := Nat.lt_succ_of_lt hinv.min_lt_next
-            gen_wf := hgen'
-            routing := hrout'
-            cuts := hcuts'
-            l1_fresh := hl1'
-            active_probe_fresh := hinv.active_probe_fresh
-            active_unpublished_fresh := fun x hx =>
-              volEntryFresh_sameDisk (hinv.active_unpublished_fresh x hx)
-            phase := ?_ }
-        rcases hinv.phase with h1 | ⟨fb, hfl, hfb_fr, hfb_bar, hfb_uf⟩ | ⟨hidx, hfb_all⟩
-        · left; exact h1
-        · right; left
-          exact ⟨fb, hfl, hfb_fr, hfb_bar, fun x hx => volEntryFresh_sameDisk (hfb_uf x hx)⟩
-        · right; right
-          refine ⟨?_, fun fb hfb =>
-            ⟨(hfb_all fb hfb).1, fun x hx => volEntryFresh_sameDisk ((hfb_all fb hfb).2 x hx)⟩⟩
-          intro ie hie
-          by_cases hk : k = k'
-          · subst hk; simp [idxDelete] at hie
-          · simp [idxDelete, hk] at hie; exact hidx ie hie
+        exact monotonicFreshInv_sameShardsSameDisk hinv
+          (Nat.lt_succ_of_lt hinv.min_lt_next) hgen' hl1'
+          (by
+            intro hidx ie hie
+            by_cases hk : k = k'
+            · subst hk; simp [idxDelete] at hie
+            · simp [idxDelete, hk] at hie; exact hidx ie hie)
   | getPromote k' promoteL1 touchHeat =>
       simp only [step] at hstep; cases hstep
-      refine
-        { min_lt_next := hinv.min_lt_next
-          gen_wf := hgen'
-          routing := hrout'
-          cuts := hcuts'
-          l1_fresh := ?_
-          active_probe_fresh := hinv.active_probe_fresh
-          active_unpublished_fresh := fun x hx =>
-            volEntryFresh_sameDisk (hinv.active_unpublished_fresh x hx)
-          phase := ?_ }
+      apply monotonicFreshInv_sameShardsSameDisk hinv hinv.min_lt_next hgen'
       · intro en hen
         by_cases hp : promoteL1 = true
         · simp only [hp, ↓reduceIte] at hen
@@ -3141,76 +3345,40 @@ theorem monotonicFreshInv_step
                     simp [hcur, hev, l1Promote, hk] at hen
                     exact hinv.l1_fresh en hen
         · simp [hp] at hen; exact hinv.l1_fresh en hen
-      · rcases hinv.phase with h1 | ⟨fb, hfl, hfb_fr, hfb_bar, hfb_uf⟩ | ⟨hidx, hfb_all⟩
-        · left; exact h1
-        · right; left
-          exact ⟨fb, hfl, hfb_fr, hfb_bar, fun x hx => volEntryFresh_sameDisk (hfb_uf x hx)⟩
-        · right; right
-          refine ⟨?_, fun fb hfb =>
-            ⟨(hfb_all fb hfb).1, fun x hx => volEntryFresh_sameDisk ((hfb_all fb hfb).2 x hx)⟩⟩
-          intro ie hie
-          cases touchHeat
-          · simp at hie; exact hidx ie hie
-          · simp only [↓reduceIte, idxTouch] at hie
-            by_cases hk : k = k'
-            · subst hk
-              simp only [↓reduceIte] at hie
-              cases hcur : st.idx k with
-              | none => rw [hcur] at hie; cases hie
-              | some cur =>
-                  rw [hcur] at hie; dsimp at hie
-                  by_cases hh : cur.hot = true
-                  · simp [hh] at hie; subst hie; exact hidx cur hcur
-                  · by_cases hs : cur.seen = true
-                    · simp [hh, hs] at hie; subst hie; exact hidx cur hcur
-                    · simp [hh, hs] at hie; subst hie; exact hidx cur hcur
-            · simp [hk] at hie; exact hidx ie hie
+      · intro hidx ie hie
+        cases touchHeat
+        · simp at hie; exact hidx ie hie
+        · simp only [↓reduceIte, idxTouch] at hie
+          by_cases hk : k = k'
+          · subst hk
+            simp only [↓reduceIte] at hie
+            cases hcur : st.idx k with
+            | none => rw [hcur] at hie; cases hie
+            | some cur =>
+                rw [hcur] at hie; dsimp at hie
+                by_cases hh : cur.hot = true
+                · simp [hh] at hie; subst hie; exact hidx cur hcur
+                · by_cases hs : cur.seen = true
+                  · simp [hh, hs] at hie; subst hie; exact hidx cur hcur
+                  · simp [hh, hs] at hie; subst hie; exact hidx cur hcur
+          · simp [hk] at hie; exact hidx ie hie
   | l1Evict k' =>
       simp only [step] at hstep; cases hstep
-      refine
-        { min_lt_next := hinv.min_lt_next
-          gen_wf := hgen'
-          routing := hrout'
-          cuts := hcuts'
-          l1_fresh := by
-            intro en hen
-            by_cases hk : k = k'
-            · subst hk; simp [l1Evict] at hen
-            · simp [l1Evict, hk] at hen; exact hinv.l1_fresh en hen
-          active_probe_fresh := hinv.active_probe_fresh
-          active_unpublished_fresh := fun x hx =>
-            volEntryFresh_sameDisk (hinv.active_unpublished_fresh x hx)
-          phase := ?_ }
-      rcases hinv.phase with h1 | ⟨fb, hfl, hfb_fr, hfb_bar, hfb_uf⟩ | ⟨hidx, hfb_all⟩
-      · left; exact h1
-      · right; left
-        exact ⟨fb, hfl, hfb_fr, hfb_bar, fun x hx => volEntryFresh_sameDisk (hfb_uf x hx)⟩
-      · right; right
-        exact ⟨hidx, fun fb hfb =>
-          ⟨(hfb_all fb hfb).1, fun x hx => volEntryFresh_sameDisk ((hfb_all fb hfb).2 x hx)⟩⟩
+      exact monotonicFreshInv_sameShardsSameDisk hinv hinv.min_lt_next hgen'
+        (by
+          intro en hen
+          by_cases hk : k = k'
+          · subst hk; simp [l1Evict] at hen
+          · simp [l1Evict, hk] at hen; exact hinv.l1_fresh en hen)
+        (fun hidx => hidx)
   | cuckooEvict k' =>
       simp only [step] at hstep; cases hstep
-      refine
-        { min_lt_next := hinv.min_lt_next
-          gen_wf := hgen'
-          routing := hrout'
-          cuts := hcuts'
-          l1_fresh := hinv.l1_fresh
-          active_probe_fresh := hinv.active_probe_fresh
-          active_unpublished_fresh := fun x hx =>
-            volEntryFresh_sameDisk (hinv.active_unpublished_fresh x hx)
-          phase := ?_ }
-      rcases hinv.phase with h1 | ⟨fb, hfl, hfb_fr, hfb_bar, hfb_uf⟩ | ⟨hidx, hfb_all⟩
-      · left; exact h1
-      · right; left
-        exact ⟨fb, hfl, hfb_fr, hfb_bar, fun x hx => volEntryFresh_sameDisk (hfb_uf x hx)⟩
-      · right; right
-        refine ⟨?_, fun fb hfb =>
-          ⟨(hfb_all fb hfb).1, fun x hx => volEntryFresh_sameDisk ((hfb_all fb hfb).2 x hx)⟩⟩
-        intro ie hie
-        by_cases hk : k = k'
-        · subst hk; simp [idxDelete] at hie
-        · simp [idxDelete, hk] at hie; exact hidx ie hie
+      exact monotonicFreshInv_sameShardsSameDisk hinv hinv.min_lt_next hgen' hinv.l1_fresh
+        (by
+          intro hidx ie hie
+          by_cases hk : k = k'
+          · subst hk; simp [idxDelete] at hie
+          · simp [idxDelete, hk] at hie; exact hidx ie hie)
   | rotateSealToFlushing s' newRegion =>
       simp only [step] at hstep
       split at hstep; · cases hstep
@@ -3243,48 +3411,53 @@ theorem monotonicFreshInv_step
             routing := hrout'
             cuts := hcuts'
             l1_fresh := hinv.l1_fresh
-            active_probe_fresh := by
+            active_flushed_fresh := by
               dsimp; rw [hs, updateShard_self]
-              simp [VolBuffer.empty, probeBuffer, probeEntriesRev, VolLookup.freshGe]
-            active_unpublished_fresh := by
-              dsimp; rw [hs, updateShard_self]
-              intro x hx; simp [VolBuffer.empty] at hx
+              left; intro x hx; simp [VolBuffer.empty] at hx
             phase := ?_ }
         dsimp; rw [hs, updateShard_self]
         have hfl_eq : (st.shards s').flushing = none := by
           cases h : (st.shards s').flushing <;> simp [h] at hfl_none ⊢
         have hphase := hinv.phase; rw [hs] at hphase
-        rcases hphase with h1 | ⟨fb, hfl, _⟩ | ⟨hidx, _⟩
+        rcases hphase with h1 | ⟨_, fb, hfl, _⟩ | ⟨hact_uf, hidx, _⟩
         · right; left
-          exact ⟨(st.shards s').active, rfl, hs ▸ hinv.active_probe_fresh, h1,
-            fun x hx => lift_vef_rot x ((hs ▸ hinv.active_unpublished_fresh) x hx)⟩
+          exact ⟨by intro x hx; simp [VolBuffer.empty] at hx,
+            (st.shards s').active, rfl,
+            volListFresh_lift lift_vef_rot (hs ▸ hinv.active_flushed_fresh),
+            hasFreshBarrierSuffix_lift lift_vef_rot h1⟩
         · rw [hfl_eq] at hfl; cases hfl
         · right; right
-          refine ⟨fun ie hie => diskFreshAt_updateGen_fresh hinv.gen_wf (hidx ie hie), ?_⟩
+          refine ⟨by intro x hx; simp [VolBuffer.empty] at hx,
+            fun ie hie => diskFreshAt_updateGen_fresh hinv.gen_wf (hidx ie hie), ?_⟩
           intro fb hfb
           injection hfb with hfb_eq; subst hfb_eq
-          exact ⟨hs ▸ hinv.active_probe_fresh,
-            fun x hx => lift_vef_rot x ((hs ▸ hinv.active_unpublished_fresh) x hx)⟩
+          exact ⟨volListFresh_lift lift_vef_rot (hs ▸ hinv.active_flushed_fresh),
+            fun x hx => lift_vef_rot x (hact_uf x hx)⟩
       · refine
           { min_lt_next := Nat.lt_succ_of_lt hinv.min_lt_next
             gen_wf := hgen'
             routing := hrout'
             cuts := hcuts'
             l1_fresh := hinv.l1_fresh
-            active_probe_fresh := by dsimp; rw [updateShard_ne _ _ hs]; exact hinv.active_probe_fresh
-            active_unpublished_fresh := by
+            active_flushed_fresh := by
               dsimp; rw [updateShard_ne _ _ hs]
-              intro x hx; exact lift_vef_rot x (hinv.active_unpublished_fresh x hx)
+              exact volListFresh_lift lift_vef_rot hinv.active_flushed_fresh
             phase := ?_ }
         dsimp; rw [updateShard_ne _ _ hs]
-        rcases hinv.phase with h1 | ⟨fb, hfl, hfb_fr, hfb_bar, hfb_uf⟩ | ⟨hidx, hfb_all⟩
-        · left; exact h1
+        rcases hinv.phase with h1 | ⟨hact_uf, fb, hfl, hfb_vlf, hfb_suf⟩ | ⟨hact_uf, hidx, hfb_all⟩
+        · left
+          exact hasFreshBarrierSuffix_lift lift_vef_rot h1
         · right; left
-          exact ⟨fb, hfl, hfb_fr, hfb_bar, fun x hx => lift_vef_rot x (hfb_uf x hx)⟩
+          exact ⟨fun x hx => lift_vef_rot x (hact_uf x hx),
+            fb, hfl,
+            volListFresh_lift lift_vef_rot hfb_vlf,
+            hasFreshBarrierSuffix_lift lift_vef_rot hfb_suf⟩
         · right; right
-          exact ⟨fun ie hie => diskFreshAt_updateGen_fresh hinv.gen_wf (hidx ie hie),
+          exact ⟨fun x hx => lift_vef_rot x (hact_uf x hx),
+            fun ie hie => diskFreshAt_updateGen_fresh hinv.gen_wf (hidx ie hie),
             fun fb hfb =>
-              ⟨(hfb_all fb hfb).1, fun x hx => lift_vef_rot x ((hfb_all fb hfb).2 x hx)⟩⟩
+              ⟨volListFresh_lift lift_vef_rot (hfb_all fb hfb).1,
+               fun x hx => lift_vef_rot x ((hfb_all fb hfb).2 x hx)⟩⟩
   | publishFlushingStep s' =>
       simp only [step] at hstep
       cases hfl : (st.shards s').flushing with
@@ -3304,47 +3477,41 @@ theorem monotonicFreshInv_step
                     routing := hrout'
                     cuts := hcuts'
                     l1_fresh := hinv.l1_fresh
-                    active_probe_fresh := by dsimp; rw [hs, updateShard_self]; exact hs ▸ hinv.active_probe_fresh
-                    active_unpublished_fresh := by
+                    active_flushed_fresh := by
                       dsimp; rw [hs, updateShard_self]
-                      intro x hx
-                      exact volEntryFresh_sameDisk ((hs ▸ hinv.active_unpublished_fresh) x hx)
+                      exact volListFresh_lift (fun _ => volEntryFresh_sameDisk)
+                        (hs ▸ hinv.active_flushed_fresh)
                     phase := ?_ }
                 dsimp; rw [hs, updateShard_self]
                 have hphase := hinv.phase; rw [hs] at hphase
-                rcases hphase with h1 | ⟨fb2, hfl2, hfb_fr, hfb_bar, hfb_uf⟩ | ⟨hidx, hfb_all⟩
-                · left; exact h1
+                rcases hphase with h1 | ⟨hact_uf, fb2, hfl2, hfb_vlf, hfb_suf⟩ | ⟨hact_uf, hidx, hfb_all⟩
+                · left
+                  exact hasFreshBarrierSuffix_lift (fun _ => volEntryFresh_sameDisk) h1
                 · rw [hfl] at hfl2; injection hfl2 with hfb_eq; subst hfb_eq
-                  have he_drop : e ∈ fb.entries.drop fb.publishedCut := by
-                    rw [hdrop_eq]; exact List.mem_cons_self ..
-                  have he_vef := hfb_uf e he_drop
-                  have htail_uf : ∀ x ∈ fb.entries.drop (fb.publishedCut + 1),
-                      VolEntryFresh st k minSeq x := by
-                    intro x hx; apply hfb_uf x; rw [hdrop_eq]; exact List.mem_cons_of_mem e hx
-                  cases hrest_bar : hasUnconditionalBarrier (fb.entries.drop (fb.publishedCut + 1)) k with
-                  | true =>
-                      right; left
-                      exact ⟨_, rfl, hfb_fr, hrest_bar,
-                        fun x hx => volEntryFresh_sameDisk (htail_uf x hx)⟩
-                  | false =>
-                      have he_bar : isUnconditionalBarrier k e = true := by
-                        unfold hasUnconditionalBarrier at hfb_bar hrest_bar
-                        rw [hdrop_eq, List.any_cons, hrest_bar, Bool.or_false] at hfb_bar
-                        exact hfb_bar
-                      right; right
-                      refine ⟨applyVolEntryToIdx_fresh_of_barrier he_bar he_vef, ?_⟩
-                      intro fb' hfb'
-                      injection hfb' with hfb'_eq; subst hfb'_eq
-                      exact ⟨hfb_fr, fun x hx => volEntryFresh_sameDisk (htail_uf x hx)⟩
+                  rw [hdrop_eq] at hfb_suf
+                  rcases hfb_suf with hrest_suf | ⟨he_bar, he_vef, htail_uf⟩
+                  · right; left
+                    exact ⟨fun x hx => volEntryFresh_sameDisk (hact_uf x hx),
+                      _, rfl,
+                      volListFresh_lift (fun _ => volEntryFresh_sameDisk) hfb_vlf,
+                      hasFreshBarrierSuffix_lift (fun _ => volEntryFresh_sameDisk) hrest_suf⟩
+                  · right; right
+                    refine ⟨fun x hx => volEntryFresh_sameDisk (hact_uf x hx),
+                      applyVolEntryToIdx_fresh_of_barrier he_bar he_vef, ?_⟩
+                    intro fb' hfb'
+                    injection hfb' with hfb'_eq; subst hfb'_eq
+                    exact ⟨volListFresh_lift (fun _ => volEntryFresh_sameDisk) hfb_vlf,
+                      fun x hx => volEntryFresh_sameDisk (htail_uf x hx)⟩
                 · have hfb_info := hfb_all fb hfl
                   have he_drop : e ∈ fb.entries.drop fb.publishedCut := by
                     rw [hdrop_eq]; exact List.mem_cons_self ..
                   have he_vef := hfb_info.2 e he_drop
                   right; right
-                  refine ⟨applyVolEntryToIdx_preserves_phase3 he_vef hidx, ?_⟩
+                  refine ⟨fun x hx => volEntryFresh_sameDisk (hact_uf x hx),
+                    applyVolEntryToIdx_preserves_phase3 he_vef hidx, ?_⟩
                   intro fb' hfb'
                   injection hfb' with hfb'_eq; subst hfb'_eq
-                  refine ⟨hfb_info.1, ?_⟩
+                  refine ⟨volListFresh_lift (fun _ => volEntryFresh_sameDisk) hfb_info.1, ?_⟩
                   intro x hx
                   apply volEntryFresh_sameDisk
                   apply hfb_info.2 x
@@ -3357,19 +3524,25 @@ theorem monotonicFreshInv_step
                     routing := hrout'
                     cuts := hcuts'
                     l1_fresh := hinv.l1_fresh
-                    active_probe_fresh := by dsimp; rw [updateShard_ne _ _ hs]; exact hinv.active_probe_fresh
-                    active_unpublished_fresh := by
+                    active_flushed_fresh := by
                       dsimp; rw [updateShard_ne _ _ hs]
-                      intro x hx; exact volEntryFresh_sameDisk (hinv.active_unpublished_fresh x hx)
+                      exact volListFresh_lift (fun _ => volEntryFresh_sameDisk)
+                        hinv.active_flushed_fresh
                     phase := ?_ }
                 dsimp; rw [updateShard_ne _ _ hs]
-                rcases hinv.phase with h1 | ⟨fb2, hfl2, hfb_fr, hfb_bar, hfb_uf⟩ | ⟨hidx, hfb_all⟩
-                · left; exact h1
+                rcases hinv.phase with h1 | ⟨hact_uf, fb2, hfl2, hfb_vlf, hfb_suf⟩ | ⟨hact_uf, hidx, hfb_all⟩
+                · left
+                  exact hasFreshBarrierSuffix_lift (fun _ => volEntryFresh_sameDisk) h1
                 · right; left
-                  exact ⟨fb2, hfl2, hfb_fr, hfb_bar, fun x hx => volEntryFresh_sameDisk (hfb_uf x hx)⟩
+                  exact ⟨fun x hx => volEntryFresh_sameDisk (hact_uf x hx),
+                    fb2, hfl2,
+                    volListFresh_lift (fun _ => volEntryFresh_sameDisk) hfb_vlf,
+                    hasFreshBarrierSuffix_lift (fun _ => volEntryFresh_sameDisk) hfb_suf⟩
                 · right; right
-                  refine ⟨?_, fun fb2 hfb2 =>
-                    ⟨(hfb_all fb2 hfb2).1, fun x hx => volEntryFresh_sameDisk ((hfb_all fb2 hfb2).2 x hx)⟩⟩
+                  refine ⟨fun x hx => volEntryFresh_sameDisk (hact_uf x hx), ?_,
+                    fun fb2 hfb2 =>
+                      ⟨volListFresh_lift (fun _ => volEntryFresh_sameDisk) (hfb_all fb2 hfb2).1,
+                       fun x hx => volEntryFresh_sameDisk ((hfb_all fb2 hfb2).2 x hx)⟩⟩
                   intro ie hie
                   rw [applyVolEntryToIdx_other hek_ne] at hie
                   exact hidx ie hie
@@ -3388,26 +3561,30 @@ theorem monotonicFreshInv_step
                   routing := hrout'
                   cuts := hcuts'
                   l1_fresh := hinv.l1_fresh
-                  active_probe_fresh := by dsimp; rw [hs, updateShard_self]; exact hs ▸ hinv.active_probe_fresh
-                  active_unpublished_fresh := by
+                  active_flushed_fresh := by
                     dsimp; rw [hs, updateShard_self]
-                    intro x hx
-                    exact volEntryFresh_sameDisk ((hs ▸ hinv.active_unpublished_fresh) x hx)
+                    exact volListFresh_lift (fun _ => volEntryFresh_sameDisk)
+                      (hs ▸ hinv.active_flushed_fresh)
                   phase := ?_ }
               dsimp; rw [hs, updateShard_self]
               have hphase := hinv.phase; rw [hs] at hphase
-              rcases hphase with h1 | ⟨fb2, hfl2, hfb_fr, hfb_bar, hfb_uf⟩ | ⟨hidx, hfb_all⟩
-              · left; exact h1
+              rcases hphase with h1 | ⟨hact_uf, fb2, hfl2, hfb_vlf, hfb_suf⟩ | ⟨hact_uf, hidx, hfb_all⟩
+              · left
+                exact hasFreshBarrierSuffix_lift (fun _ => volEntryFresh_sameDisk) h1
               · rw [hfl] at hfl2; injection hfl2 with hfb_eq; subst hfb_eq
                 right; left
-                exact ⟨_, rfl, freshGe_drop_succ hfb_fr, hfb_bar,
-                  fun x hx => volEntryFresh_sameDisk (hfb_uf x hx)⟩
+                exact ⟨fun x hx => volEntryFresh_sameDisk (hact_uf x hx),
+                  _, rfl,
+                  volListFresh_lift (fun _ => volEntryFresh_sameDisk)
+                    (volListFresh_drop_succ hfb_vlf),
+                  hasFreshBarrierSuffix_lift (fun _ => volEntryFresh_sameDisk) hfb_suf⟩
               · have hfb_info := hfb_all fb hfl
                 right; right
-                refine ⟨hidx, ?_⟩
+                refine ⟨fun x hx => volEntryFresh_sameDisk (hact_uf x hx), hidx, ?_⟩
                 intro fb' hfb'
                 injection hfb' with hfb'_eq; subst hfb'_eq
-                exact ⟨freshGe_drop_succ hfb_info.1,
+                exact ⟨volListFresh_lift (fun _ => volEntryFresh_sameDisk)
+                    (volListFresh_drop_succ hfb_info.1),
                   fun x hx => volEntryFresh_sameDisk (hfb_info.2 x hx)⟩
             · refine
                 { min_lt_next := hinv.min_lt_next
@@ -3415,19 +3592,25 @@ theorem monotonicFreshInv_step
                   routing := hrout'
                   cuts := hcuts'
                   l1_fresh := hinv.l1_fresh
-                  active_probe_fresh := by dsimp; rw [updateShard_ne _ _ hs]; exact hinv.active_probe_fresh
-                  active_unpublished_fresh := by
+                  active_flushed_fresh := by
                     dsimp; rw [updateShard_ne _ _ hs]
-                    intro x hx; exact volEntryFresh_sameDisk (hinv.active_unpublished_fresh x hx)
+                    exact volListFresh_lift (fun _ => volEntryFresh_sameDisk)
+                      hinv.active_flushed_fresh
                   phase := ?_ }
               dsimp; rw [updateShard_ne _ _ hs]
-              rcases hinv.phase with h1 | ⟨fb2, hfl2, hfb_fr, hfb_bar, hfb_uf⟩ | ⟨hidx, hfb_all⟩
-              · left; exact h1
+              rcases hinv.phase with h1 | ⟨hact_uf, fb2, hfl2, hfb_vlf, hfb_suf⟩ | ⟨hact_uf, hidx, hfb_all⟩
+              · left
+                exact hasFreshBarrierSuffix_lift (fun _ => volEntryFresh_sameDisk) h1
               · right; left
-                exact ⟨fb2, hfl2, hfb_fr, hfb_bar, fun x hx => volEntryFresh_sameDisk (hfb_uf x hx)⟩
+                exact ⟨fun x hx => volEntryFresh_sameDisk (hact_uf x hx),
+                  fb2, hfl2,
+                  volListFresh_lift (fun _ => volEntryFresh_sameDisk) hfb_vlf,
+                  hasFreshBarrierSuffix_lift (fun _ => volEntryFresh_sameDisk) hfb_suf⟩
               · right; right
-                exact ⟨hidx, fun fb2 hfb2 =>
-                  ⟨(hfb_all fb2 hfb2).1, fun x hx => volEntryFresh_sameDisk ((hfb_all fb2 hfb2).2 x hx)⟩⟩
+                exact ⟨fun x hx => volEntryFresh_sameDisk (hact_uf x hx), hidx,
+                  fun fb2 hfb2 =>
+                    ⟨volListFresh_lift (fun _ => volEntryFresh_sameDisk) (hfb_all fb2 hfb2).1,
+                     fun x hx => volEntryFresh_sameDisk ((hfb_all fb2 hfb2).2 x hx)⟩⟩
           · cases hstep
   | clearFlushing s' =>
       simp only [step] at hstep
@@ -3445,40 +3628,47 @@ theorem monotonicFreshInv_step
                   routing := hrout'
                   cuts := hcuts'
                   l1_fresh := hinv.l1_fresh
-                  active_probe_fresh := by dsimp; rw [hs, updateShard_self]; exact hs ▸ hinv.active_probe_fresh
-                  active_unpublished_fresh := by
+                  active_flushed_fresh := by
                     dsimp; rw [hs, updateShard_self]
-                    intro x hx
-                    exact volEntryFresh_sameDisk ((hs ▸ hinv.active_unpublished_fresh) x hx)
+                    exact volListFresh_lift (fun _ => volEntryFresh_sameDisk)
+                      (hs ▸ hinv.active_flushed_fresh)
                   phase := ?_ }
               dsimp; rw [hs, updateShard_self]
               have hphase := hinv.phase; rw [hs] at hphase
-              rcases hphase with h1 | ⟨fb2, hfl2, _, hfb_bar, _⟩ | ⟨hidx, _⟩
-              · left; exact h1
+              rcases hphase with h1 | ⟨_, fb2, hfl2, _, hfb_suf⟩ | ⟨hact_uf, hidx, _⟩
+              · left
+                exact hasFreshBarrierSuffix_lift (fun _ => volEntryFresh_sameDisk) h1
               · rw [hfl] at hfl2; injection hfl2 with hfb_eq; subst hfb_eq
-                rw [hdone.2, List.drop_length] at hfb_bar
-                simp [hasUnconditionalBarrier] at hfb_bar
+                rw [hdone.2, List.drop_length] at hfb_suf
+                cases hfb_suf
               · right; right
-                exact ⟨hidx, by intro fb' hfb'; cases hfb'⟩
+                exact ⟨fun x hx => volEntryFresh_sameDisk (hact_uf x hx),
+                  hidx, by intro fb' hfb'; cases hfb'⟩
             · refine
                 { min_lt_next := hinv.min_lt_next
                   gen_wf := hgen'
                   routing := hrout'
                   cuts := hcuts'
                   l1_fresh := hinv.l1_fresh
-                  active_probe_fresh := by dsimp; rw [updateShard_ne _ _ hs]; exact hinv.active_probe_fresh
-                  active_unpublished_fresh := by
+                  active_flushed_fresh := by
                     dsimp; rw [updateShard_ne _ _ hs]
-                    intro x hx; exact volEntryFresh_sameDisk (hinv.active_unpublished_fresh x hx)
+                    exact volListFresh_lift (fun _ => volEntryFresh_sameDisk)
+                      hinv.active_flushed_fresh
                   phase := ?_ }
               dsimp; rw [updateShard_ne _ _ hs]
-              rcases hinv.phase with h1 | ⟨fb2, hfl2, hfb_fr, hfb_bar, hfb_uf⟩ | ⟨hidx, hfb_all⟩
-              · left; exact h1
+              rcases hinv.phase with h1 | ⟨hact_uf, fb2, hfl2, hfb_vlf, hfb_suf⟩ | ⟨hact_uf, hidx, hfb_all⟩
+              · left
+                exact hasFreshBarrierSuffix_lift (fun _ => volEntryFresh_sameDisk) h1
               · right; left
-                exact ⟨fb2, hfl2, hfb_fr, hfb_bar, fun x hx => volEntryFresh_sameDisk (hfb_uf x hx)⟩
+                exact ⟨fun x hx => volEntryFresh_sameDisk (hact_uf x hx),
+                  fb2, hfl2,
+                  volListFresh_lift (fun _ => volEntryFresh_sameDisk) hfb_vlf,
+                  hasFreshBarrierSuffix_lift (fun _ => volEntryFresh_sameDisk) hfb_suf⟩
               · right; right
-                exact ⟨hidx, fun fb2 hfb2 =>
-                  ⟨(hfb_all fb2 hfb2).1, fun x hx => volEntryFresh_sameDisk ((hfb_all fb2 hfb2).2 x hx)⟩⟩
+                exact ⟨fun x hx => volEntryFresh_sameDisk (hact_uf x hx), hidx,
+                  fun fb2 hfb2 =>
+                    ⟨volListFresh_lift (fun _ => volEntryFresh_sameDisk) (hfb_all fb2 hfb2).1,
+                     fun x hx => volEntryFresh_sameDisk ((hfb_all fb2 hfb2).2 x hx)⟩⟩
           · cases hstep
   | publishActiveStep s' =>
       simp only [step] at hstep
@@ -3494,43 +3684,40 @@ theorem monotonicFreshInv_step
           by_cases hs : appendShard cfg k = s'
           · have hfl_eq : (st.shards s').flushing = none := by
               cases h : (st.shards s').flushing <;> simp [h] at hfl_none ⊢
-            have hact_uf := hs ▸ hinv.active_unpublished_fresh
-            have he_drop : e ∈ (st.shards s').active.entries.drop
-                (st.shards s').active.publishedCut := by
-              rw [hdrop_eq]; exact List.mem_cons_self ..
-            have he_vef := hact_uf e he_drop
-            have htail_uf : ∀ x ∈ (st.shards s').active.entries.drop
-                ((st.shards s').active.publishedCut + 1),
-                VolEntryFresh st k minSeq x := by
-              intro x hx; apply hact_uf x; rw [hdrop_eq]; exact List.mem_cons_of_mem e hx
             refine
               { min_lt_next := hinv.min_lt_next
                 gen_wf := hgen'
                 routing := hrout'
                 cuts := hcuts'
                 l1_fresh := hinv.l1_fresh
-                active_probe_fresh := by dsimp; rw [hs, updateShard_self]; exact hs ▸ hinv.active_probe_fresh
-                active_unpublished_fresh := by
+                active_flushed_fresh := by
                   dsimp; rw [hs, updateShard_self]
-                  intro x hx; exact volEntryFresh_sameDisk (htail_uf x hx)
+                  exact volListFresh_lift (fun _ => volEntryFresh_sameDisk)
+                    (hs ▸ hinv.active_flushed_fresh)
                 phase := ?_ }
             dsimp; rw [hs, updateShard_self]
             have hphase := hinv.phase; rw [hs] at hphase
-            rcases hphase with h1 | ⟨fb2, hfl2, _⟩ | ⟨hidx, _⟩
-            · cases hrest_bar : hasUnconditionalBarrier
-                  ((st.shards s').active.entries.drop ((st.shards s').active.publishedCut + 1)) k with
-              | true => left; rfl
-              | false =>
-                  have he_bar : isUnconditionalBarrier k e = true := by
-                    unfold hasUnconditionalBarrier at h1 hrest_bar
-                    rw [hdrop_eq, List.any_cons, hrest_bar, Bool.or_false] at h1
-                    exact h1
-                  right; right
-                  exact ⟨applyVolEntryToIdx_fresh_of_barrier he_bar he_vef,
-                    by intro fb' hfb'; rw [hfl_eq] at hfb'; cases hfb'⟩
+            rcases hphase with h1 | ⟨_, fb2, hfl2, _⟩ | ⟨hact_uf, hidx, _⟩
+            · rw [hdrop_eq] at h1
+              rcases h1 with hrest_suf | ⟨he_bar, he_vef, htail_uf⟩
+              · left
+                exact hasFreshBarrierSuffix_lift (fun _ => volEntryFresh_sameDisk) hrest_suf
+              · right; right
+                exact ⟨fun x hx => volEntryFresh_sameDisk (htail_uf x hx),
+                  applyVolEntryToIdx_fresh_of_barrier he_bar he_vef,
+                  by intro fb' hfb'; rw [hfl_eq] at hfb'; cases hfb'⟩
             · rw [hfl_eq] at hfl2; cases hfl2
-            · right; right
-              exact ⟨applyVolEntryToIdx_preserves_phase3 he_vef hidx,
+            · have he_drop : e ∈ (st.shards s').active.entries.drop
+                  (st.shards s').active.publishedCut := by
+                rw [hdrop_eq]; exact List.mem_cons_self ..
+              have he_vef := hact_uf e he_drop
+              have htail_uf : ∀ x ∈ (st.shards s').active.entries.drop
+                  ((st.shards s').active.publishedCut + 1),
+                  VolEntryFresh st k minSeq x := by
+                intro x hx; apply hact_uf x; rw [hdrop_eq]; exact List.mem_cons_of_mem e hx
+              right; right
+              exact ⟨fun x hx => volEntryFresh_sameDisk (htail_uf x hx),
+                applyVolEntryToIdx_preserves_phase3 he_vef hidx,
                 by intro fb' hfb'; rw [hfl_eq] at hfb'; cases hfb'⟩
           · have hek_ne : e.key ≠ k :=
               (hinv.routing s' (Ne.symm hs)).1 e he_mem
@@ -3540,19 +3727,25 @@ theorem monotonicFreshInv_step
                 routing := hrout'
                 cuts := hcuts'
                 l1_fresh := hinv.l1_fresh
-                active_probe_fresh := by dsimp; rw [updateShard_ne _ _ hs]; exact hinv.active_probe_fresh
-                active_unpublished_fresh := by
+                active_flushed_fresh := by
                   dsimp; rw [updateShard_ne _ _ hs]
-                  intro x hx; exact volEntryFresh_sameDisk (hinv.active_unpublished_fresh x hx)
+                  exact volListFresh_lift (fun _ => volEntryFresh_sameDisk)
+                    hinv.active_flushed_fresh
                 phase := ?_ }
             dsimp; rw [updateShard_ne _ _ hs]
-            rcases hinv.phase with h1 | ⟨fb2, hfl2, hfb_fr, hfb_bar, hfb_uf⟩ | ⟨hidx, hfb_all⟩
-            · left; exact h1
+            rcases hinv.phase with h1 | ⟨hact_uf, fb2, hfl2, hfb_vlf, hfb_suf⟩ | ⟨hact_uf, hidx, hfb_all⟩
+            · left
+              exact hasFreshBarrierSuffix_lift (fun _ => volEntryFresh_sameDisk) h1
             · right; left
-              exact ⟨fb2, hfl2, hfb_fr, hfb_bar, fun x hx => volEntryFresh_sameDisk (hfb_uf x hx)⟩
+              exact ⟨fun x hx => volEntryFresh_sameDisk (hact_uf x hx),
+                fb2, hfl2,
+                volListFresh_lift (fun _ => volEntryFresh_sameDisk) hfb_vlf,
+                hasFreshBarrierSuffix_lift (fun _ => volEntryFresh_sameDisk) hfb_suf⟩
             · right; right
-              refine ⟨?_, fun fb2 hfb2 =>
-                ⟨(hfb_all fb2 hfb2).1, fun x hx => volEntryFresh_sameDisk ((hfb_all fb2 hfb2).2 x hx)⟩⟩
+              refine ⟨fun x hx => volEntryFresh_sameDisk (hact_uf x hx), ?_,
+                fun fb2 hfb2 =>
+                  ⟨volListFresh_lift (fun _ => volEntryFresh_sameDisk) (hfb_all fb2 hfb2).1,
+                   fun x hx => volEntryFresh_sameDisk ((hfb_all fb2 hfb2).2 x hx)⟩⟩
               intro ie hie
               rw [applyVolEntryToIdx_other hek_ne] at hie
               exact hidx ie hie
@@ -3567,43 +3760,51 @@ theorem monotonicFreshInv_step
               routing := hrout'
               cuts := hcuts'
               l1_fresh := hinv.l1_fresh
-              active_probe_fresh := by
+              active_flushed_fresh := by
                 dsimp; rw [hs, updateShard_self]
-                unfold probeBuffer
-                exact freshGe_drop_succ (hs ▸ hinv.active_probe_fresh)
-              active_unpublished_fresh := by
-                dsimp; rw [hs, updateShard_self]
-                intro x hx
-                exact volEntryFresh_sameDisk ((hs ▸ hinv.active_unpublished_fresh) x hx)
+                exact volListFresh_lift (fun _ => volEntryFresh_sameDisk)
+                  (volListFresh_drop_succ (hs ▸ hinv.active_flushed_fresh))
               phase := ?_ }
           dsimp; rw [hs, updateShard_self]
           have hphase := hinv.phase; rw [hs] at hphase
-          rcases hphase with h1 | ⟨fb2, hfl2, hfb_fr, hfb_bar, hfb_uf⟩ | ⟨hidx, hfb_all⟩
-          · left; exact h1
+          rcases hphase with h1 | ⟨hact_uf, fb2, hfl2, hfb_vlf, hfb_suf⟩ | ⟨hact_uf, hidx, hfb_all⟩
+          · left
+            exact hasFreshBarrierSuffix_lift (fun _ => volEntryFresh_sameDisk) h1
           · right; left
-            exact ⟨fb2, hfl2, hfb_fr, hfb_bar, fun x hx => volEntryFresh_sameDisk (hfb_uf x hx)⟩
+            exact ⟨fun x hx => volEntryFresh_sameDisk (hact_uf x hx),
+              fb2, hfl2,
+              volListFresh_lift (fun _ => volEntryFresh_sameDisk) hfb_vlf,
+              hasFreshBarrierSuffix_lift (fun _ => volEntryFresh_sameDisk) hfb_suf⟩
           · right; right
-            exact ⟨hidx, fun fb2 hfb2 =>
-              ⟨(hfb_all fb2 hfb2).1, fun x hx => volEntryFresh_sameDisk ((hfb_all fb2 hfb2).2 x hx)⟩⟩
+            exact ⟨fun x hx => volEntryFresh_sameDisk (hact_uf x hx), hidx,
+              fun fb2 hfb2 =>
+                ⟨volListFresh_lift (fun _ => volEntryFresh_sameDisk) (hfb_all fb2 hfb2).1,
+                 fun x hx => volEntryFresh_sameDisk ((hfb_all fb2 hfb2).2 x hx)⟩⟩
         · refine
             { min_lt_next := hinv.min_lt_next
               gen_wf := hgen'
               routing := hrout'
               cuts := hcuts'
               l1_fresh := hinv.l1_fresh
-              active_probe_fresh := by dsimp; rw [updateShard_ne _ _ hs]; exact hinv.active_probe_fresh
-              active_unpublished_fresh := by
+              active_flushed_fresh := by
                 dsimp; rw [updateShard_ne _ _ hs]
-                intro x hx; exact volEntryFresh_sameDisk (hinv.active_unpublished_fresh x hx)
+                exact volListFresh_lift (fun _ => volEntryFresh_sameDisk)
+                  hinv.active_flushed_fresh
               phase := ?_ }
           dsimp; rw [updateShard_ne _ _ hs]
-          rcases hinv.phase with h1 | ⟨fb2, hfl2, hfb_fr, hfb_bar, hfb_uf⟩ | ⟨hidx, hfb_all⟩
-          · left; exact h1
+          rcases hinv.phase with h1 | ⟨hact_uf, fb2, hfl2, hfb_vlf, hfb_suf⟩ | ⟨hact_uf, hidx, hfb_all⟩
+          · left
+            exact hasFreshBarrierSuffix_lift (fun _ => volEntryFresh_sameDisk) h1
           · right; left
-            exact ⟨fb2, hfl2, hfb_fr, hfb_bar, fun x hx => volEntryFresh_sameDisk (hfb_uf x hx)⟩
+            exact ⟨fun x hx => volEntryFresh_sameDisk (hact_uf x hx),
+              fb2, hfl2,
+              volListFresh_lift (fun _ => volEntryFresh_sameDisk) hfb_vlf,
+              hasFreshBarrierSuffix_lift (fun _ => volEntryFresh_sameDisk) hfb_suf⟩
           · right; right
-            exact ⟨hidx, fun fb2 hfb2 =>
-              ⟨(hfb_all fb2 hfb2).1, fun x hx => volEntryFresh_sameDisk ((hfb_all fb2 hfb2).2 x hx)⟩⟩
+            exact ⟨fun x hx => volEntryFresh_sameDisk (hact_uf x hx), hidx,
+              fun fb2 hfb2 =>
+                ⟨volListFresh_lift (fun _ => volEntryFresh_sameDisk) (hfb_all fb2 hfb2).1,
+                 fun x hx => volEntryFresh_sameDisk ((hfb_all fb2 hfb2).2 x hx)⟩⟩
       · cases hstep
   | guardedReinsert k' v' origSeq prevLoc =>
       simp only [step] at hstep
@@ -3619,7 +3820,6 @@ theorem monotonicFreshInv_step
             exact monotonicFreshInv_append_entry hinv hinv.min_lt_next hgen' hrout'
               hinv.l1_fresh
               (fun _ hdf => diskFreshAt_writeDisk_fresh (fun _ => hfresh_reins) hdf)
-              (by simp [probeSingle, VolLookup.freshGe, hfresh_reins])
               (by
                 intro _
                 refine ⟨hfresh_reins, ?_⟩
@@ -3632,24 +3832,24 @@ theorem monotonicFreshInv_step
               (fun hidx ie hie =>
                 diskFreshAt_writeDisk_fresh (fun _ => hfresh_reins) (hidx ie hie))
           · cases hstep
-            refine
-              { min_lt_next := hinv.min_lt_next
-                gen_wf := hgen'
-                routing := hrout'
-                cuts := hcuts'
-                l1_fresh := hinv.l1_fresh
-                active_probe_fresh := hinv.active_probe_fresh
-                active_unpublished_fresh := fun x hx =>
-                  volEntryFresh_sameDisk (hinv.active_unpublished_fresh x hx)
-                phase := ?_ }
-            rcases hinv.phase with h1 | ⟨fb2, hfl2, hfb_fr, hfb_bar, hfb_uf⟩ | ⟨hidx, hfb_all⟩
-            · left; exact h1
-            · right; left
-              exact ⟨fb2, hfl2, hfb_fr, hfb_bar, fun x hx => volEntryFresh_sameDisk (hfb_uf x hx)⟩
-            · right; right
-              refine ⟨?_, fun fb2 hfb2 =>
-                ⟨(hfb_all fb2 hfb2).1, fun x hx => volEntryFresh_sameDisk ((hfb_all fb2 hfb2).2 x hx)⟩⟩
-              intro ie hie
+            exact monotonicFreshInv_sameShardsSameDisk hinv hinv.min_lt_next hgen' hinv.l1_fresh
+              (by
+                intro hidx ie hie
+                simp only [idxRemoveIfMatch, ↓reduceIte] at hie
+                cases hcur : st.idx k' with
+                | none => rw [hcur] at hie; cases hie
+                | some cur =>
+                    rw [hcur] at hie; dsimp at hie
+                    split at hie
+                    · cases hie
+                    · injection hie with heq; subst heq; exact hidx cur hcur)
+        · have hstale : origSeq < minSeq := Nat.lt_of_not_le hfresh_reins
+          have hg_false := gReinsert_false_of_stale_reinsert hinv hvalid hstale
+          simp only [hg_false] at hstep
+          cases hstep
+          exact monotonicFreshInv_sameShardsSameDisk hinv hinv.min_lt_next hgen' hinv.l1_fresh
+            (by
+              intro hidx ie hie
               simp only [idxRemoveIfMatch, ↓reduceIte] at hie
               cases hcur : st.idx k' with
               | none => rw [hcur] at hie; cases hie
@@ -3657,67 +3857,21 @@ theorem monotonicFreshInv_step
                   rw [hcur] at hie; dsimp at hie
                   split at hie
                   · cases hie
-                  · injection hie with heq; subst heq; exact hidx cur hcur
-        · have hstale : origSeq < minSeq := Nat.lt_of_not_le hfresh_reins
-          have hg_false := gReinsert_false_of_stale_reinsert hinv hvalid hstale
-          simp only [hg_false] at hstep
-          cases hstep
-          refine
-            { min_lt_next := hinv.min_lt_next
-              gen_wf := hgen'
-              routing := hrout'
-              cuts := hcuts'
-              l1_fresh := hinv.l1_fresh
-              active_probe_fresh := hinv.active_probe_fresh
-              active_unpublished_fresh := fun x hx =>
-                volEntryFresh_sameDisk (hinv.active_unpublished_fresh x hx)
-              phase := ?_ }
-          rcases hinv.phase with h1 | ⟨fb2, hfl2, hfb_fr, hfb_bar, hfb_uf⟩ | ⟨hidx, hfb_all⟩
-          · left; exact h1
-          · right; left
-            exact ⟨fb2, hfl2, hfb_fr, hfb_bar, fun x hx => volEntryFresh_sameDisk (hfb_uf x hx)⟩
-          · right; right
-            refine ⟨?_, fun fb2 hfb2 =>
-              ⟨(hfb_all fb2 hfb2).1, fun x hx => volEntryFresh_sameDisk ((hfb_all fb2 hfb2).2 x hx)⟩⟩
-            intro ie hie
-            simp only [idxRemoveIfMatch, ↓reduceIte] at hie
-            cases hcur : st.idx k' with
-            | none => rw [hcur] at hie; cases hie
-            | some cur =>
-                rw [hcur] at hie; dsimp at hie
-                split at hie
-                · cases hie
-                · injection hie with heq; subst heq; exact hidx cur hcur
+                  · injection hie with heq; subst heq; exact hidx cur hcur)
       · split at hstep
         · cases hstep
           exact monotonicFreshInv_append_entry hinv hinv.min_lt_next hgen' hrout'
             hinv.l1_fresh
             (fun _ hdf => diskFreshAt_writeDisk_fresh (fun h => absurd h hk) hdf)
-            (by simp [probeSingle, hk, VolLookup.freshGe])
             (by intro h; exact absurd h hk)
             (fun hidx ie hie =>
               diskFreshAt_writeDisk_fresh (fun h => absurd h hk) (hidx ie hie))
         · cases hstep
-          refine
-            { min_lt_next := hinv.min_lt_next
-              gen_wf := hgen'
-              routing := hrout'
-              cuts := hcuts'
-              l1_fresh := hinv.l1_fresh
-              active_probe_fresh := hinv.active_probe_fresh
-              active_unpublished_fresh := fun x hx =>
-                volEntryFresh_sameDisk (hinv.active_unpublished_fresh x hx)
-              phase := ?_ }
-          rcases hinv.phase with h1 | ⟨fb2, hfl2, hfb_fr, hfb_bar, hfb_uf⟩ | ⟨hidx, hfb_all⟩
-          · left; exact h1
-          · right; left
-            exact ⟨fb2, hfl2, hfb_fr, hfb_bar, fun x hx => volEntryFresh_sameDisk (hfb_uf x hx)⟩
-          · right; right
-            refine ⟨?_, fun fb2 hfb2 =>
-              ⟨(hfb_all fb2 hfb2).1, fun x hx => volEntryFresh_sameDisk ((hfb_all fb2 hfb2).2 x hx)⟩⟩
-            intro ie hie
-            simp [idxRemoveIfMatch, Ne.symm hk] at hie
-            exact hidx ie hie
+          exact monotonicFreshInv_sameShardsSameDisk hinv hinv.min_lt_next hgen' hinv.l1_fresh
+            (by
+              intro hidx ie hie
+              simp [idxRemoveIfMatch, Ne.symm hk] at hie
+              exact hidx ie hie)
   | reclaimColdEvict k' loc =>
       simp only [step] at hstep
       cases h : st.idx k' with
@@ -3726,33 +3880,18 @@ theorem monotonicFreshInv_step
           simp only [h] at hstep
           split at hstep
           · cases hstep
-            refine
-              { min_lt_next := hinv.min_lt_next
-                gen_wf := hgen'
-                routing := hrout'
-                cuts := hcuts'
-                l1_fresh := hinv.l1_fresh
-                active_probe_fresh := hinv.active_probe_fresh
-                active_unpublished_fresh := fun x hx =>
-                  volEntryFresh_sameDisk (hinv.active_unpublished_fresh x hx)
-                phase := ?_ }
-            rcases hinv.phase with h1 | ⟨fb2, hfl2, hfb_fr, hfb_bar, hfb_uf⟩ | ⟨hidx, hfb_all⟩
-            · left; exact h1
-            · right; left
-              exact ⟨fb2, hfl2, hfb_fr, hfb_bar, fun x hx => volEntryFresh_sameDisk (hfb_uf x hx)⟩
-            · right; right
-              refine ⟨?_, fun fb2 hfb2 =>
-                ⟨(hfb_all fb2 hfb2).1, fun x hx => volEntryFresh_sameDisk ((hfb_all fb2 hfb2).2 x hx)⟩⟩
-              intro ie hie
-              by_cases hk : k = k'
-              · subst hk
-                simp only [idxRemoveIfMatch, ↓reduceIte, h] at hie
-                by_cases hloc : cur.loc = loc
-                · simp [hloc] at hie
-                · simp only [hloc, ↓reduceIte] at hie
-                  injection hie with heq; subst heq; exact hidx cur h
-              · simp [idxRemoveIfMatch, hk] at hie
-                exact hidx ie hie
+            exact monotonicFreshInv_sameShardsSameDisk hinv hinv.min_lt_next hgen' hinv.l1_fresh
+              (by
+                intro hidx ie hie
+                by_cases hk : k = k'
+                · subst hk
+                  simp only [idxRemoveIfMatch, ↓reduceIte, h] at hie
+                  by_cases hloc : cur.loc = loc
+                  · simp [hloc] at hie
+                  · simp only [hloc, ↓reduceIte] at hie
+                    injection hie with heq; subst heq; exact hidx cur h
+                · simp [idxRemoveIfMatch, hk] at hie
+                  exact hidx ie hie)
           · cases hstep
   | completeReclaim r =>
       simp only [step] at hstep; cases hstep
@@ -3773,18 +3912,23 @@ theorem monotonicFreshInv_step
           routing := hrout'
           cuts := hcuts'
           l1_fresh := hinv.l1_fresh
-          active_probe_fresh := hinv.active_probe_fresh
-          active_unpublished_fresh := fun x hx =>
-            lift_vef_rec x (hinv.active_unpublished_fresh x hx)
+          active_flushed_fresh :=
+            volListFresh_lift lift_vef_rec hinv.active_flushed_fresh
           phase := ?_ }
-      rcases hinv.phase with h1 | ⟨fb2, hfl2, hfb_fr, hfb_bar, hfb_uf⟩ | ⟨hidx, hfb_all⟩
-      · left; exact h1
+      rcases hinv.phase with h1 | ⟨hact_uf, fb2, hfl2, hfb_vlf, hfb_suf⟩ | ⟨hact_uf, hidx, hfb_all⟩
+      · left
+        exact hasFreshBarrierSuffix_lift lift_vef_rec h1
       · right; left
-        exact ⟨fb2, hfl2, hfb_fr, hfb_bar, fun x hx => lift_vef_rec x (hfb_uf x hx)⟩
+        exact ⟨fun x hx => lift_vef_rec x (hact_uf x hx),
+          fb2, hfl2,
+          volListFresh_lift lift_vef_rec hfb_vlf,
+          hasFreshBarrierSuffix_lift lift_vef_rec hfb_suf⟩
       · right; right
-        exact ⟨fun ie hie => diskFreshAt_completeReclaim (hidx ie hie),
+        exact ⟨fun x hx => lift_vef_rec x (hact_uf x hx),
+          fun ie hie => diskFreshAt_completeReclaim (hidx ie hie),
           fun fb2 hfb2 =>
-            ⟨(hfb_all fb2 hfb2).1, fun x hx => lift_vef_rec x ((hfb_all fb2 hfb2).2 x hx)⟩⟩
+            ⟨volListFresh_lift lift_vef_rec (hfb_all fb2 hfb2).1,
+             fun x hx => lift_vef_rec x ((hfb_all fb2 hfb2).2 x hx)⟩⟩
 
 theorem monotonicFreshInv_runSteps
     {cfg : Config} {st st' : State} {k : Key} {minSeq : Seqno} {evs : List Event}
@@ -3812,10 +3956,12 @@ theorem monotonicFreshInv_runSteps
        mutations prior to a new foreground `Put(k)`/`PutL2(k)`, `evalGet` always
        returns `none` and `L1(k)` stays `none`.
     2. **Monotonic write freshness**: once `Put(k, v)` or `PutL2(k, v)` succeeds
-       at `seq₂ = st.nextSeq`, across any subsequent interleaving (including
-       delayed `flushing` publication and `GuardedCanonicalReinsert` of any older
-       `(v₁, seq₁)` with `seq₁ < seq₂`), `evalGet` never returns a stale
-       `seq_obs < seq₂`. -/
+       at `seq₂ = st.nextSeq` (even when `active` already contains older
+       unpublished `.live`/`.reinsert`/`.tomb` entries for `k`), across any
+       subsequent interleaving (including chronological publication of those
+       older entries, delayed `flushing` publication, and
+       `GuardedCanonicalReinsert` of any older `(v₁, seq₁)` with `seq₁ < seq₂`),
+       `evalGet` never returns a stale `seq_obs < seq₂`. -/
 theorem monotonic_write_and_no_delete_resurrection
     (cfg : Config) (k : Key) :
     (∀ st st_del st_end contended evs,
@@ -3830,9 +3976,6 @@ theorem monotonic_write_and_no_delete_resurrection
       DiskGenWf st →
       CanonicalRoutingWf cfg st.shards k →
       ShardCutsWf (st.shards (appendShard cfg k)) →
-      (∀ e ∈ (st.shards (appendShard cfg k)).active.entries.drop
-        (st.shards (appendShard cfg k)).active.publishedCut,
-        VolEntryFresh st k st.nextSeq e) →
       (step cfg st (.put k v) = some st_put ∨ step cfg st (.putL2 k v) = some st_put) →
       runSteps cfg st_put evs = some st_end →
       evalGet cfg st_end k = some (v_obs, seq_obs) →
@@ -3842,11 +3985,11 @@ theorem monotonic_write_and_no_delete_resurrection
     have hinv0 := postDeleteInv_after_delete hl1 hrout hcuts hdel
     have hres := postDeleteInv_runSteps hinv0 hall hrun
     exact ⟨hres.2.1, hres.2.2⟩
-  · intro st st_put st_end v evs v_obs seq_obs hgen hrout hcuts hact hwrite hrun hget
+  · intro st st_put st_end v evs v_obs seq_obs hgen hrout hcuts hwrite hrun hget
     have hinv0 : MonotonicFreshInv cfg st_put k st.nextSeq := by
       rcases hwrite with hput | hputL2
-      · exact monotonicFreshInv_after_put (Nat.le_refl _) hgen hrout hcuts hact hput
-      · exact monotonicFreshInv_after_putL2 (Nat.le_refl _) hgen hrout hcuts hact hputL2
+      · exact monotonicFreshInv_after_put (Nat.le_refl _) hgen hrout hcuts hput
+      · exact monotonicFreshInv_after_putL2 (Nat.le_refl _) hgen hrout hcuts hputL2
     exact (monotonicFreshInv_runSteps hinv0 hrun).2 v_obs seq_obs hget
 
 /-! ### Explicit Counterexample Witness When `G_reinsert` Is Omitted (Defect C1) -/

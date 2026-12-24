@@ -2535,8 +2535,8 @@ fn append_worker_result(
         };
 
         if need_rotation {
-            match state.staging.shard_fill_snapshot(shard_id) {
-                Ok(Some(fill)) if fill.has_unsealed_footer || fill.records > 0 => {
+            let try_direct_rotate = match state.staging.shard_fill_snapshot(shard_id) {
+                Ok(Some(fill)) if fill.has_cursor_entries => {
                     let engine = state.write_engine_for(shard_id as u64);
                     if let Some(outcome) = state.regions.flush_staging_shard(
                         &state.staging,
@@ -2547,37 +2547,49 @@ fn append_worker_result(
                     )? {
                         deadline = None;
                         state.write_rate.record_flushed_bytes(outcome.bytes_written);
-                        if outcome.rotated && state.activity_counters {
-                            RuntimeMetrics::increment(&state.metrics.region_rotations);
+                        if outcome.rotated {
+                            rotate_pending = false;
+                            if state.activity_counters {
+                                RuntimeMetrics::increment(&state.metrics.region_rotations);
+                            }
                         }
                         if outcome.sealed_completed || outcome.rotated {
                             state.reclaim_control.notify()?;
                         }
+                        !outcome.rotated
                     } else {
+                        rotate_pending = true;
                         deadline = Some(Instant::now() + STAGING_RETRY_DELAY);
+                        false
                     }
                 }
-                Ok(_) => {}
+                Ok(_) => true,
                 Err(StagingError::WouldBlock) => {
+                    rotate_pending = true;
                     deadline = Some(Instant::now() + STAGING_RETRY_DELAY);
+                    false
                 }
                 Err(error) => return Err(staging_runtime_error(error)),
-            }
+            };
 
             // If free_regions was empty during FullSeal (or staging was already
-            // empty on a warm-reopened finalized Active Region), try rotating now.
-            match state.regions.rotate_shard(shard_id)? {
-                RegionRotation::Idle => rotate_pending = false,
-                RegionRotation::Pending => {
-                    rotate_pending = true;
-                    state.reclaim_control.notify()?;
-                }
-                RegionRotation::Rotated => {
-                    rotate_pending = false;
-                    if state.activity_counters {
-                        RuntimeMetrics::increment(&state.metrics.region_rotations);
+            // confirmed empty on a warm-reopened finalized Active Region), try
+            // rotating now. Never rotate RegionManager while staging still holds
+            // a non-empty or in-flight cursor on the outgoing Region.
+            if try_direct_rotate {
+                match state.regions.rotate_shard(shard_id)? {
+                    RegionRotation::Idle => rotate_pending = false,
+                    RegionRotation::Pending => {
+                        rotate_pending = true;
+                        state.reclaim_control.notify()?;
                     }
-                    state.reclaim_control.notify()?;
+                    RegionRotation::Rotated => {
+                        rotate_pending = false;
+                        if state.activity_counters {
+                            RuntimeMetrics::increment(&state.metrics.region_rotations);
+                        }
+                        state.reclaim_control.notify()?;
+                    }
                 }
             }
         } else if !stop {
