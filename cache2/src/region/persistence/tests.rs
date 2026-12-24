@@ -3077,6 +3077,141 @@ fn flushed_tombstone_only_active_region_rotates_cleanly_without_stale_receipt() 
     reopened.close_fast().unwrap();
 }
 
+#[test]
+fn reused_memtable_disk_regions_zero_gap_and_padding_across_full_seal_and_warm_close() {
+    use crate::region::footer::FOOTER_ENTRY_SIZE;
+    use crate::region::footer::FOOTER_TRAILER_SIZE;
+    use crate::region::footer::FooterTrailer;
+
+    let directory = TestDirectory::new("reused-memtable-disk-zero-leak");
+    let region_size = 64 * 1024_u64;
+    let data = DataSuperblock {
+        geometry: DataGeometry {
+            data_file_len: DataGeometry::expected_file_len(region_size, 6).unwrap(),
+            region_size,
+            region_count: 6,
+        },
+        ..test_data_superblock()
+    };
+    let options = RuntimeOptions {
+        append_shards: 1,
+        l1_capacity_bytes: 0,
+        io_engine: IoEngineOptions::Posix(PosixIoOptions {
+            read_workers: 1,
+            write_workers: 1,
+            reclaim_workers: 1,
+        }),
+        fill_control: crate::FillControlOptions::Disabled,
+        ..RuntimeOptions::default()
+    };
+    let mut session =
+        CacheSession::for_test_with_options(directory.paths.clone(), data, 256, options).unwrap();
+
+    // Rounds 1 & 2: dirty both MemTableBuffers (`active` and `spare`) with `0xAB`
+    // and force two FullSeal rotations so `reset_exclusive` recycles both buffers.
+    let fill_key_0 = b"fill-0";
+    let fill_val_len = (region_size as usize) - 96 - RECORD_HEADER_SIZE - fill_key_0.len();
+    let fill_val = vec![0xAB_u8; fill_val_len];
+    assert_eq!(
+        required_record_bytes(fill_key_0.len(), fill_val.len()).unwrap() as u64,
+        region_size - 96
+    );
+    {
+        let runtime = session.runtime().unwrap().clone();
+        eventually_admitted(|| runtime.put_l2(fill_key_0, &fill_val));
+        eventually_admitted(|| runtime.put_l2(b"fill-1", &fill_val));
+        runtime.drain().unwrap();
+
+        // Round 3 (`FullSeal` of reused dirty buffer into Region 2): two small
+        // records with non-32B-aligned payloads, then a large record forces FullSeal.
+        eventually_admitted(|| runtime.put_l2(b"sf1", b"abcde"));
+        eventually_admitted(|| runtime.put_l2(b"sf2", b"fgh"));
+        runtime.drain().unwrap();
+        eventually_admitted(|| runtime.put_l2(b"fill-3", &fill_val));
+        runtime.drain().unwrap();
+
+        // Round 4 (`close_warm` on reused dirty buffer into Region 4): one small
+        // unaligned record, then `close_warm()` seals and flushes to disk.
+        eventually_admitted(|| runtime.put_l2(b"wc1", b"xyz"));
+    }
+    session.close_warm().unwrap();
+
+    let inspect = File::open(&directory.paths.data).unwrap();
+    let verify_records_padding = |buf: &[u8], data_end: usize, expected_records: usize| {
+        let mut cursor = 0_usize;
+        let mut count = 0_usize;
+        while cursor < data_end {
+            let header = RecordHeader::decode(&buf[cursor..cursor + RECORD_HEADER_SIZE]).unwrap();
+            let rec_len = header.record_len as usize;
+            let payload_end =
+                RECORD_HEADER_SIZE + usize::from(header.key_len) + header.value_len as usize;
+            assert!(
+                payload_end < rec_len,
+                "expected non-empty alignment padding for record {count}"
+            );
+            assert!(
+                buf[cursor + payload_end..cursor + rec_len]
+                    .iter()
+                    .all(|&b| b == 0),
+                "record {count} alignment padding on disk leaked stale bytes"
+            );
+            cursor += rec_len;
+            count += 1;
+        }
+        assert_eq!(cursor, data_end);
+        assert_eq!(count, expected_records);
+    };
+
+    // Inspect Region 2 (FullSeal from reused 0xAB-dirtied MemTableBuffer).
+    let mut region2 = vec![0_u8; region_size as usize];
+    read_exact_file_at(
+        &inspect,
+        &mut region2,
+        data.geometry.region_offset(2).unwrap(),
+    )
+    .unwrap();
+    let trailer2 = FooterTrailer::decode(&region2[region2.len() - FOOTER_TRAILER_SIZE..]).unwrap();
+    assert_eq!(trailer2.physical_record_count, 2);
+    assert_eq!(trailer2.entry_count, 2);
+    assert_eq!(
+        trailer2.footer_start_offset as usize,
+        region2.len() - FOOTER_TRAILER_SIZE - 2 * FOOTER_ENTRY_SIZE
+    );
+    assert!(trailer2.footer_start_offset > trailer2.data_end_offset);
+    assert!(
+        region2[trailer2.data_end_offset as usize..trailer2.footer_start_offset as usize]
+            .iter()
+            .all(|&b| b == 0),
+        "FullSeal Region 2 [data_end..footer_start] gap on disk leaked stale bytes"
+    );
+    verify_records_padding(&region2, trailer2.data_end_offset as usize, 2);
+
+    // Inspect Region 4 (WarmCloseSeal from reused 0xAB-dirtied MemTableBuffer).
+    let mut region4_page = vec![0_u8; 4096];
+    read_exact_file_at(
+        &inspect,
+        &mut region4_page,
+        data.geometry.region_offset(4).unwrap(),
+    )
+    .unwrap();
+    let trailer4 =
+        FooterTrailer::decode(&region4_page[region4_page.len() - FOOTER_TRAILER_SIZE..]).unwrap();
+    assert_eq!(trailer4.physical_record_count, 1);
+    assert_eq!(trailer4.entry_count, 1);
+    assert_eq!(
+        trailer4.footer_start_offset as usize,
+        region4_page.len() - FOOTER_TRAILER_SIZE - FOOTER_ENTRY_SIZE
+    );
+    assert!(trailer4.footer_start_offset > trailer4.data_end_offset);
+    assert!(
+        region4_page[trailer4.data_end_offset as usize..trailer4.footer_start_offset as usize]
+            .iter()
+            .all(|&b| b == 0),
+        "WarmCloseSeal Region 4 [data_end..footer_start] gap on disk leaked stale bytes"
+    );
+    verify_records_padding(&region4_page, trailer4.data_end_offset as usize, 1);
+}
+
 #[cfg(feature = "test-utils")]
 #[path = "protocol_trace_tests.rs"]
 mod protocol_trace_tests;
