@@ -20,6 +20,7 @@ use crate::config::runtime::RuntimeOptions;
 use crate::region::recovery::DataGeometry;
 
 pub mod runtime;
+pub mod sizing;
 pub mod storage;
 
 /// Complete, immutable configuration for opening a [`Cache`](crate::Cache).

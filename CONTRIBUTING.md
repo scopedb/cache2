@@ -27,6 +27,14 @@ cargo x lint
 
 `check` covers the workspace and optional features, `test` includes the extended library and benchmark-tool tests, and `lint` checks formatting, code, documentation, packaging, and dependencies. Use `cargo x lint --fix` to apply supported automatic fixes, then review the diff.
 
+When modifying Region packing, volatile MemTable visibility, guarded reinsertion, or recovery state transitions, also run the Lean 4 formal protocol verification suite:
+
+```sh
+./formal/verify.sh
+```
+
+`./formal/verify.sh` audits zero `sorry`/`admit`/custom axioms, builds `Cache2Protocol` and `cache2-trace-verifier`, checks theorem axiom footprints, and validates built-in positive and negative protocol traces (optionally pass `--rust-traces-dir <dir>` to check exported Rust traces).
+
 See [Validation](cache2/BENCHMARK.md) for performance workloads and qualification.
 
 ## Design and Rust Style

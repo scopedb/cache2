@@ -13,7 +13,21 @@ For a first integration, start with [Getting started](README.md). For shutdown, 
 
 ## Configuration lifecycle
 
-Unchecked inputs consistently use `*Options` names and public fields. These structs are `#[non_exhaustive]`: start with `new(required_input)` or `Default`, then assign the fields to customize. This allows new optional fields without breaking callers; struct literals, including `..Default::default()`, cannot be used outside the crate. `StorageOptions::build()` returns an immutable `StorageLayout` with checked geometry and disk accounting. `CacheConfig::new(storage, runtime)` checks the complete combination and retains the resolved runtime choices and memory requirements. Neither step opens files, starts workers, or needs Tokio.
+For most deployments, start with `CacheConfig::plan(SizingOptions)` using explicit disk and managed-memory budgets. It computes a validated `CacheConfig` purely from the supplied inputs without probing host hardware, `/proc`, cgroups, or the filesystem, and guarantees both `config.storage().peak_disk_bytes() <= disk_budget_bytes` and `config.minimum_memory_bytes() <= config.runtime().managed_memory_limit_bytes <= memory_budget_bytes`.
+
+```rust
+use cache2::{Cache, CacheConfig, SizingOptions};
+
+let sizing = SizingOptions::new(500 * 1024 * 1024 * 1024, 1024 * 1024 * 1024)
+    .avg_value_bytes(64 * 1024)
+    .concurrency(16);
+let config = CacheConfig::plan(sizing)?;
+let cache = Cache::open("cache.data", config).await?;
+```
+
+`SizingOptions::new(disk_budget_bytes, memory_budget_bytes)` defaults to 32-byte keys, 16 KiB values, concurrency 16, and `IoMode::Direct` on Linux (`IoMode::Buffered` on macOS and Windows). Use `.without_l1()` for a pure NVMe L2 block cache (`l1_capacity_bytes = 0`), or `.l1_memory_percent(p)` (`0..=80`) to set an explicit L1 share. Tight memory budgets (`32–128 MiB`) step down Region size (`32 -> 16 -> 8 -> 4 -> 2 MiB`), append shards, and POSIX workers, use `ReadAdmission::Immediate`, and disable L1 automatically; larger memory budgets (`> 128 MiB`) default to `ReadAdmission::Wait { timeout: 2ms, max_waiters: Some(16) }` with reserved dynamic read headroom and enable two reclaim workers once the planned storage capacity reaches `3 TiB`; budgets below the physical floor (`~12–13 MiB`) return `ErrorKind::InvalidInput`. For `avg_value_bytes >= 256 KiB` with nonzero L1, `CacheConfig::plan` selects `CachePolicy::HighHitRate` and sizes L1 shards so target chunks are not bypassed, falling back to `l1_capacity_bytes = 0` (even for an explicit `l1_memory_percent`) when entries exceed the `1 MiB` L1 cap or remaining L1 capacity is below `16` average entries.
+
+For manual control, unchecked inputs consistently use `*Options` names and public fields. These structs are `#[non_exhaustive]`: start with `new(required_input)`, `with_entry_size(...)`, or `Default`, then assign the fields to customize. This allows new optional fields without breaking callers; struct literals, including `..Default::default()`, cannot be used outside the crate. `StorageOptions::build()` returns an immutable `StorageLayout` with checked geometry and disk accounting. `CacheConfig::new(storage, runtime)` checks the complete combination and retains the resolved runtime choices and memory requirements. Neither step opens files, starts workers, or needs Tokio.
 
 ```rust
 use cache2::{Cache, CacheConfig, L1EvictionPolicy, RuntimeOptions, StorageOptions};
@@ -86,19 +100,19 @@ The managed-memory limit is not an RSS limit. Allocator metadata, Tokio, the app
 
 ### High-impact interaction map
 
-| Change                            | Direct effect                                        | Important coupled effects                                                                                                                   |
-| --------------------------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| Increase `expected_entries`       | Lowers fixed-index load                              | Grows index mapping, heat bits, recovery images, and potentially L1 slot metadata; leaves less managed memory for L1 and reads              |
-| Increase Region size              | Holds larger records and more staged bytes per shard | Multiplies append/reclaim/read allowances, reduces Region count and rotation frequency, and makes reclaim coarser                           |
-| Increase append shards            | Adds mutation gates and staging paths                | Adds two Region buffers, one Active Region, one worker, controls, and minimum geometry per shard; raises the allowed reclaim-worker ceiling |
-| Increase read execution capacity  | Admits more L2 reads                                 | Adds queues and possible transient-buffer demand; POSIX also adds worker stacks, while io_uring ring count is independent                   |
-| Enable or lengthen read waiting   | Trades immediate misses for bounded wait             | Adds the configured wait capacity, can raise p99, and returns overload when queue, memory, or deadline is exhausted                         |
-| Increase write execution capacity | Adds write I/O concurrency                           | Adds queue pressure and device contention; POSIX also adds worker stacks and neither backend adds foreground staging space                  |
+| Change                            | Direct effect                                        | Important coupled effects                                                                                                                              |
+| --------------------------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Increase `expected_entries`       | Lowers fixed-index load                              | Grows index mapping, heat bits, recovery images, and potentially L1 slot metadata; leaves less managed memory for L1 and reads                         |
+| Increase Region size              | Holds larger records and more staged bytes per shard | Multiplies append/reclaim/read allowances, reduces Region count and rotation frequency, and makes reclaim coarser                                      |
+| Increase append shards            | Adds mutation gates and staging paths                | Adds two Region buffers, one Active Region, one worker, controls, and minimum geometry per shard; raises the allowed reclaim-worker ceiling            |
+| Increase read execution capacity  | Admits more L2 reads                                 | Adds queues and possible transient-buffer demand; POSIX also adds worker stacks, while io_uring ring count is independent                              |
+| Enable or lengthen read waiting   | Trades immediate misses for bounded wait             | Adds the configured wait capacity, can raise p99, and returns overload when queue, memory, or deadline is exhausted                                    |
+| Increase write execution capacity | Adds write I/O concurrency                           | Adds queue pressure and device contention; POSIX also adds worker stacks and neither backend adds foreground staging space                             |
 | Increase reclaim concurrency      | Recycles more Regions concurrently                   | Adds one bounded reclaim buffer (`min(Region size, 1 MiB)`) and logical worker per request slot and can compete for device and append-staging capacity |
-| Enable Adaptive fill control      | Pauses new fills; paces flush                        | Ceilings are instance-wide; they do not change reads, deletes, or `CacheHealth` on pre-timeout pause                                        |
-| Increase L1 capacity              | Retains more reusable values                         | Reduces L2 demand but consumes retained bytes and fixed metadata from the same managed-memory limit                                         |
-| Increase L1 shards                | Reduces shard-local contention                       | Adds fixed metadata and controls; too many small shards reduce useful capacity efficiency                                                   |
-| Lower write flush threshold       | Requests earlier partial publication                 | Increases write operation count and reduces batching without increasing staging capacity                                                    |
+| Enable Adaptive fill control      | Pauses new fills; paces flush                        | Ceilings are instance-wide; they do not change reads, deletes, or `CacheHealth` on pre-timeout pause                                                   |
+| Increase L1 capacity              | Retains more reusable values                         | Reduces L2 demand but consumes retained bytes and fixed metadata from the same managed-memory limit                                                    |
+| Increase L1 shards                | Reduces shard-local contention                       | Adds fixed metadata and controls; too many small shards reduce useful capacity efficiency                                                              |
+| Lower write flush threshold       | Requests earlier partial publication                 | Increases write operation count and reduces batching without increasing staging capacity                                                               |
 
 ## Persistent layout
 
@@ -135,7 +149,7 @@ If `N` is the measured maximum live-key count, deliberately passing a multiple o
 
 The byte estimates use about 8.13 bytes per persisted slot plus two volatile heat bits. Lower load reduces bounded-placement overflow and compact-identity aliases, but it cannot mathematically guarantee that a cache lookup never misses. C² validates the complete key after I/O, so an index collision becomes a safe miss rather than a wrong-key hit.
 
-The default index estimate is `capacity_bytes / 16 KiB`, followed by two slots per estimated entry. Override it when actual live values are materially smaller, key cardinality is known directly, or hit rate is more valuable than fixed memory. An aggressively oversized index consumes managed memory that could otherwise hold L1 entries or transient read buffers. Very large indexes must still fit the platform's addressable page and mapping layout, the checked recovery-image layout, and the configured managed-memory requirements.
+When `expected_entries` is `None`, `StorageOptions::build()` estimates physical Format v2 density from `avg_key_bytes` (default 32 B) and `avg_value_bytes` (default 16 KiB), or use `StorageOptions::with_entry_size(capacity_bytes, avg_key_bytes, avg_value_bytes)` directly. Each encoded record occupies `record_bytes = align_up_32(48 + avg_key_bytes + avg_value_bytes)`, with `data_stride = align_up_4k(record_bytes)` whenever `record_bytes >= 64 KiB` (`65,536` bytes) and `data_stride = record_bytes` otherwise. Because 4 KiB alignment applies only to record starts, the final record does not pad its trailing page before the footer, so each Region holds `(region_size_bytes - 64 + (data_stride - record_bytes)) / (data_stride + 16)` entries (or `1` when a single large record fits only as a footerless Region), and the index reserves two slots per estimated entry (minimum 8). For example, 64 KiB values with 32-byte keys take a 68 KiB page-aligned data stride plus 16-byte footer entries, fitting 481 records per 32 MiB Region instead of a naive 512. Override `expected_entries` when key cardinality is known directly or hit rate is more valuable than fixed memory. An aggressively oversized index consumes managed memory that could otherwise hold L1 entries or transient read buffers. Very large indexes must still fit the platform's addressable page and mapping layout, the checked recovery-image layout, and the configured managed-memory requirements.
 
 Use `StorageLayout::peak_disk_bytes()` when planning the data file, state file, and two possible clean recovery images. Larger indexes increase both the mapping extent and recovery-image space.
 
@@ -374,6 +388,25 @@ runtime.cache_policy = CachePolicy::HighHitRate;
 - Limit append shards because each one owns two maximum-size buffers.
 - Reserve managed-memory headroom for concurrent aligned L2 reads and for Region-backed values retained by callers.
 - Validate direct-I/O read amplification if Direct mode is used.
+
+### L1-disabled NVMe block cache
+
+Use this profile when the caller already maintains its own in-memory block or object cache and wants C² strictly as a bounded NVMe L2 tier without double-caching values in RAM.
+
+```rust
+use cache2::{CacheConfig, SizingOptions};
+
+let config = CacheConfig::plan(
+    SizingOptions::new(4 * 1024 * 1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024)
+        .avg_value_bytes(256 * 1024)
+        .concurrency(32)
+        .without_l1(),
+)?;
+```
+
+- Setting `l1_capacity_bytes = 0` (via `SizingOptions::without_l1()` or `RuntimeOptions`) eliminates L1 copy, shard-lock, and metadata overhead while preserving immediate lock-free read-after-write visibility through each append shard's active and flushing volatile MemTables (zero disk I/O, counted as `CacheTier::L2` / `l2_hits`).
+- Memory saved from L1 stays available for the L2 index, concurrent aligned direct-I/O read buffers, and Region-backed values retained by callers.
+- On Linux, `SizingOptions` defaults to `IoMode::Direct` so cached NVMe blocks bypass the kernel page cache; pass `.io_mode(IoMode::Buffered)` when buffered I/O is preferred.
 
 ### Linux NVMe Direct I/O
 

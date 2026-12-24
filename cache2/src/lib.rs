@@ -26,7 +26,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! cache2 = "0.6"
+//! cache2 = "0.7"
 //! tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 //! ```
 //!
@@ -80,11 +80,11 @@
 //!
 //! | Task | API and behavior |
 //! | --- | --- |
-//! | Look up a value | [`Cache::get`] checks L1, then validates an L2 candidate. By default it reads at most one record. |
-//! | Fill both tiers | [`Cache::put`] attempts L1 admission and stages an L2 write. Success means bounded in-memory admission. |
-//! | Fill L2 directly | [`Cache::put_l2`] bypasses L1 admission. The L2 value becomes visible after its Region write publishes. |
-//! | Remove a mapping | [`Cache::delete`] removes the L2 mapping and cleans L1 on a best-effort basis. |
-//! | Wait for publication | [`Cache::drain`] waits for accepted writes and L2 index publication. It does not publish a restart image. |
+//! | Look up a value | [`Cache::get`] checks L1, then the shard's lock-free volatile MemTables, then validates an L2 Region candidate. By default it reads at most one record from disk. |
+//! | Fill both tiers | [`Cache::put`] attempts L1 admission and stages an L2 write in the shard's volatile MemTable. Accepted entries are immediately readable without disk I/O (even with L1 disabled). |
+//! | Fill L2 directly | [`Cache::put_l2`] bypasses L1 admission and stages the value in the shard's volatile MemTable, where it is immediately readable lock-free without disk I/O (counted as an L2 hit). |
+//! | Remove a mapping | [`Cache::delete`] records a volatile tombstone when needed, removes the L2 mapping, and cleans L1 on a best-effort basis. |
+//! | Wait for publication | [`Cache::drain`] flushes accepted writes to storage and waits for L2 index publication; it is a persistence and index-publication barrier rather than a read-visibility requirement, and does not publish a restart image. |
 //!
 //! A miss and [`ErrorKind::Overloaded`] are expected outcomes of bounded
 //! resources. Fall through to the authoritative source or use a bounded retry.
@@ -100,8 +100,11 @@
 //!
 //! # Sizing and configuration
 //!
-//! [`StorageOptions`] selects persistent capacity, Region size, and index size.
-//! Its [`build`](StorageOptions::build) method produces a [`StorageLayout`].
+//! [`SizingOptions`] and [`CacheConfig::plan`] provide a pure deterministic
+//! sizing entry point from explicit disk and managed-memory budgets without
+//! probing host hardware. For manual control, [`StorageOptions`] selects
+//! persistent capacity, Region size, and index size, and its
+//! [`build`](StorageOptions::build) method produces a [`StorageLayout`].
 //! [`RuntimeOptions`] selects L1 capacity and eviction, I/O concurrency, read
 //! admission, statistics, and background recovery policy. Start with `new` or
 //! `Default` and assign fields; option structs are non-exhaustive.
@@ -182,6 +185,7 @@ pub use self::config::runtime::L1EvictionPolicy;
 pub use self::config::runtime::PosixIoOptions;
 pub use self::config::runtime::ReadAdmission;
 pub use self::config::runtime::RuntimeOptions;
+pub use self::config::sizing::SizingOptions;
 pub use self::config::storage::StorageOptions;
 
 mod error;

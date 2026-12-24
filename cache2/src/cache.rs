@@ -67,14 +67,16 @@ pub mod session;
 
 /// Storage tier that served a lookup.
 ///
-/// An L2 value promoted before return still reports L2, even though its owned
-/// bytes are backed by L1. This agrees with the hit counters.
+/// An L2 hit (from a lock-free volatile MemTable or a validated Region read)
+/// that is promoted to L1 before return still reports [`CacheTier::L2`],
+/// matching the hit counters.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum CacheTier {
     /// Process-local in-memory storage.
     L1,
-    /// A validated Region lookup, including a value promoted to L1.
+    /// A validated Region or lock-free volatile MemTable lookup, including a
+    /// value promoted to L1.
     L2,
 }
 
@@ -113,8 +115,9 @@ impl fmt::Debug for Value {
 impl Value {
     /// Returns the storage tier that served this lookup.
     ///
-    /// A Region hit successfully promoted before return still reports
-    /// [`CacheTier::L2`], matching the hit counters.
+    /// An L2 hit (from a volatile MemTable or Region) successfully promoted
+    /// before return still reports [`CacheTier::L2`], matching the hit
+    /// counters.
     pub const fn tier(&self) -> CacheTier {
         if self.inner.is_l1() {
             CacheTier::L1
@@ -295,6 +298,11 @@ impl Cache {
 
     /// Stores a value and returns its monotonic mutation sequence.
     ///
+    /// Accepted entries are immediately readable lock-free through L1 or the
+    /// shard's active/flushing volatile MemTables with zero disk I/O (including
+    /// when L1 is disabled, where volatile reads report [`CacheTier::L2`] and
+    /// `l2_hits`). Use [`Self::drain`] as a storage-flush and L2
+    /// index-publication barrier rather than a read-visibility prerequisite.
     /// Keys are limited to 4 KiB. The complete encoded record must fit in one
     /// Region; the Region fit determines the value limit.
     ///
@@ -314,10 +322,12 @@ impl Cache {
     /// Stages a value directly for L2 and returns its monotonic mutation
     /// sequence.
     ///
-    /// An older L1 value is removed on a best-effort basis. Success means the
-    /// value entered bounded staging; use [`Self::drain`] to wait for L2
-    /// publication. Keys are limited to 4 KiB, and the encoded record must fit
-    /// one Region.
+    /// An older L1 value is removed on a best-effort basis. Once accepted into
+    /// the shard's volatile MemTable, the value is immediately readable
+    /// lock-free with zero disk I/O (reporting [`CacheTier::L2`] and
+    /// `l2_hits`); [`Self::drain`] waits for storage flush and L2 index
+    /// publication rather than read visibility. Keys are limited to 4 KiB, and
+    /// the encoded record must fit one Region.
     ///
     /// # Errors
     ///
@@ -403,10 +413,12 @@ impl Cache {
         result
     }
 
-    /// Waits until all accepted mutations have completed their Region writes
-    /// and index publication.
+    /// Waits until all accepted mutations have flushed to storage and published
+    /// their L2 index mappings.
     ///
-    /// Use [`Self::close_warm`] to publish a recoverable image.
+    /// This is a persistence and L2 index-publication barrier, not a
+    /// read-visibility prerequisite for [`Self::put`] or [`Self::put_l2`]. Use
+    /// [`Self::close_warm`] to publish a recoverable image.
     ///
     /// # Errors
     ///

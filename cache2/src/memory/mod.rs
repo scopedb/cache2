@@ -48,10 +48,12 @@ mod reuse_tests;
 
 /// Charged retained-value ownership. Fixed entry, policy, and directory
 /// storage is planned and allocated separately during open.
-const MEMORY_ENTRY_OVERHEAD_BYTES: usize = 64;
+pub const MEMORY_ENTRY_OVERHEAD_BYTES: usize = 64;
 /// Default limit on the key, value and ownership charge copied or retained
 /// during L1 publication and promotion.
-const DEFAULT_L1_ENTRY_LIMIT: usize = 256 * 1024;
+pub const DEFAULT_L1_ENTRY_LIMIT: usize = 256 * 1024;
+/// Maximum entry charge permitted under [`CachePolicy::HighHitRate`].
+pub const HIGH_HIT_RATE_L1_ENTRY_LIMIT: usize = 1024 * 1024;
 /// A sequence trailer uses the spare tail of the fixed entry-overhead charge
 /// so compact resident slots do not enlarge the hot Arc allocation.
 const MEMORY_VALUE_SEQNO_BYTES: usize = size_of::<u64>();
@@ -802,7 +804,8 @@ impl MemoryStore {
             // A larger copy holds one shard lock. Keep room for other keys
             // and cap that work even when a shard has gigabytes available.
             let shard_bytes = options.l1_capacity_bytes / options.l1_shards;
-            store.max_entry_bytes = (shard_bytes / 16).clamp(DEFAULT_L1_ENTRY_LIMIT, 1024 * 1024);
+            store.max_entry_bytes =
+                (shard_bytes / 16).clamp(DEFAULT_L1_ENTRY_LIMIT, HIGH_HIT_RATE_L1_ENTRY_LIMIT);
             store.lookup_attempts = 2 * DEFAULT_L1_LOOKUP_ATTEMPTS;
         }
         Ok(store)
