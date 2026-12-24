@@ -18,9 +18,16 @@ def RECORD_ALIGN : Nat := 32
 def FOOTER_ENTRY_BYTES : Nat := 16
 def FOOTER_TRAILER_BYTES : Nat := 64
 def PAGE_ALIGN : Nat := 4096
+def PAGE_ALIGN_RECORD_THRESHOLD : Nat := 65536
 
 def alignUp4k (n : Nat) : Nat :=
   ((n + 4095) / 4096) * 4096
+
+def alignedStart (cursor len : Nat) : Nat :=
+  if PAGE_ALIGN_RECORD_THRESHOLD ≤ len then
+    alignUp4k cursor
+  else
+    cursor
 
 def footerLen (entryCount : Nat) : Nat :=
   16 * entryCount + 64
@@ -63,6 +70,26 @@ theorem alignUp4k_le_of_aligned {n R : Nat} (halign : R % 4096 = 0) (hle : n ≤
     alignUp4k n ≤ R := by
   unfold alignUp4k
   omega
+
+theorem le_alignedStart (cursor len : Nat) : cursor ≤ alignedStart cursor len := by
+  unfold alignedStart
+  split
+  · exact le_alignUp4k cursor
+  · exact Nat.le_refl cursor
+
+theorem alignedStart_mod_record {cursor len : Nat} (halign : cursor % 32 = 0) :
+    alignedStart cursor len % 32 = 0 := by
+  unfold alignedStart
+  split
+  · have h4k := alignUp4k_mod cursor
+    omega
+  · exact halign
+
+theorem alignedStart_mod_page {cursor len : Nat} (hlarge : PAGE_ALIGN_RECORD_THRESHOLD ≤ len) :
+    alignedStart cursor len % 4096 = 0 := by
+  unfold alignedStart
+  simp [hlarge]
+  exact alignUp4k_mod cursor
 
 structure SealedBaseSafe (base dataEnd entryCount : Nat) (records : List ByteRange) : Prop where
   base_min : 4096 ≤ base
@@ -150,13 +177,14 @@ inductive ReachableCursor : MemTableCursor → Prop where
       (hnormal : c.footerless = false)
       (hlen_pos : 0 < len)
       (hlen_align : len % 32 = 0)
-      (hfit : c.dataEnd + len + footerLen (c.entryCount + 1) ≤ c.regionSize) :
+      (hfit : alignedStart c.dataEnd len + len + footerLen (c.entryCount + 1) ≤ c.regionSize) :
       ReachableCursor
         { c with
-          dataEnd := c.dataEnd + len
+          dataEnd := alignedStart c.dataEnd len + len
           entryCount := c.entryCount + 1
           physicalRecords := c.physicalRecords + 1
-          records := c.records ++ [{ start := c.dataEnd, stop := c.dataEnd + len }] }
+          records :=
+            c.records ++ [{ start := alignedStart c.dataEnd len, stop := alignedStart c.dataEnd len + len }] }
   | appendFooterlessSingle (c : MemTableCursor) (len : Nat)
       (hreach : ReachableCursor c)
       (hnormal : c.footerless = false)
@@ -186,7 +214,8 @@ def RecordAlignedInData (dataEnd : Nat) (r : ByteRange) : Prop :=
   r.start < r.stop ∧
   r.stop ≤ dataEnd ∧
   r.start % 32 = 0 ∧
-  (r.stop - r.start) % 32 = 0
+  (r.stop - r.start) % 32 = 0 ∧
+  (PAGE_ALIGN_RECORD_THRESHOLD ≤ r.stop - r.start → r.start % 4096 = 0)
 
 structure TwoEndedSstSafe (c : MemTableCursor) : Prop where
   region_min : 4096 ≤ c.regionSize
@@ -263,41 +292,47 @@ theorem two_ended_sst_disjoint_and_aligned
         (le_alignUp4k _)
         (by intro r hr; cases hr)
   | appendNormal c len _ hnormal hlen_pos hlen_align hfit ih =>
-      have hdata_align : (c.dataEnd + len) % 32 = 0 := by
-        have := ih.data_aligned
+      let start := alignedStart c.dataEnd len
+      have hstart_ge : c.dataEnd ≤ start := le_alignedStart c.dataEnd len
+      have hstart_align : start % 32 = 0 := alignedStart_mod_record ih.data_aligned
+      have hdata_align : (start + len) % 32 = 0 := by
         omega
-      have hdata_in : c.dataEnd + len ≤ c.regionSize := by
+      have hdata_in : start + len ≤ c.regionSize := by
         unfold footerLen at hfit
         omega
       have hrecs_valid :
-          ∀ r ∈ c.records ++ [{ start := c.dataEnd, stop := c.dataEnd + len }],
-            RecordAlignedInData (c.dataEnd + len) r := by
+          ∀ r ∈ c.records ++ [{ start := start, stop := start + len }],
+            RecordAlignedInData (start + len) r := by
         intro r hr
         rcases List.mem_append.mp hr with hr_old | hr_new
         · have hold := ih.records_valid r hr_old
           unfold RecordAlignedInData at *
-          omega
+          refine ⟨hold.1, by omega, hold.2.2.1, hold.2.2.2.1, hold.2.2.2.2⟩
         · simp at hr_new
           subst hr_new
           unfold RecordAlignedInData
           dsimp
-          have := ih.data_aligned
-          refine ⟨by omega, by omega, this, ?_⟩
-          have hdiff : c.dataEnd + len - c.dataEnd = len := by omega
-          rw [hdiff]
-          exact hlen_align
+          have hdiff : start + len - start = len := by omega
+          refine ⟨by omega, by omega, hstart_align, ?_, ?_⟩
+          · rw [hdiff]
+            exact hlen_align
+          · intro hlarge
+            rw [hdiff] at hlarge
+            exact alignedStart_mod_page hlarge
       have hrecs_stop :
-          ∀ r ∈ c.records ++ [{ start := c.dataEnd, stop := c.dataEnd + len }],
-            r.stop ≤ c.dataEnd + len := by
+          ∀ r ∈ c.records ++ [{ start := start, stop := start + len }],
+            r.stop ≤ start + len := by
         intro r hr
         exact (hrecs_valid r hr).2.1
       have hpw :
           List.Pairwise ByteRange.disjoint
-            (c.records ++ [{ start := c.dataEnd, stop := c.dataEnd + len }]) := by
+            (c.records ++ [{ start := start, stop := start + len }]) := by
         apply pairwise_append_singleton ih.records_pairwise_disjoint
         intro r hr
         left
-        exact (ih.records_valid r hr).2.1
+        have hr_le : r.stop ≤ c.dataEnd := (ih.records_valid r hr).2.1
+        dsimp
+        omega
       refine
         { region_min := ih.region_min
           region_aligned := ih.region_aligned
@@ -312,9 +347,9 @@ theorem two_ended_sst_disjoint_and_aligned
       intro _
       refine ⟨sealedBaseSafe_of_bounds ih.region_min ih.region_aligned hfit hrecs_stop, ?_⟩
       dsimp
-      have hpos : 0 < c.dataEnd + len + footerLen (c.entryCount + 1) := by
+      have hpos : 0 < start + len + footerLen (c.entryCount + 1) := by
         unfold footerLen; omega
-      have hused_le : alignUp4k (c.dataEnd + len + footerLen (c.entryCount + 1)) ≤ c.regionSize :=
+      have hused_le : alignUp4k (start + len + footerLen (c.entryCount + 1)) ≤ c.regionSize :=
         alignUp4k_le_of_aligned ih.region_aligned hfit
       refine ⟨hused_le, ?_⟩
       exact sealedBaseSafe_of_bounds
@@ -336,7 +371,7 @@ theorem two_ended_sst_disjoint_and_aligned
         simp at hr
         subst hr
         unfold RecordAlignedInData
-        refine ⟨hlen_pos, Nat.le_refl _, by simp, by simpa using hlen_align⟩
+        refine ⟨hlen_pos, Nat.le_refl _, by simp, by simpa using hlen_align, by intro _; simp⟩
       · intro _
         refine ⟨rfl, rfl, rfl, hlarge, ?_, alignUp4k_mod len, le_alignUp4k len⟩
         exact alignUp4k_le_of_aligned ih.region_aligned hle

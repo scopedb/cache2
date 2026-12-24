@@ -64,6 +64,7 @@ use crate::region::manager::RegionWriteSpan;
 use crate::region::record::RECORD_ALIGNMENT;
 use crate::region::record::RECORD_HEADER_SIZE;
 use crate::region::record::RecordHeader;
+use crate::region::record::aligned_record_start;
 use crate::region::recovery::RECOVERY_PAGE_SIZE;
 
 pub const MEMTABLE_MIN_BUCKETS: usize = 256;
@@ -487,7 +488,12 @@ impl ActiveCursor {
         };
         let next_footer =
             u64::from(next_entries) * FOOTER_ENTRY_SIZE as u64 + FOOTER_TRAILER_SIZE as u64;
-        let next_data = u64::from(self.data_end) + u64::from(record_bytes);
+        let Some(start) = aligned_record_start(u64::from(self.data_end), record_bytes) else {
+            return RecordFit::Full;
+        };
+        let Some(next_data) = start.checked_add(u64::from(record_bytes)) else {
+            return RecordFit::Full;
+        };
         if next_data
             .checked_add(next_footer)
             .is_some_and(|total| total <= region_size)
@@ -800,11 +806,17 @@ impl AppendStaging {
             return Err(StagingError::WouldBlock);
         }
         match state.cursor.can_fit_record(self.region_size, record_bytes) {
-            RecordFit::Normal => Ok(StageAppend::Appended {
-                previous_bytes: state.cursor.unflushed_bytes(),
-                current_bytes: state.cursor.unflushed_bytes() + record_bytes_usize,
-                footerless_full: false,
-            }),
+            RecordFit::Normal => {
+                let start = aligned_record_start(u64::from(state.cursor.data_end), record_bytes)
+                    .ok_or(StagingError::Invariant("staging aligned offset overflow"))?;
+                let gap = (start - u64::from(state.cursor.data_end)) as usize;
+                let previous_bytes = state.cursor.unflushed_bytes();
+                Ok(StageAppend::Appended {
+                    previous_bytes,
+                    current_bytes: previous_bytes + gap + record_bytes_usize,
+                    footerless_full: false,
+                })
+            }
             RecordFit::FooterlessSingle => Ok(StageAppend::Appended {
                 previous_bytes: 0,
                 current_bytes: record_bytes_usize,
@@ -867,15 +879,16 @@ impl AppendStaging {
         if fit == RecordFit::Full {
             return Ok(StageAppend::NeedsSeal);
         }
+        let expected_offset =
+            aligned_record_start(u64::from(state.cursor.data_end), receipt.record_bytes);
+        if expected_offset != Some(u64::from(receipt.offset)) {
+            return Err(StagingError::StaleReceipt.into());
+        }
         if !state.cursor.is_empty()
             && (state.cursor.region_id != receipt.region_id
                 || state.cursor.region_generation != receipt.region_created_seqno
-                || state.cursor.data_end != receipt.offset
                 || receipt.seqno <= state.cursor.max_seqno)
         {
-            return Err(StagingError::StaleReceipt.into());
-        }
-        if state.cursor.is_empty() && receipt.offset != 0 {
             return Err(StagingError::StaleReceipt.into());
         }
         if previous_location.is_some()
@@ -907,6 +920,18 @@ impl AppendStaging {
             return Err(StagingError::StaleReceipt.into());
         }
 
+        let gap_start = cursor.data_end as usize;
+        if offset > gap_start {
+            // SAFETY: caller holds `append_gates[shard_id]` (sole writer) and
+            // `gap_start..offset` lies strictly above `cursor.data_end` and below
+            // `footer_start`, so no concurrent reader or DMA can observe it.
+            // Zeroing the alignment skip gap prevents `take_partial_flush`
+            // zero-copy `full_pages` from persisting stale bytes from a reused
+            // MemTableBuffer.
+            unsafe {
+                active.data.zero_range(gap_start, offset - gap_start);
+            }
+        }
         if cursor.is_empty() {
             cursor.region_id = receipt.region_id;
             cursor.region_generation = receipt.region_created_seqno;

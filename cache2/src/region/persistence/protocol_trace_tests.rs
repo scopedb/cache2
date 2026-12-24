@@ -231,7 +231,12 @@ impl ProtocolHarness {
         self.next_model_offset[shard] += 32;
         self.active_entries[shard] += 1;
         self.active_physical_records[shard] += 1;
-        self.active_data_end[shard] += rec_bytes as usize;
+        let aligned = crate::region::record::aligned_record_start(
+            self.active_data_end[shard] as u64,
+            rec_bytes,
+        )
+        .unwrap() as usize;
+        self.active_data_end[shard] = aligned + rec_bytes as usize;
         self.active_footerless[shard] = footerless_full;
 
         self.trace.push(format!(
@@ -273,7 +278,12 @@ impl ProtocolHarness {
         self.next_model_offset[shard] += 32;
         self.active_entries[shard] += 1;
         self.active_physical_records[shard] += 1;
-        self.active_data_end[shard] += rec_bytes as usize;
+        let aligned = crate::region::record::aligned_record_start(
+            self.active_data_end[shard] as u64,
+            rec_bytes,
+        )
+        .unwrap() as usize;
+        self.active_data_end[shard] = aligned + rec_bytes as usize;
         self.active_footerless[shard] = footerless_full;
 
         self.trace.push(format!(
@@ -647,7 +657,12 @@ impl ProtocolHarness {
             self.next_model_offset[shard] += 32;
             self.active_entries[shard] += 1;
             self.active_physical_records[shard] += 1;
-            self.active_data_end[shard] += record_bytes;
+            let aligned = crate::region::record::aligned_record_start(
+                self.active_data_end[shard] as u64,
+                record_bytes as u32,
+            )
+            .unwrap() as usize;
+            self.active_data_end[shard] = aligned + record_bytes;
         }
 
         self.trace.push(format!(
