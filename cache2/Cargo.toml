@@ -44,6 +44,7 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 benchmarking = []
 default = []
 io-uring = ["dep:io-uring"]
+test-utils = []
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "powerpc64")))'.dependencies]
 io-uring = { workspace = true, optional = true }

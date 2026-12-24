@@ -70,7 +70,9 @@ use crate::managed_memory::ManagedMemory;
 use crate::managed_memory::ManagedMemoryLimits;
 use crate::region::FlushMode;
 use crate::region::RegionRotation;
+use crate::region::RegionStageReinsert;
 use crate::region::RegionStageValue;
+use crate::region::ReinsertStageOutcome;
 use crate::region::index::packed::IndexEntry;
 use crate::region::index::packed::PackedLocation;
 use crate::region::index::storage::IndexSlot;
@@ -1121,13 +1123,16 @@ fn reclaim_validates_payload_before_staging_and_counts_rewrites() {
                         "invalid or over-budget payload reached staging"
                     );
                     if !sink_accepts {
-                        return Ok(false);
+                        return Ok(ReinsertStageOutcome::RejectedPressure);
                     }
                     assert!(matches!(
-                        regions.try_stage_reinsert(&staging, 0, record)?,
-                        RegionStageValue::Staged { seqno, .. } if seqno > 3
+                        regions.try_stage_reinsert(&staging, record)?,
+                        (
+                            0,
+                            RegionStageReinsert::Value(RegionStageValue::Staged { seqno, .. })
+                        ) if seqno > 3
                     ));
-                    Ok(true)
+                    Ok(ReinsertStageOutcome::Staged)
                 })
                 .unwrap();
             assert_eq!(
@@ -2496,3 +2501,582 @@ fn ahead_reclaim_watermark_starts_proactively_and_wakes_immediately_on_shutdown(
         close_started.elapsed()
     );
 }
+
+#[test]
+fn guarded_canonical_reinsert_prevents_delete_resurrection_and_stale_put_l2_shadowing() {
+    use crate::memory::MemoryLookup;
+    use crate::memory::MemoryStore;
+    use crate::region::DeleteOutcome;
+    use crate::region::FlushMode;
+    use crate::region::HotReclaimCandidate;
+    use crate::region::RegionReclaimStats;
+    use crate::region::ReinsertStageOutcome;
+    use crate::region::staging::VolatileLookup;
+
+    let region_size = 16 * 1024_u64;
+    let region_count = 6_u32;
+    let shard_count = 3_u32;
+    let data = DataSuperblock {
+        geometry: DataGeometry {
+            data_file_len: DataGeometry::expected_file_len(region_size, region_count).unwrap(),
+            region_size,
+            region_count,
+        },
+        ..test_data_superblock()
+    };
+    let regions = Arc::new(
+        RegionStore::from_recovery(
+            PartitionedIndexStorage::anonymous(256).unwrap(),
+            empty_region_metadata(data, 256, shard_count).unwrap(),
+        )
+        .unwrap(),
+    );
+    regions
+        .configure_reclaim_workers(shard_count as usize)
+        .unwrap();
+    let managed_memory = data_path_memory();
+    let staging = AppendStaging::try_new(
+        shard_count as usize,
+        region_size as usize,
+        region_size,
+        &managed_memory,
+    )
+    .unwrap();
+    let l1_options = RuntimeOptions {
+        l1_capacity_bytes: 1024 * 1024,
+        l1_shards: 4,
+        ..RuntimeOptions::default()
+    };
+    let memory = MemoryStore::for_runtime(&l1_options, 64).unwrap();
+    let directory = TestDirectory::new("guarded-reinsert");
+    let (file, _) = FaultFile::open(&directory.paths.data).unwrap();
+    file.set_len(data.geometry.data_file_len).unwrap();
+    let engine = IoEngine::for_test(Arc::new(file), 2).unwrap();
+    let io_recovery = IoRecovery::new(None);
+
+    // Pick four distinct keys routing to non-zero canonical shards where possible,
+    // all initially written into one shard's Region so a single sealed Region holds
+    // keys belonging to multiple canonical shards.
+    let key_del_empty = b"reinsert-del-empty-active";
+    let key_del_nonempty = b"reinsert-del-nonempty-active";
+    let key_del_contended = b"reinsert-del-contended-index";
+    let key_put_l2 = b"reinsert-put-l2-overwrite";
+    let key_survivor = b"reinsert-hot-survivor";
+    let keys: [&[u8]; 5] = [
+        key_del_empty,
+        key_del_nonempty,
+        key_del_contended,
+        key_put_l2,
+        key_survivor,
+    ];
+    let old_val = vec![0xa1_u8; 512];
+    let new_val = vec![0xb2_u8; 512];
+
+    for key in keys {
+        let hash = hash_key(data.hash_seed, key);
+        let shard = regions.append_shard(hash);
+        let rec_bytes = required_record_bytes(key.len(), old_val.len()).unwrap();
+        let staged = regions
+            .try_stage_value(&staging, shard, hash, rec_bytes, key, &old_val)
+            .unwrap();
+        let RegionStageValue::Staged { seqno, .. } = staged else {
+            panic!("expected initial stage to succeed: {staged:?}");
+        };
+        assert!(memory.publish(hash, key, &old_val, seqno));
+    }
+
+    // Ensure all 3 shards participate in rotation so free_regions drops from 3
+    // to 0 (< ahead_watermark = 3) and every sealed Region becomes reclaimable.
+    for filler_idx in 0_u32..16 {
+        let filler_key = format!("shard-cover-{filler_idx}");
+        let hash = hash_key(data.hash_seed, filler_key.as_bytes());
+        let shard = regions.append_shard(hash);
+        if staging.shard_fill_snapshot(shard).unwrap().is_none() {
+            let rec_bytes = required_record_bytes(filler_key.len(), old_val.len()).unwrap();
+            let _ = regions
+                .try_stage_value(
+                    &staging,
+                    shard,
+                    hash,
+                    rec_bytes,
+                    filler_key.as_bytes(),
+                    &old_val,
+                )
+                .unwrap();
+        }
+    }
+
+    // Seal every touched shard so all five records live in durable sealed Regions
+    // and volatile MemTables start clean.
+    for shard in 0..shard_count as usize {
+        if staging.shard_fill_snapshot(shard).unwrap().is_some() {
+            regions
+                .flush_staging_shard(
+                    &staging,
+                    &engine,
+                    shard,
+                    FlushMode::FullSeal,
+                    BackgroundIoAttempt::new(&io_recovery, None),
+                )
+                .unwrap();
+        }
+    }
+
+    // Touch every key twice in RegionIndex so reclaim classifies all five as hot
+    // Reinsert candidates.
+    for key in keys {
+        let hash = hash_key(data.hash_seed, key);
+        assert!(regions.begin_point_read(hash).is_some());
+        assert!(regions.begin_point_read(hash).is_some());
+    }
+
+    // Collect every sealed Region receipt and prepare its footer entries in RAM,
+    // pausing right after the disk read of `V_old` before `try_stage_reinsert`.
+    let mut prepared_candidates: Vec<(
+        crate::region::manager::RegionReclaimReceipt,
+        HotReclaimCandidate,
+        Vec<u8>,
+    )> = Vec::new();
+    while let Some(receipt) = regions.begin_reclaim().unwrap() {
+        let region_abs = regions.reclaim_absolute(receipt).unwrap();
+        let mut region_bytes = vec![0_u8; receipt.used_offset as usize];
+        let inspect = File::open(&directory.paths.data).unwrap();
+        read_exact_file_at(&inspect, &mut region_bytes, region_abs).unwrap();
+        let footer_len = receipt.footer_len as usize;
+        let footer_start = region_bytes.len() - footer_len;
+        let entries_len = footer_len - crate::region::footer::FOOTER_TRAILER_SIZE;
+        let trailer = crate::region::footer::FooterTrailer::decode(
+            &region_bytes[footer_start + entries_len..],
+        )
+        .unwrap();
+        let mut stats = RegionReclaimStats::default();
+        let mut hot = Vec::new();
+        regions
+            .reclaim_prepare_footer_entries(
+                receipt,
+                &region_bytes[footer_start..footer_start + entries_len],
+                trailer.data_end_offset,
+                16,
+                &mut stats,
+                &mut hot,
+            )
+            .unwrap();
+        for candidate in hot {
+            let start = candidate.location.offset() as usize;
+            let end = trailer.data_end_offset as usize;
+            prepared_candidates.push((receipt, candidate, region_bytes[start..end].to_vec()));
+        }
+    }
+    assert_eq!(prepared_candidates.len(), 5);
+
+    // 1a) Empty `active` (`NotNeeded`) delete right before reinsert.
+    let hash_del_empty = hash_key(data.hash_seed, key_del_empty);
+    let shard_del_empty = regions.append_shard(hash_del_empty);
+    assert!(
+        staging
+            .shard_fill_snapshot(shard_del_empty)
+            .unwrap()
+            .is_none()
+    );
+    let DeleteOutcome::Deleted(del_seq_1) =
+        regions.try_delete_value(&staging, hash_del_empty).unwrap()
+    else {
+        panic!("expected empty-active delete to succeed");
+    };
+    assert!(memory.delete(hash_del_empty, key_del_empty, del_seq_1));
+
+    // 1b) Empty `active` with contended `RegionIndex` partition lock: must fall
+    // back to appending a 16B volatile tombstone (keeping `prev_loc` temporarily
+    // in `RegionIndex` until flush!) rather than failing or dropping the delete.
+    let hash_del_contended = hash_key(data.hash_seed, key_del_contended);
+    let shard_del_contended = regions.append_shard(hash_del_contended);
+    let held_partition = regions
+        .index
+        .storage()
+        .write_hash_partition(hash_del_contended)
+        .unwrap();
+    let DeleteOutcome::Deleted(del_seq_2) = regions
+        .try_delete_value(&staging, hash_del_contended)
+        .unwrap()
+    else {
+        panic!("expected contended-index delete to fall back to a volatile tombstone");
+    };
+    drop(held_partition);
+    assert!(memory.delete(hash_del_contended, key_del_contended, del_seq_2));
+    assert!(
+        staging
+            .has_unflushed_hash(shard_del_contended, hash_del_contended)
+            .unwrap()
+    );
+    assert!(matches!(
+        staging.lookup_volatile(
+            shard_del_contended,
+            hash_del_contended,
+            key_del_contended,
+            |_, _| ()
+        ),
+        VolatileLookup::Deleted
+    ));
+
+    // 1c) Non-empty `active` (`TombstoneAppend::Appended`) delete right before reinsert.
+    let hash_del_nonempty = hash_key(data.hash_seed, key_del_nonempty);
+    let shard_del_nonempty = regions.append_shard(hash_del_nonempty);
+    let bystander_key = b"active-bystander-entry";
+    let bystander_bytes = required_record_bytes(bystander_key.len(), 64).unwrap();
+    let bystander_hash = hash_key(data.hash_seed, bystander_key);
+    assert!(matches!(
+        regions
+            .try_stage_value(
+                &staging,
+                shard_del_nonempty,
+                bystander_hash,
+                bystander_bytes,
+                bystander_key,
+                &[0x44_u8; 64],
+            )
+            .unwrap(),
+        RegionStageValue::Staged { .. }
+    ));
+    assert!(
+        staging
+            .shard_fill_snapshot(shard_del_nonempty)
+            .unwrap()
+            .is_some()
+    );
+    let DeleteOutcome::Deleted(del_seq_3) = regions
+        .try_delete_value(&staging, hash_del_nonempty)
+        .unwrap()
+    else {
+        panic!("expected non-empty active delete to succeed");
+    };
+    assert!(memory.delete(hash_del_nonempty, key_del_nonempty, del_seq_3));
+
+    // 2) `put_l2(K, V_new)` right before reinsert (leaving `V_new` unflushed in
+    // `active` while `RegionIndex` STILL points at `prev_loc`!).
+    let hash_put_l2 = hash_key(data.hash_seed, key_put_l2);
+    let shard_put_l2 = regions.append_shard(hash_put_l2);
+    let new_rec_bytes = required_record_bytes(key_put_l2.len(), new_val.len()).unwrap();
+    let RegionStageValue::Staged {
+        seqno: put_l2_seq, ..
+    } = regions
+        .try_stage_value(
+            &staging,
+            shard_put_l2,
+            hash_put_l2,
+            new_rec_bytes,
+            key_put_l2,
+            &new_val,
+        )
+        .unwrap()
+    else {
+        panic!("expected put_l2 staging to succeed");
+    };
+    assert!(memory.delete(hash_put_l2, key_put_l2, put_l2_seq));
+
+    // Now run `reclaim_process_hot_candidate` on all five in-flight hot records!
+    let mut budget = region_size;
+    let mut accepting = true;
+    let mut reclaim_stats = RegionReclaimStats::default();
+    let mut receipts_to_finish = Vec::new();
+    for (receipt, candidate, slice) in &prepared_candidates {
+        if !receipts_to_finish.contains(receipt) {
+            receipts_to_finish.push(*receipt);
+        }
+        regions
+            .reclaim_process_hot_candidate(
+                *receipt,
+                *candidate,
+                slice,
+                &mut budget,
+                &mut accepting,
+                &mut reclaim_stats,
+                |record| {
+                    let expected_shard = regions.append_shard(record.hash);
+                    let (canonical_shard, stage) = regions.try_stage_reinsert(&staging, record)?;
+                    assert_eq!(canonical_shard, expected_shard);
+                    Ok(match stage {
+                        RegionStageReinsert::Value(RegionStageValue::Staged { .. }) => {
+                            ReinsertStageOutcome::Staged
+                        }
+                        RegionStageReinsert::SkippedStale { index_removed } => {
+                            ReinsertStageOutcome::SkippedStale { index_removed }
+                        }
+                        RegionStageReinsert::Value(_) => ReinsertStageOutcome::RejectedPressure,
+                    })
+                },
+            )
+            .unwrap();
+    }
+
+    // `accepting` must remain true across `SkippedStale`, so `key_survivor` IS
+    // reinserted while the three deleted keys and one overwritten key are skipped!
+    assert!(accepting);
+    assert_eq!(reclaim_stats.reinsert_records, 1);
+    assert_eq!(reclaim_stats.reinsert_skipped, 4);
+
+    // Check volatile + L1 visibility BEFORE flushing (including simulating the
+    // `prepare_get` L1 promotion callback on volatile lookup!):
+    for &(del_key, del_hash, del_shard) in &[
+        (key_del_empty.as_slice(), hash_del_empty, shard_del_empty),
+        (
+            key_del_nonempty.as_slice(),
+            hash_del_nonempty,
+            shard_del_nonempty,
+        ),
+        (
+            key_del_contended.as_slice(),
+            hash_del_contended,
+            shard_del_contended,
+        ),
+    ] {
+        let MemoryLookup::Miss(read_token) = memory.lookup(del_hash, del_key) else {
+            panic!("deleted key must not reside in L1");
+        };
+        let lookup = staging.lookup_volatile(del_shard, del_hash, del_key, |val, seq| {
+            let _ = memory.promote(read_token, del_hash, del_key, val, seq);
+        });
+        assert!(!matches!(lookup, VolatileLookup::Hit(())));
+        assert!(matches!(
+            memory.lookup(del_hash, del_key),
+            MemoryLookup::Miss(_)
+        ));
+        assert!(regions.begin_point_read(del_hash).is_none());
+    }
+
+    // - Overwritten `put_l2` key must return `new_val` (never `old_val`) from volatile!
+    assert!(matches!(
+        staging.lookup_volatile(shard_put_l2, hash_put_l2, key_put_l2, |val, seq| {
+            (val.to_vec(), seq)
+        }),
+        VolatileLookup::Hit((ref val, seq)) if val == &new_val && seq == put_l2_seq
+    ));
+
+    // Flush all shards and complete reclaim, then verify post-flush durable state!
+    for shard in 0..shard_count as usize {
+        if staging.shard_fill_snapshot(shard).unwrap().is_some() {
+            regions
+                .flush_staging_shard(
+                    &staging,
+                    &engine,
+                    shard,
+                    FlushMode::Partial,
+                    BackgroundIoAttempt::new(&io_recovery, None),
+                )
+                .unwrap();
+        }
+    }
+    for receipt in receipts_to_finish {
+        regions.complete_reclaim(receipt).unwrap();
+    }
+
+    assert!(regions.begin_point_read(hash_del_empty).is_none());
+    assert!(regions.begin_point_read(hash_del_contended).is_none());
+
+    let buf_put_l2 = managed_memory.try_read_buffer(4096).unwrap();
+    let read_put_l2 = regions
+        .read_value(&engine, buf_put_l2, data.hash_seed, key_put_l2)
+        .unwrap()
+        .expect("overwritten put_l2 key must remain readable after flush");
+    assert_eq!(read_put_l2.value(), new_val.as_slice());
+    assert_eq!(read_put_l2.seqno(), put_l2_seq);
+
+    let buf_survivor = managed_memory.try_read_buffer(4096).unwrap();
+    let read_survivor = regions
+        .read_value(&engine, buf_survivor, data.hash_seed, key_survivor)
+        .unwrap()
+        .expect("untouched hot key must survive reclaim via canonical reinsert");
+    assert_eq!(read_survivor.value(), old_val.as_slice());
+}
+
+#[test]
+fn contended_delete_on_footerless_active_never_reports_unrecorded_success() {
+    use crate::region::DeleteOutcome;
+
+    let region_size = 4096_u64;
+    let data = DataSuperblock {
+        geometry: DataGeometry {
+            data_file_len: DataGeometry::expected_file_len(region_size, 4).unwrap(),
+            region_size,
+            region_count: 4,
+        },
+        ..test_data_superblock()
+    };
+    let regions = RegionStore::from_recovery(
+        PartitionedIndexStorage::anonymous(64).unwrap(),
+        empty_region_metadata(data, 64, 1).unwrap(),
+    )
+    .unwrap();
+    let managed_memory = data_path_memory();
+    let staging =
+        AppendStaging::try_new(1, region_size as usize, region_size, &managed_memory).unwrap();
+
+    // Stage an oversized single-record footerless entry (> 4096 - 80 = 4016 B)
+    // for `other-key` so `active` cannot fit a 16B footer tombstone.
+    let other_key = b"other-footerless";
+    let other_val = vec![0x77_u8; 3960];
+    let other_bytes = required_record_bytes(other_key.len(), other_val.len()).unwrap();
+    assert!(other_bytes > (region_size as u32) - 80);
+    let other_hash = hash_key(data.hash_seed, other_key);
+    assert!(matches!(
+        regions
+            .try_stage_value(&staging, 0, other_hash, other_bytes, other_key, &other_val)
+            .unwrap(),
+        RegionStageValue::Staged {
+            footerless_full: true,
+            ..
+        }
+    ));
+
+    // Insert target key into `RegionIndex` and hold its partition write lock so
+    // `try_delete` encounters `PartitionBusy` while `active` cannot take a 16B tombstone.
+    let target_hash = hash_key(data.hash_seed, b"target-under-contention");
+    let target_entry = IndexEntry {
+        location: PackedLocation::new(2, 0, 64).unwrap(),
+    };
+    regions.index.upsert(target_hash, target_entry).unwrap();
+    let held = regions
+        .index
+        .storage()
+        .write_hash_partition(target_hash)
+        .unwrap();
+    let outcome = regions.try_delete_value(&staging, target_hash).unwrap();
+    drop(held);
+
+    assert!(
+        matches!(
+            outcome,
+            DeleteOutcome::NeedsRotation { shard_id: 0 } | DeleteOutcome::Contended
+        ),
+        "contended delete without tombstone space must never report Deleted: {outcome:?}"
+    );
+    assert_eq!(regions.lookup_snapshot(target_hash), Some(target_entry));
+}
+
+#[test]
+fn flushed_tombstone_only_active_region_rotates_cleanly_without_stale_receipt() {
+    let directory = TestDirectory::new("runtime-tombstone-only-rotate");
+    let region_size = 64 * 1024;
+    // 2 Regions with 1 append shard gives `free_regions == 1` initially and
+    // `free_regions == 0` right after the first rotation until reclaim runs.
+    let data = DataSuperblock {
+        generation: 1,
+        cache_uuid: persistent_id(0x88),
+        data_identity: persistent_id(0x89),
+        hash_seed: 0x0f1e_2d3c_4b5a_6978,
+        geometry: DataGeometry {
+            data_file_len: DataGeometry::expected_file_len(region_size, 2).unwrap(),
+            region_size,
+            region_count: 2,
+        },
+        storage_fingerprint: 0x8889_0098,
+    };
+    let options = RuntimeOptions {
+        append_shards: 1,
+        l1_capacity_bytes: 0,
+        write_flush_threshold_bytes: 4096,
+        io_engine: IoEngineOptions::Posix(PosixIoOptions {
+            read_workers: 1,
+            write_workers: 1,
+            reclaim_workers: 1,
+            ..PosixIoOptions::default()
+        }),
+        ..RuntimeOptions::default()
+    };
+    let mut session =
+        CacheSession::for_test_with_options(directory.paths.clone(), data, 256, options.clone())
+            .unwrap();
+
+    {
+        let runtime = session.runtime().unwrap().clone();
+
+        // Round 1 (`free_regions == 1`): contended delete on empty Active Region
+        // appends a 16B volatile tombstone (`data_end == 0, entry_count == 1`),
+        // and `drain()` flushes it via `FlushMode::Partial` (`unflushed == 0`).
+        let del_key_1 = b"contended-tomb-1";
+        let del_hash_1 = hash_key(data.hash_seed, del_key_1);
+        let held_1 = runtime
+            .regions()
+            .index
+            .storage()
+            .write_hash_partition(del_hash_1)
+            .unwrap();
+        eventually_admitted(|| runtime.delete(del_key_1));
+        drop(held_1);
+        runtime.drain().unwrap();
+
+        // `FooterlessSingle` put (`record_bytes == region_size - 32 > region_size - 80`)
+        // requires `entry_count == 0`, triggering `NeedsRotation` on the
+        // flushed tombstone-only Region.
+        let footerless_key = b"footerless-after-tomb";
+        let footerless_val = vec![0x5a_u8; (region_size as usize) - 64 - footerless_key.len()];
+        eventually_admitted(|| runtime.put_l2(footerless_key, &footerless_val));
+        runtime.drain().unwrap();
+        assert_eq!(runtime.snapshot().health, crate::CacheHealth::Running);
+        assert!(runtime.regions().is_healthy());
+        assert_eq!(
+            runtime.get(footerless_key).unwrap().unwrap().value(),
+            footerless_val.as_slice()
+        );
+
+        // Round 2 (`free_regions == 0` until reclaim completes on the sealed
+        // `FooterlessSingle` Region): stage two contended 16B tombstones onto
+        // the newly rotated empty Active Region (`data_end == 0, entry_count == 2`),
+        // then `drain()` via `FlushMode::Partial`.
+        for del_key in [
+            b"contended-tomb-2a".as_slice(),
+            b"contended-tomb-2b".as_slice(),
+        ] {
+            let del_hash = hash_key(data.hash_seed, del_key);
+            let held = runtime
+                .regions()
+                .index
+                .storage()
+                .write_hash_partition(del_hash)
+                .unwrap();
+            eventually_admitted(|| runtime.delete(del_key));
+            drop(held);
+        }
+        runtime.drain().unwrap();
+
+        // 32B-aligned boundary normal record (`record_bytes == region_size - 96`)
+        // fits normally when `entry_count <= 1` (`+ 80 <= region_size`), but
+        // exceeds `region_size` when `entry_count == 2` (`+ 112 > region_size`),
+        // triggering rotation of the flushed tombstone-only Region!
+        let boundary_key = b"boundary-r-minus-96";
+        let boundary_val =
+            vec![0x7c_u8; (region_size as usize) - 96 - RECORD_HEADER_SIZE - boundary_key.len()];
+        assert_eq!(
+            required_record_bytes(boundary_key.len(), boundary_val.len()).unwrap() as u64,
+            region_size - 96
+        );
+        eventually_admitted(|| runtime.put_l2(boundary_key, &boundary_val));
+        let tail_key = b"tail-normal-key";
+        let tail_val = b"tail-normal-value";
+        eventually_admitted(|| runtime.put_l2(tail_key, tail_val));
+        runtime.drain().unwrap();
+        assert_eq!(runtime.snapshot().health, crate::CacheHealth::Running);
+        assert!(runtime.regions().is_healthy());
+        assert_eq!(
+            runtime.get(tail_key).unwrap().unwrap().value(),
+            tail_val.as_slice()
+        );
+    }
+
+    session.close_warm().unwrap();
+    let mut reopened =
+        CacheSession::for_test_with_options(directory.paths.clone(), data, 256, options).unwrap();
+    assert_eq!(reopened.startup(), StartupMode::Warm);
+    assert_eq!(
+        reopened
+            .get_value(b"tail-normal-key")
+            .unwrap()
+            .unwrap()
+            .value(),
+        b"tail-normal-value"
+    );
+    reopened.close_fast().unwrap();
+}
+
+#[cfg(feature = "test-utils")]
+#[path = "protocol_trace_tests.rs"]
+mod protocol_trace_tests;

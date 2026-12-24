@@ -1,3 +1,4 @@
+/formal/.lake
 /target
 *.cache
 __pycache__/

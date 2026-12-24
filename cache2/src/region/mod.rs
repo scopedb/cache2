@@ -271,6 +271,19 @@ pub enum RegionStageValue {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RegionStageReinsert {
+    Value(RegionStageValue),
+    SkippedStale { index_removed: bool },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReinsertStageOutcome {
+    Staged,
+    SkippedStale { index_removed: bool },
+    RejectedPressure,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeleteOutcome {
     Deleted(u64),
     Contended,
@@ -688,7 +701,7 @@ impl RegionStore {
         reinsert_budget: &mut u64,
         accepting_reinserts: &mut bool,
         stats: &mut RegionReclaimStats,
-        mut try_reinsert: impl FnMut(RegionReinsertRecord<'_>) -> io::Result<bool>,
+        mut try_reinsert: impl FnMut(RegionReinsertRecord<'_>) -> io::Result<ReinsertStageOutcome>,
     ) -> io::Result<()> {
         let header = record_slice
             .get(..RECORD_HEADER_SIZE)
@@ -753,31 +766,43 @@ impl RegionStore {
             )
         })?;
         let within_budget = u64::from(rewrite_bytes) <= *reinsert_budget;
-        let mut reinserted = false;
+        let mut outcome = None;
         if (*accepting_reinserts || !within_budget)
             && let Some(payload) = RecordPayload::validate(key, value, header.payload_crc)
         {
             if within_budget {
-                reinserted = try_reinsert(RegionReinsertRecord {
+                let stage_outcome = try_reinsert(RegionReinsertRecord {
                     hash: header.key_hash,
                     previous_location: candidate.location,
                     logical_seqno: header.seqno,
                     record_bytes: rewrite_bytes,
                     payload,
                 })?;
-                *accepting_reinserts = reinserted;
+                if stage_outcome == ReinsertStageOutcome::RejectedPressure {
+                    *accepting_reinserts = false;
+                }
+                outcome = Some(stage_outcome);
             } else {
                 stats.reinsert_budget_skipped = stats.reinsert_budget_skipped.saturating_add(1);
             }
         }
-        if reinserted {
-            *reinsert_budget = reinsert_budget.saturating_sub(u64::from(rewrite_bytes));
-            stats.reinsert_records = stats.reinsert_records.saturating_add(1);
-            stats.reinsert_bytes = stats
-                .reinsert_bytes
-                .saturating_add(u64::from(rewrite_bytes));
-        } else {
-            self.reclaim_drop_hot_candidate(candidate, stats)?;
+        match outcome {
+            Some(ReinsertStageOutcome::Staged) => {
+                *reinsert_budget = reinsert_budget.saturating_sub(u64::from(rewrite_bytes));
+                stats.reinsert_records = stats.reinsert_records.saturating_add(1);
+                stats.reinsert_bytes = stats
+                    .reinsert_bytes
+                    .saturating_add(u64::from(rewrite_bytes));
+            }
+            Some(ReinsertStageOutcome::SkippedStale { index_removed }) => {
+                if index_removed {
+                    stats.records_removed = stats.records_removed.saturating_add(1);
+                }
+                stats.reinsert_skipped = stats.reinsert_skipped.saturating_add(1);
+            }
+            Some(ReinsertStageOutcome::RejectedPressure) | None => {
+                self.reclaim_drop_hot_candidate(candidate, stats)?;
+            }
         }
         Ok(())
     }
@@ -823,7 +848,7 @@ impl RegionStore {
         receipt: RegionReclaimReceipt,
         bytes: &[u8],
         budget: ReinsertBudget,
-        mut try_reinsert: impl FnMut(RegionReinsertRecord<'_>) -> io::Result<bool>,
+        mut try_reinsert: impl FnMut(RegionReinsertRecord<'_>) -> io::Result<ReinsertStageOutcome>,
     ) -> io::Result<RegionReclaimStats> {
         if bytes.len() as u64 != receipt.used_offset {
             return Err(io::Error::new(
@@ -924,40 +949,53 @@ impl RegionStore {
                     // Once the sink stops, in-budget records will only be removed.
                     // Over-budget records still need validation because the
                     // budget-skipped counter excludes corrupt payloads.
-                    let mut reinserted = false;
+                    let mut outcome = None;
                     if (accepting_reinserts || !within_budget)
                         && let Some(payload) =
                             RecordPayload::validate(key, value, header.payload_crc)
                     {
                         if within_budget {
-                            reinserted = try_reinsert(RegionReinsertRecord {
+                            let stage_outcome = try_reinsert(RegionReinsertRecord {
                                 hash: header.key_hash,
                                 previous_location: location,
                                 logical_seqno: header.seqno,
                                 record_bytes: rewrite_bytes,
                                 payload,
                             })?;
-                            accepting_reinserts = reinserted;
+                            if stage_outcome == ReinsertStageOutcome::RejectedPressure {
+                                accepting_reinserts = false;
+                            }
+                            outcome = Some(stage_outcome);
                         } else {
                             stats.reinsert_budget_skipped =
                                 stats.reinsert_budget_skipped.saturating_add(1);
                         }
                     }
-                    if reinserted {
-                        reinsert_budget = reinsert_budget.saturating_sub(u64::from(rewrite_bytes));
-                        stats.reinsert_records = stats.reinsert_records.saturating_add(1);
-                        stats.reinsert_bytes = stats
-                            .reinsert_bytes
-                            .saturating_add(u64::from(rewrite_bytes));
-                    } else {
-                        if self
-                            .index
-                            .remove_if_match(header.key_hash, location)
-                            .map_err(index_storage_io_error)?
-                        {
-                            stats.records_removed = stats.records_removed.saturating_add(1);
+                    match outcome {
+                        Some(ReinsertStageOutcome::Staged) => {
+                            reinsert_budget =
+                                reinsert_budget.saturating_sub(u64::from(rewrite_bytes));
+                            stats.reinsert_records = stats.reinsert_records.saturating_add(1);
+                            stats.reinsert_bytes = stats
+                                .reinsert_bytes
+                                .saturating_add(u64::from(rewrite_bytes));
                         }
-                        stats.reinsert_skipped = stats.reinsert_skipped.saturating_add(1);
+                        Some(ReinsertStageOutcome::SkippedStale { index_removed }) => {
+                            if index_removed {
+                                stats.records_removed = stats.records_removed.saturating_add(1);
+                            }
+                            stats.reinsert_skipped = stats.reinsert_skipped.saturating_add(1);
+                        }
+                        Some(ReinsertStageOutcome::RejectedPressure) | None => {
+                            if self
+                                .index
+                                .remove_if_match(header.key_hash, location)
+                                .map_err(index_storage_io_error)?
+                            {
+                                stats.records_removed = stats.records_removed.saturating_add(1);
+                            }
+                            stats.reinsert_skipped = stats.reinsert_skipped.saturating_add(1);
+                        }
                     }
                 }
             }
@@ -1244,24 +1282,33 @@ impl RegionStore {
     ) -> io::Result<RegionStageValue> {
         self.validate_stage(staging, record_bytes)?;
         let payload = RecordPayload::new(key, value);
-        self.try_stage_record(staging, shard_id, hash, record_bytes, &payload, None)
+        match self.try_stage_record(staging, shard_id, hash, record_bytes, &payload, None)? {
+            RegionStageReinsert::Value(value) => Ok(value),
+            RegionStageReinsert::SkippedStale { .. } => {
+                unreachable!("foreground value stage never carries a reinsert guard")
+            }
+        }
     }
 
+    /// Routes a hot-reclaim candidate to its canonical hash-selected append
+    /// shard and enforces the `GuardedCanonicalReinsert` coherence guard under
+    /// that shard's append gate before staging.
     pub fn try_stage_reinsert(
         &self,
         staging: &AppendStaging,
-        shard_id: usize,
         record: RegionReinsertRecord<'_>,
-    ) -> io::Result<RegionStageValue> {
+    ) -> io::Result<(usize, RegionStageReinsert)> {
         self.validate_stage(staging, record.record_bytes)?;
-        self.try_stage_record(
+        let canonical_shard = self.append_shard(record.hash);
+        let outcome = self.try_stage_record(
             staging,
-            shard_id,
+            canonical_shard,
             record.hash,
             record.record_bytes,
             &record.payload,
             Some((record.logical_seqno, record.previous_location)),
-        )
+        )?;
+        Ok((canonical_shard, outcome))
     }
 
     fn validate_stage(&self, staging: &AppendStaging, record_bytes: u32) -> io::Result<()> {
@@ -1283,10 +1330,12 @@ impl RegionStore {
         record_bytes: u32,
         payload: &RecordPayload<'_>,
         reinsert: Option<(u64, PackedLocation)>,
-    ) -> io::Result<RegionStageValue> {
-        let _shard_mutation = match self.append_gate(shard_id)?.try_lock() {
+    ) -> io::Result<RegionStageReinsert> {
+        let shard_mutation = match self.append_gate(shard_id)?.try_lock() {
             Ok(guard) => guard,
-            Err(TryLockError::WouldBlock) => return Ok(RegionStageValue::Contended),
+            Err(TryLockError::WouldBlock) => {
+                return Ok(RegionStageReinsert::Value(RegionStageValue::Contended));
+            }
             Err(TryLockError::Poisoned(_)) => {
                 self.health.enter_miss_only();
                 return Err(io::Error::new(
@@ -1295,11 +1344,48 @@ impl RegionStore {
                 ));
             }
         };
+        if let Some((_, previous_location)) = reinsert {
+            let has_unflushed = match staging.has_unflushed_hash(shard_id, hash) {
+                Ok(has_unflushed) => has_unflushed,
+                Err(error) => {
+                    self.health.enter_miss_only();
+                    staging.close();
+                    return Err(staging_io_error(error));
+                }
+            };
+            let still_current = if has_unflushed {
+                false
+            } else {
+                match self.index.try_contains_exact(hash, previous_location) {
+                    Ok(matches) => matches,
+                    Err(
+                        IndexStorageError::PageBusy { .. }
+                        | IndexStorageError::PartitionBusy { .. }
+                        | IndexStorageError::Closed,
+                    ) => false,
+                    Err(error) => {
+                        enter_miss_only_for_index_error(&self.health, &error);
+                        return Err(index_storage_io_error(error));
+                    }
+                }
+            };
+            if !still_current {
+                drop(shard_mutation);
+                let index_removed = self
+                    .index
+                    .remove_if_match(hash, previous_location)
+                    .map_err(|error| {
+                        enter_miss_only_for_index_error(&self.health, &error);
+                        index_storage_io_error(error)
+                    })?;
+                return Ok(RegionStageReinsert::SkippedStale { index_removed });
+            }
+        }
         let needs_seal = match staging.preflight_append(shard_id, record_bytes) {
             Ok(StageAppend::Appended { .. }) => false,
             Ok(StageAppend::NeedsSeal) => true,
             Err(StagingError::WouldBlock) => {
-                return Ok(RegionStageValue::Contended);
+                return Ok(RegionStageReinsert::Value(RegionStageValue::Contended));
             }
             Err(error) => {
                 self.health.enter_miss_only();
@@ -1309,22 +1395,22 @@ impl RegionStore {
         };
         let receipt = {
             let Some(mut manager) = self.manager.try_lock()? else {
-                return Ok(RegionStageValue::Contended);
+                return Ok(RegionStageReinsert::Value(RegionStageValue::Contended));
             };
             if needs_seal {
                 manager.request_rotation(shard_id).map_err(|error| {
                     self.health.enter_miss_only();
                     region_mutation_io_error(error)
                 })?;
-                return Ok(RegionStageValue::NeedsRotation);
+                return Ok(RegionStageReinsert::Value(RegionStageValue::NeedsRotation));
             }
             match manager.reserve_append(shard_id, record_bytes) {
                 Ok(receipt) => receipt,
                 Err(RegionMutationError::WouldBlock) => {
-                    return Ok(RegionStageValue::NeedsFlush);
+                    return Ok(RegionStageReinsert::Value(RegionStageValue::NeedsFlush));
                 }
                 Err(RegionMutationError::FlushBeforeRotation | RegionMutationError::RegionFull) => {
-                    return Ok(RegionStageValue::NeedsRotation);
+                    return Ok(RegionStageReinsert::Value(RegionStageValue::NeedsRotation));
                 }
                 Err(error) => {
                     self.health.enter_miss_only();
@@ -1358,24 +1444,26 @@ impl RegionStore {
                 previous_bytes,
                 current_bytes,
                 footerless_full,
-            }) => Ok(RegionStageValue::Staged {
+            }) => Ok(RegionStageReinsert::Value(RegionStageValue::Staged {
                 seqno: receipt.seqno,
                 previous_bytes,
                 current_bytes,
                 footerless_full,
-            }),
-            Ok(StageAppend::NeedsSeal) => self.fail_preflighted_stage(
-                staging,
-                "staging capacity changed after successful preflight",
-            ),
+            })),
+            Ok(StageAppend::NeedsSeal) => self
+                .fail_preflighted_stage(
+                    staging,
+                    "staging capacity changed after successful preflight",
+                )
+                .map(RegionStageReinsert::Value),
             Err(StagingEncodeError::Encode(error)) => {
                 self.health.enter_miss_only();
                 staging.close();
                 Err(record_encode_io_error(error))
             }
-            Err(StagingEncodeError::Staging(StagingError::WouldBlock)) => {
-                self.fail_preflighted_stage(staging, "staging became busy after preflight")
-            }
+            Err(StagingEncodeError::Staging(StagingError::WouldBlock)) => self
+                .fail_preflighted_stage(staging, "staging became busy after preflight")
+                .map(RegionStageReinsert::Value),
             Err(StagingEncodeError::Staging(error)) => {
                 self.health.enter_miss_only();
                 staging.close();
@@ -1431,29 +1519,59 @@ impl RegionStore {
             };
             (region_id, region_generation, seqno)
         };
-        match staging.append_tombstone(shard_id, hash, region_id, region_generation, seqno) {
-            Ok(TombstoneAppend::NotNeeded | TombstoneAppend::Appended) => {}
-            Ok(TombstoneAppend::NeedsSeal) => {
-                let Some(mut manager) = self.manager.try_lock()? else {
-                    return Ok(DeleteOutcome::Contended);
-                };
-                manager.request_rotation(shard_id).map_err(|error| {
+        let tombstone_state =
+            match staging.append_tombstone(shard_id, hash, region_id, region_generation, seqno) {
+                Ok(state @ (TombstoneAppend::NotNeeded | TombstoneAppend::Appended)) => state,
+                Ok(TombstoneAppend::NeedsSeal) => {
+                    let Some(mut manager) = self.manager.try_lock()? else {
+                        return Ok(DeleteOutcome::Contended);
+                    };
+                    manager.request_rotation(shard_id).map_err(|error| {
+                        self.health.enter_miss_only();
+                        region_mutation_io_error(error)
+                    })?;
+                    return Ok(DeleteOutcome::NeedsRotation { shard_id });
+                }
+                Err(StagingError::WouldBlock) => return Ok(DeleteOutcome::Contended),
+                Err(error) => {
                     self.health.enter_miss_only();
-                    region_mutation_io_error(error)
-                })?;
-                return Ok(DeleteOutcome::NeedsRotation { shard_id });
-            }
-            Err(StagingError::WouldBlock) => return Ok(DeleteOutcome::Contended),
-            Err(error) => {
-                self.health.enter_miss_only();
-                staging.close();
-                return Err(staging_io_error(error));
-            }
-        }
+                    staging.close();
+                    return Err(staging_io_error(error));
+                }
+            };
         match self.index.try_delete(hash) {
             Ok(_) => Ok(DeleteOutcome::Deleted(seqno)),
             Err(IndexStorageError::PageBusy { .. } | IndexStorageError::PartitionBusy { .. }) => {
-                Ok(DeleteOutcome::Contended)
+                if tombstone_state == TombstoneAppend::Appended {
+                    return Ok(DeleteOutcome::Deleted(seqno));
+                }
+                match staging.force_append_tombstone(
+                    shard_id,
+                    hash,
+                    region_id,
+                    region_generation,
+                    seqno,
+                ) {
+                    Ok(TombstoneAppend::Appended) => Ok(DeleteOutcome::Deleted(seqno)),
+                    Ok(TombstoneAppend::NeedsSeal) => {
+                        let Some(mut manager) = self.manager.try_lock()? else {
+                            return Ok(DeleteOutcome::Contended);
+                        };
+                        manager.request_rotation(shard_id).map_err(|error| {
+                            self.health.enter_miss_only();
+                            region_mutation_io_error(error)
+                        })?;
+                        Ok(DeleteOutcome::NeedsRotation { shard_id })
+                    }
+                    Ok(TombstoneAppend::NotNeeded) | Err(StagingError::WouldBlock) => {
+                        Ok(DeleteOutcome::Contended)
+                    }
+                    Err(error) => {
+                        self.health.enter_miss_only();
+                        staging.close();
+                        Err(staging_io_error(error))
+                    }
+                }
             }
             Err(error) => {
                 enter_miss_only_for_index_error(&self.health, &error);

@@ -1,0 +1,2 @@
+{"op":"init","trace_name":"invalid_two_ended_sst_footer_collision","num_shards":2,"num_regions":5,"reclaim_limit":1}
+{"op":"packing_check","region_size":4096,"data_end":4032,"entry_count":1,"physical_records":1,"footerless":false,"warm_close":false}
