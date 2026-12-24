@@ -22,6 +22,7 @@ use std::alloc::alloc;
 use std::alloc::dealloc;
 use std::error;
 use std::fmt;
+use std::hint::spin_loop;
 use std::io;
 use std::ptr::NonNull;
 use std::slice;
@@ -355,25 +356,29 @@ impl MemoryTracker {
 
     fn try_reserve(&self, bytes: usize) -> bool {
         let mut current = self.current.load(Ordering::Relaxed);
-        for _ in 0..MAX_ATOMIC_UPDATE_ATTEMPTS {
+        loop {
             let Some(next) = current.checked_add(bytes) else {
                 return false;
             };
             if next > self.limit {
                 return false;
             }
-            match self
-                .current
-                .compare_exchange(current, next, Ordering::Relaxed, Ordering::Relaxed)
-            {
+            match self.current.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
                 Ok(_) => {
                     update_peak(&self.peak, next);
                     return true;
                 }
-                Err(observed) => current = observed,
+                Err(observed) => {
+                    current = observed;
+                    spin_loop();
+                }
             }
         }
-        false
     }
 
     fn release(&self, bytes: usize) {
@@ -391,10 +396,11 @@ fn update_peak(peak: &AtomicUsize, candidate: usize) {
     }
 }
 
-const MAX_ATOMIC_UPDATE_ATTEMPTS: usize = 8;
-
 #[cfg(test)]
 mod tests {
+    use std::sync::Barrier;
+    use std::thread;
+
     use super::*;
 
     fn limits() -> ManagedMemoryLimits {
@@ -517,5 +523,31 @@ mod tests {
             ManagedMemory::try_new(too_small),
             Err(ManagedMemoryError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn concurrent_try_read_buffer_never_falsely_fails_under_limit() {
+        let threads = 16_usize;
+        let iters_per_thread = 5_000_usize;
+        let managed = ManagedMemory::try_new(ManagedMemoryLimits {
+            memory_limit_bytes: 16 * 1024 * 1024,
+            reserved_memory_bytes: 16 * 1024,
+        })
+        .unwrap();
+        let barrier = Barrier::new(threads);
+        thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    barrier.wait();
+                    for _ in 0..iters_per_thread {
+                        let lease = managed.try_read_buffer(64).expect(
+                            "reservation well under memory limit must not fail on CAS contention",
+                        );
+                        drop(lease);
+                    }
+                });
+            }
+        });
+        assert_eq!(managed.snapshot().current_bytes, 16 * 1024);
     }
 }

@@ -89,6 +89,10 @@ pub const fn memtable_buckets_bytes(region_bytes: usize) -> usize {
     memtable_buckets_for_region(region_bytes) * size_of::<AtomicU32>()
 }
 
+pub const fn reader_stripes_bytes_per_slot() -> usize {
+    READER_STRIPE_COUNT * size_of::<CachePadded<AtomicU64>>()
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StageAppend {
     Appended {
@@ -746,7 +750,8 @@ impl AppendStaging {
     pub fn reservation_bytes(shard_count: usize, chunk_bytes: usize) -> Option<usize> {
         let memtables_per_shard = chunk_bytes
             .checked_add(memtable_buckets_bytes(chunk_bytes))?
-            .checked_mul(2)?;
+            .checked_add(reader_stripes_bytes_per_slot())?
+            .checked_mul(SLOT_COUNT)?;
         let per_shard = memtables_per_shard.checked_add(BUFFER_ALIGNMENT)?;
         per_shard.checked_mul(shard_count)
     }
@@ -1871,18 +1876,29 @@ impl AppendStaging {
                     return Err(StagingError::StaleReceipt);
                 }
                 drop(buffer);
+                // A preempted reader that loaded the pre-detach `lookup_word`
+                // may briefly pulse `reader_stripes` (`0 -> 1 -> 0`) before
+                // observing `DRAINING` and dropping its guard. Wait via
+                // `slot_drained` until any transient probe exits before
+                // verifying ownership and resetting the slot.
+                state.drain_targets[slot_idx] = DrainTarget::WarmCloseWait;
+                while shard.slots[slot_idx].total_readers_seqcst() != 0 {
+                    state = wait_unpoisoned(&shard.slot_drained, state);
+                }
+                state.drain_targets[slot_idx] = DrainTarget::None;
+
                 let slot = &shard.slots[slot_idx];
-                if slot.total_readers_seqcst() != 0
-                    || Arc::strong_count(&slot.buffer) != 1
-                    || Arc::strong_count(&slot.buffer.data) != 1
+                if Arc::strong_count(&slot.buffer) != 1 || Arc::strong_count(&slot.buffer.data) != 1
                 {
                     state.failed = true;
                     return Err(StagingError::Invariant(
                         "warm-close staging buffer still referenced on completion",
                     ));
                 }
-                // SAFETY: `take_warm_close_seal` detached this slot and waited
-                // until all readers exited; both strong counts are confirmed 1.
+                // SAFETY: `take_warm_close_seal` detached this slot and set
+                // lifecycle to `DRAINING`, all readers (including any transient
+                // pre-detach probes) have exited with SeqCst ordering, and both
+                // strong counts are confirmed 1.
                 unsafe {
                     slot.buffer.reset_exclusive();
                 }
@@ -2108,6 +2124,11 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Barrier;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
     use super::*;
     use crate::managed_memory::ManagedMemoryLimits;
     use crate::region::record::codec::RecordPayload;
@@ -2131,7 +2152,10 @@ mod tests {
             AppendStaging::try_new(1, region_bytes, region_bytes as u64, &managed).unwrap();
         assert_eq!(
             managed.snapshot().current_bytes,
-            2 * (region_bytes + memtable_buckets_bytes(region_bytes)) + BUFFER_ALIGNMENT
+            2 * (region_bytes
+                + memtable_buckets_bytes(region_bytes)
+                + reader_stripes_bytes_per_slot())
+                + BUFFER_ALIGNMENT
         );
 
         let key = b"alpha";
@@ -2521,8 +2545,9 @@ mod tests {
             (1_usize, 64 * 1024_usize, 256_usize),
             (2, 2 * 1024 * 1024, 512),
         ] {
-            let expected_reservation =
-                shards * (2 * (region_bytes + expected_buckets * 4) + BUFFER_ALIGNMENT);
+            let expected_reservation = shards
+                * (2 * (region_bytes + expected_buckets * 4 + reader_stripes_bytes_per_slot())
+                    + BUFFER_ALIGNMENT);
             assert_eq!(
                 AppendStaging::reservation_bytes(shards, region_bytes),
                 Some(expected_reservation)
@@ -2714,11 +2739,6 @@ mod tests {
 
     #[test]
     fn slow_reader_does_not_block_full_seal_finish_and_restores_spare_asynchronously() {
-        use std::sync::mpsc;
-        use std::thread;
-        use std::time::Duration;
-        use std::time::Instant;
-
         let region_bytes = 64 * 1024;
         let managed = managed_memory(4 * 1024 * 1024);
         let staging = Arc::new(
@@ -2772,7 +2792,7 @@ mod tests {
         drop(seal1.kind);
 
         // Spawn a reader that enters slot 0 (`flushing`) and blocks inside
-        // `on_hit` for at least 50 ms until released.
+        // `on_hit` until explicitly released via channel.
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let reader_staging = Arc::clone(&staging);
@@ -2780,7 +2800,6 @@ mod tests {
             reader_staging.lookup_volatile(0, hash1, key1, |value, seqno| {
                 entered_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
-                thread::sleep(Duration::from_millis(50));
                 (value.to_vec(), seqno)
             })
         });
@@ -2788,16 +2807,11 @@ mod tests {
         entered_rx.recv().unwrap();
 
         // `finish_success` must detach slot 0 and return immediately without
-        // waiting on the 50 ms slow reader.
-        let finish_started = Instant::now();
+        // waiting on the blocked reader (blocking here would deadlock before
+        // `release_tx.send(())`).
         staging
             .finish_success(seal1.span, seal1.buffer, None)
             .unwrap();
-        let finish_elapsed = finish_started.elapsed();
-        assert!(
-            finish_elapsed < Duration::from_millis(25),
-            "finish_success unexpectedly blocked on slow reader: {finish_elapsed:?}"
-        );
         assert_eq!(spare_notified.load(Ordering::SeqCst), 0);
 
         // Detached slot 0 is no longer visible via volatile lookup, while new
@@ -2853,11 +2867,7 @@ mod tests {
     }
 
     #[test]
-    fn warm_close_seal_waits_via_condvar_for_active_reader_without_corruption() {
-        use std::sync::mpsc;
-        use std::thread;
-        use std::time::Duration;
-
+    fn warm_close_seal_waits_via_condvar_for_active_reader_and_transient_probe() {
         let region_bytes = 64 * 1024;
         let managed = managed_memory(4 * 1024 * 1024);
         let staging = Arc::new(
@@ -2884,32 +2894,53 @@ mod tests {
             .unwrap();
 
         let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
         let reader_staging = Arc::clone(&staging);
         let reader = thread::spawn(move || {
             reader_staging.lookup_volatile(0, hash, key, |value, seqno| {
                 entered_tx.send(()).unwrap();
-                thread::sleep(Duration::from_millis(30));
+                release_rx.recv().unwrap();
                 (value.to_vec(), seqno)
             })
         });
         entered_rx.recv().unwrap();
 
-        let warm = staging
-            .take_warm_close_seal(0, |region_id, start, end, live, max_seqno, footer_len| {
-                Ok(RegionWriteSpan {
-                    shard_id: 0,
-                    region_id,
-                    start_offset: start,
-                    end_offset: end,
-                    record_count: live,
-                    max_seqno,
-                    footer_len,
-                    seal: true,
+        let closer_staging = Arc::clone(&staging);
+        let closer = thread::spawn(move || {
+            closer_staging
+                .take_warm_close_seal(0, |region_id, start, end, live, max_seqno, footer_len| {
+                    Ok(RegionWriteSpan {
+                        shard_id: 0,
+                        region_id,
+                        start_offset: start,
+                        end_offset: end,
+                        record_count: live,
+                        max_seqno,
+                        footer_len,
+                        seal: true,
+                    })
                 })
-            })
-            .unwrap()
-            .unwrap();
+                .unwrap()
+                .unwrap()
+        });
 
+        // Deterministically wait until `take_warm_close_seal` detaches slot 0
+        // and enters `DRAINING` before releasing the active reader.
+        while staging.shards[0].slots[0]
+            .lifecycle
+            .0
+            .load(Ordering::SeqCst)
+            != SLOT_LIFECYCLE_DRAINING
+        {
+            thread::yield_now();
+        }
+        assert_eq!(
+            staging.lookup_volatile(0, hash, key, |v, s| (v.to_vec(), s)),
+            VolatileLookup::Miss
+        );
+        release_tx.send(()).unwrap();
+
+        let warm = closer.join().unwrap();
         assert_eq!(
             reader.join().unwrap(),
             VolatileLookup::Hit((val.to_vec(), 7))
@@ -2920,17 +2951,49 @@ mod tests {
             .expect("warm-close footer entry must remain intact");
         assert_eq!(decoded.key_hash, hash);
         drop(warm.kind);
-        staging
-            .finish_success(warm.span, warm.buffer, None)
-            .unwrap();
+
+        // Simulate a late preempted reader that loaded the pre-detach
+        // `lookup_word` and briefly pulses `reader_stripes` (`0 -> 1 -> 0`)
+        // during `finish_success(WarmCloseSeal)`.
+        let probe_stripe = 3_usize;
+        staging.shards[0].slots[0].reader_stripes[probe_stripe]
+            .0
+            .fetch_add(1, Ordering::SeqCst);
+        let (finish_done_tx, finish_done_rx) = mpsc::channel();
+        let finish_staging = Arc::clone(&staging);
+        let finisher = thread::spawn(move || {
+            finish_staging
+                .finish_success(warm.span, warm.buffer, None)
+                .unwrap();
+            finish_done_tx.send(()).unwrap();
+        });
+
+        // Wait until `finish_success` enters the `WarmCloseWait` drain loop.
+        loop {
+            let waiting = {
+                let state = lock_unpoisoned(&staging.shards[0].state);
+                state.drain_targets[0] == DrainTarget::WarmCloseWait
+            };
+            if waiting {
+                break;
+            }
+            thread::yield_now();
+        }
+        assert!(finish_done_rx.try_recv().is_err());
+
+        // Drop the simulated transient probe guard (`1 -> 0`) and confirm
+        // `finish_success(WarmCloseSeal)` wakes and completes cleanly.
+        drop(SlotReadGuard {
+            shard: &staging.shards[0],
+            slot_idx: 0,
+            stripe: probe_stripe,
+        });
+        finish_done_rx.recv().unwrap();
+        finisher.join().unwrap();
     }
 
     #[test]
     fn concurrent_volatile_lookups_survive_rapid_rotations_and_async_drains() {
-        use std::sync::Barrier;
-        use std::thread;
-        use std::time::Duration;
-
         let region_bytes = 64 * 1024;
         let managed = managed_memory(4 * 1024 * 1024);
         let staging = Arc::new(
