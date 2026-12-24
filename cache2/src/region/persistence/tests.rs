@@ -3565,10 +3565,12 @@ fn mixed_small_and_64k_records_reclaim_and_hot_reinsert() {
         unreachable!()
     };
 
-    // Phase 1: fill shard 0's first Region with `hot-small`, `hot-64k`, and
-    // mixed cold records until `region_rotations == 1` (`free_regions: 3 -> 2 ==
-    // ahead_watermark`, so reclaim does not start yet), then `drain()` so shard 0
-    // is completely idle and heat both hot keys in `RegionIndex`.
+    // Phase 1: insert `hot-small` and `hot-64k` into shard 0's first Region,
+    // `drain()` to publish them to `RegionIndex`, and heat both keys immediately.
+    // Then fill shard 0 until the first `WouldBlock` triggers rotation 1
+    // (`free_regions: 3 -> 2 == ahead_watermark`) and stop immediately without
+    // retrying into the newly swapped active buffer (so a slow `pwrite` can
+    // never cause a 2nd rotation during Phase 1).
     let hot_small_key = key_for_shard(0, "hot-sm", 0);
     let hot_large_key = key_for_shard(0, "hot-64k", 0);
     let hot_small_val = vec![0x11_u8; 1024];
@@ -3578,24 +3580,7 @@ fn mixed_small_and_64k_records_reclaim_and_hot_reinsert() {
 
     eventually_admitted(|| runtime.put_l2(hot_small_key.as_bytes(), &hot_small_val));
     eventually_admitted(|| runtime.put_l2(hot_large_key.as_bytes(), &hot_large_val));
-    let mut seq = 0_u32;
-    while runtime.snapshot().region_rotations < 1 {
-        let sk = key_for_shard(0, "cold-s0-sm", seq);
-        seq += 1;
-        let lk = key_for_shard(0, "cold-s0-64k", seq);
-        seq += 1;
-        if runtime.snapshot().region_rotations >= 1 {
-            break;
-        }
-        eventually_admitted(|| runtime.put_l2(sk.as_bytes(), &cold_small_val));
-        if runtime.snapshot().region_rotations >= 1 {
-            break;
-        }
-        eventually_admitted(|| runtime.put_l2(lk.as_bytes(), &cold_large_val));
-        assert!(seq < 200, "failed to trigger shard 0 Region rotation");
-    }
     runtime.drain().unwrap();
-    assert_eq!(runtime.snapshot().reclaim.regions, 0);
     for _ in 0..3 {
         assert_eq!(
             runtime
@@ -3615,45 +3600,88 @@ fn mixed_small_and_64k_records_reclaim_and_hot_reinsert() {
         );
     }
 
-    // Phase 2: fill shard 1's Active Region until the first `Overloaded`
-    // (`NeedsRotation`) triggers the 2nd rotation, then stop submitting
-    // foreground mutations immediately without retrying. That leaves both
-    // `append_gates[0]` and the global `RegionManager` mutex completely idle
-    // when ahead reclaim reinserts `hot-small` and `hot-64k` onto shard 0
-    // (and avoids calling `drain()` before reclaim finishes, which would set
-    // `MUTATION_DRAINING` and downgrade reclaim's `try_enter()` budget).
-    let mut seq_s1 = 0_u32;
-    'fill_shard1: while runtime.snapshot().region_rotations < 2 {
-        let sk = key_for_shard(1, "cold-s1-sm", seq_s1);
-        seq_s1 += 1;
-        let lk = key_for_shard(1, "cold-s1-64k", seq_s1);
-        seq_s1 += 1;
-        for (key, val) in [
-            (sk.as_bytes(), cold_small_val.as_slice()),
-            (lk.as_bytes(), cold_large_val.as_slice()),
-        ] {
-            if runtime.snapshot().region_rotations >= 2 {
-                break 'fill_shard1;
-            }
-            match runtime.put_l2(key, val) {
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    let rot_deadline = std::time::Instant::now() + Duration::from_secs(2);
-                    while runtime.snapshot().region_rotations < 2
-                        && std::time::Instant::now() < rot_deadline
-                    {
-                        thread::sleep(Duration::from_millis(2));
+    let fill_shard_until_rotation = |target_shard: usize,
+                                     sm_prefix: &str,
+                                     lg_prefix: &str,
+                                     target_rotations: u64| {
+        let mut seq = 0_u32;
+        'fill: while runtime.snapshot().region_rotations < target_rotations {
+            let sk = key_for_shard(target_shard, sm_prefix, seq);
+            seq += 1;
+            let lk = key_for_shard(target_shard, lg_prefix, seq);
+            seq += 1;
+            for (key, val) in [
+                (sk.as_bytes(), cold_small_val.as_slice()),
+                (lk.as_bytes(), cold_large_val.as_slice()),
+            ] {
+                loop {
+                    let rotation_started = || {
+                        runtime.snapshot().region_rotations >= target_rotations
+                            || runtime.regions().rotation_requested(target_shard).unwrap()
+                            || u64::from(
+                                runtime
+                                    .detailed_snapshot()
+                                    .unwrap()
+                                    .region
+                                    .free_region_count,
+                            ) <= 3 - target_rotations
+                    };
+                    if rotation_started() {
+                        let rot_deadline = std::time::Instant::now() + Duration::from_secs(5);
+                        while runtime.snapshot().region_rotations < target_rotations
+                            && std::time::Instant::now() < rot_deadline
+                        {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        assert!(
+                            runtime.snapshot().region_rotations >= target_rotations,
+                            "shard {target_shard} rotation {target_rotations} did not complete"
+                        );
+                        break 'fill;
                     }
-                    if runtime.snapshot().region_rotations >= 2 {
-                        break 'fill_shard1;
+                    match runtime.put_l2(key, val) {
+                        Ok(_) => break,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            if rotation_started() {
+                                let rot_deadline =
+                                    std::time::Instant::now() + Duration::from_secs(5);
+                                while runtime.snapshot().region_rotations < target_rotations
+                                    && std::time::Instant::now() < rot_deadline
+                                {
+                                    thread::sleep(Duration::from_millis(2));
+                                }
+                                assert!(
+                                    runtime.snapshot().region_rotations >= target_rotations,
+                                    "shard {target_shard} rotation {target_rotations} did not complete"
+                                );
+                                break 'fill;
+                            }
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(error) => {
+                            panic!("unexpected shard {target_shard} put_l2 error: {error}")
+                        }
                     }
-                    eventually_admitted(|| runtime.put_l2(key, val));
                 }
-                Err(error) => panic!("unexpected shard 1 put_l2 error: {error}"),
             }
+            assert!(
+                seq < 200,
+                "failed to trigger shard {target_shard} rotation {target_rotations}"
+            );
         }
-        assert!(seq_s1 < 200, "failed to trigger shard 1 Region rotation");
-    }
+    };
+
+    fill_shard_until_rotation(0, "cold-s0-sm", "cold-s0-64k", 1);
+    runtime.drain().unwrap();
+    assert_eq!(runtime.snapshot().region_rotations, 1);
+    assert_eq!(runtime.snapshot().reclaim.regions, 0);
+
+    // Phase 2: fill shard 1's Active Region until the first `WouldBlock`
+    // (`NeedsRotation`) triggers the 2nd rotation, then stop immediately without
+    // retrying or calling `drain()`. That leaves both `append_gates[0]` and the
+    // global `RegionManager` mutex idle when ahead reclaim reinserts `hot-small`
+    // and `hot-64k` onto shard 0.
+    fill_shard_until_rotation(1, "cold-s1-sm", "cold-s1-64k", 2);
 
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while runtime.snapshot().reclaim.regions == 0 {
