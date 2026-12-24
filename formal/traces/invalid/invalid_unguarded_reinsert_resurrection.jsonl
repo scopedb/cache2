@@ -1,0 +1,7 @@
+{"op":"init","trace_name":"invalid_unguarded_reinsert_resurrection","num_shards":2,"num_regions":5,"reclaim_limit":1}
+{"op":"put","key":1,"val":42,"expect_seq":3}
+{"op":"publish_active_step","shard":1}
+{"op":"advance_active_cut_step","shard":1}
+{"op":"delete","key":1,"index_contended":false}
+{"op":"guarded_reinsert","key":1,"val":42,"orig_seq":3,"prev_region":1,"prev_offset":0}
+{"op":"get","key":1,"promote_l1":true,"touch_heat":false,"expect_val":42}

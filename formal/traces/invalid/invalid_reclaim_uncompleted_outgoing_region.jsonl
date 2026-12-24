@@ -1,0 +1,4 @@
+{"op":"init","trace_name":"invalid_reclaim_uncompleted_outgoing_region","num_shards":2,"num_regions":5,"reclaim_limit":1}
+{"op":"pool_seal_and_rotate","shard":0}
+{"op":"pool_seal_and_rotate","shard":1}
+{"op":"pool_begin_reclaim"}

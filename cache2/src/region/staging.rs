@@ -253,6 +253,45 @@ impl MemTableBuffer {
         self.flushed_entry_count.store(count, Ordering::Release);
     }
 
+    /// Checks whether any unflushed entry (`Live`, `Reinsert`, or `Tombstone`)
+    /// with `key_hash == hash` is currently staged in this buffer.
+    pub fn has_unflushed_hash(&self, hash: u64) -> bool {
+        let flushed_cut = self.flushed_entry_count.load(Ordering::Acquire);
+        let single_len = self.single_record_len.load(Ordering::Acquire);
+        if single_len != 0 {
+            return flushed_cut == 0 && self.single_record_hash.load(Ordering::Acquire) == hash;
+        }
+
+        let bucket = memtable_bucket(hash);
+        let mut idx = self.buckets[bucket].load(Ordering::Acquire);
+        let region_bytes = self.data.len();
+        while idx != FOOTER_NO_PREV && idx >= flushed_cut {
+            let Some(entry_offset) = footer_entry_offset(region_bytes, idx) else {
+                break;
+            };
+            // SAFETY: `idx` was observed via Acquire from `buckets[bucket]`,
+            // establishing happens-before with the writer's writes to this
+            // entry and all earlier entries in its chain.
+            let entry_bytes = unsafe { self.data.slice_unchecked(entry_offset, FOOTER_ENTRY_SIZE) };
+            let Some(entry) = FooterEntry::decode(entry_bytes) else {
+                break;
+            };
+            if entry.key_hash == hash {
+                return true;
+            }
+            let prev = entry.prev_entry_idx;
+            debug_assert!(
+                prev == FOOTER_NO_PREV || prev < idx,
+                "memtable bucket chain must strictly decrease"
+            );
+            if prev != FOOTER_NO_PREV && prev >= idx {
+                break;
+            }
+            idx = prev;
+        }
+        false
+    }
+
     /// Lock-free volatile lookup for `(hash, key)`.
     ///
     /// Stops at entries `< flushed_entry_count`, ensuring drained entries fall
@@ -684,6 +723,33 @@ impl AppendStaging {
         VolatileLookup::Miss
     }
 
+    /// Checks whether `shard_id` currently holds any unflushed volatile entry
+    /// (`Live`, `Reinsert`, or `Tombstone`) matching `hash` in `active` or
+    /// `flushing`.
+    pub fn has_unflushed_hash(&self, shard_id: usize, hash: u64) -> Result<bool, StagingError> {
+        let shard = self
+            .shards
+            .get(shard_id)
+            .ok_or(StagingError::InvalidShard)?;
+        let (active, flushing) = {
+            let slots = lock_unpoisoned(&shard.lookup_slots);
+            (slots.active.clone(), slots.flushing.clone())
+        };
+        if active
+            .as_ref()
+            .is_some_and(|buffer| buffer.has_unflushed_hash(hash))
+        {
+            return Ok(true);
+        }
+        if flushing
+            .as_ref()
+            .is_some_and(|buffer| buffer.has_unflushed_hash(hash))
+        {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Checks whether the active MemTable can admit `record_bytes` under the
     /// two-ended layout (or as a single-record footerless full Region).
     pub fn preflight_append(
@@ -896,6 +962,35 @@ impl AppendStaging {
         region_generation: u64,
         seqno: u64,
     ) -> Result<TombstoneAppend, StagingError> {
+        self.append_tombstone_inner(shard_id, hash, region_id, region_generation, seqno, false)
+    }
+
+    /// Appends a 16-byte `TOMBSTONE` [`FooterEntry`] unconditionally into
+    /// `active` when an otherwise-empty shard hits `RegionIndex` partition
+    /// contention on `try_delete`, ensuring no `Ok` delete completes without
+    /// either clearing `RegionIndex` or staging a volatile tombstone.
+    ///
+    /// Caller must hold `append_gates[shard_id]`.
+    pub fn force_append_tombstone(
+        &self,
+        shard_id: usize,
+        hash: u64,
+        region_id: u32,
+        region_generation: u64,
+        seqno: u64,
+    ) -> Result<TombstoneAppend, StagingError> {
+        self.append_tombstone_inner(shard_id, hash, region_id, region_generation, seqno, true)
+    }
+
+    fn append_tombstone_inner(
+        &self,
+        shard_id: usize,
+        hash: u64,
+        region_id: u32,
+        region_generation: u64,
+        seqno: u64,
+        force: bool,
+    ) -> Result<TombstoneAppend, StagingError> {
         let shard = self
             .shards
             .get(shard_id)
@@ -905,7 +1000,7 @@ impl AppendStaging {
         ensure_open(&state)?;
         let ShardState { active, cursor, .. } = &mut *state;
         let has_unflushed = cursor.unflushed_entries() > 0;
-        if !has_unflushed && !flushing_active {
+        if !force && !has_unflushed && !flushing_active {
             return Ok(TombstoneAppend::NotNeeded);
         }
         let Some(active) = active.as_ref() else {
@@ -916,7 +1011,7 @@ impl AppendStaging {
                 active.single_record_deleted.store(true, Ordering::SeqCst);
                 return Ok(TombstoneAppend::Appended);
             }
-            if !flushing_active {
+            if !force && !flushing_active {
                 return Ok(TombstoneAppend::NotNeeded);
             }
             return Ok(TombstoneAppend::NeedsSeal);

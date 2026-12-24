@@ -79,10 +79,13 @@ use crate::region::DeleteOutcome;
 use crate::region::FlushMode;
 use crate::region::HotReclaimCandidate;
 use crate::region::RegionReclaimStats;
+use crate::region::RegionReinsertRecord;
 use crate::region::RegionRotation;
+use crate::region::RegionStageReinsert;
 use crate::region::RegionStageValue;
 use crate::region::RegionStore;
 use crate::region::RegionValue;
+use crate::region::ReinsertStageOutcome;
 use crate::region::footer::FOOTER_ENTRY_SIZE;
 use crate::region::footer::FOOTER_TRAILER_SIZE;
 use crate::region::footer::FooterTrailer;
@@ -1813,7 +1816,7 @@ fn start_workers(
         match thread::Builder::new()
             .name(format!("cache2-reclaim-{worker_id}"))
             .stack_size(CACHE_THREAD_STACK_BYTES)
-            .spawn(move || reclaim_worker(reclaim_shared, buffer, worker_id, reclaim_worker_count))
+            .spawn(move || reclaim_worker(reclaim_shared, buffer, worker_id))
         {
             Ok(worker) => reclaim_workers.push(worker),
             Err(error) => {
@@ -1898,44 +1901,13 @@ fn append_worker(state: Arc<RuntimeState>, shard_id: usize) -> io::Result<()> {
     Err(error)
 }
 
-struct ReinsertShardCursor {
-    first: usize,
-    stride: usize,
-    shard_count: usize,
-    next: usize,
-}
-
-impl ReinsertShardCursor {
-    fn new(worker_id: usize, worker_count: usize, shard_count: usize) -> Self {
-        debug_assert!(worker_count != 0);
-        debug_assert!(worker_id < worker_count);
-        debug_assert!(worker_count <= shard_count);
-        Self {
-            first: worker_id,
-            stride: worker_count,
-            shard_count,
-            next: worker_id,
-        }
-    }
-
-    fn take(&mut self) -> usize {
-        let shard = self.next;
-        self.next = shard
-            .checked_add(self.stride)
-            .filter(|next| *next < self.shard_count)
-            .unwrap_or(self.first);
-        shard
-    }
-}
-
 fn reclaim_worker(
     state: Arc<RuntimeState>,
     buffer: BufferLease,
     worker_id: usize,
-    worker_count: usize,
 ) -> io::Result<()> {
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
-        reclaim_worker_result(&state, buffer, worker_id, worker_count)
+        reclaim_worker_result(&state, buffer, worker_id)
     }));
     let error = match result {
         Ok(Ok(())) => return Ok(()),
@@ -2069,12 +2041,11 @@ fn reclaim_worker_result(
     state: &RuntimeState,
     mut buffer: BufferLease,
     worker_id: usize,
-    worker_count: usize,
 ) -> io::Result<()> {
     let engine = &state.reclaim_engines[route_hash(worker_id as u64, state.reclaim_engines.len())];
     let mut observed_generation = 0_u64;
-    let mut reinsert_shards =
-        ReinsertShardCursor::new(worker_id, worker_count, state.append_controls.len());
+    let mut touched_shards = vec![false; state.append_controls.len()];
+    let mut drain_requests = Vec::with_capacity(state.append_controls.len());
     let buffer_capacity = state.reclaim_buffer_bytes;
     let align = DIRECT_IO_ALIGNMENT as u64;
     let mut hot_candidates: Vec<HotReclaimCandidate> = Vec::new();
@@ -2089,7 +2060,7 @@ fn reclaim_worker_result(
             let Some(receipt) = state.regions.begin_reclaim()? else {
                 break;
             };
-            let reinsert_shard = reinsert_shards.take();
+            touched_shards.fill(false);
             let budget = state.regions.reinsert_budget()?;
             let preserve_hot = budget != ReinsertBudget::Disabled
                 && !state
@@ -2140,7 +2111,7 @@ fn reclaim_worker_result(
                     buffer_capacity,
                     align,
                     receipt,
-                    reinsert_shard,
+                    &mut touched_shards,
                     effective_budget,
                     &mut hot_candidates,
                     &mut observed_generation,
@@ -2153,9 +2124,19 @@ fn reclaim_worker_result(
                 footer_stats
             };
 
+            let mut touched_shard_count = 0_usize;
             if stats.reinsert_records != 0 {
-                let generation = state.append_controls[reinsert_shard].request_drain()?;
-                state.append_controls[reinsert_shard].wait_for_drain(generation)?;
+                drain_requests.clear();
+                for (shard_id, &touched) in touched_shards.iter().enumerate() {
+                    if touched {
+                        touched_shard_count += 1;
+                        let generation = state.append_controls[shard_id].request_drain()?;
+                        drain_requests.push((shard_id, generation));
+                    }
+                }
+                for &(shard_id, generation) in &drain_requests {
+                    state.append_controls[shard_id].wait_for_drain(generation)?;
+                }
             }
             state.regions.complete_reclaim(receipt)?;
             drop(reinsert_operation);
@@ -2167,7 +2148,7 @@ fn reclaim_worker_result(
                 event = "cache_region_reclaimed",
                 worker_id,
                 region_id = receipt.region_id,
-                reinsert_shard,
+                reinsert_shards = touched_shard_count,
                 preserve_hot,
                 bytes = stats.bytes_read,
                 records_scanned = stats.records_scanned,
@@ -2188,6 +2169,48 @@ fn reclaim_worker_result(
     Ok(())
 }
 
+fn stage_hot_reinsert(
+    state: &RuntimeState,
+    record: RegionReinsertRecord<'_>,
+    touched_shards: &mut [bool],
+) -> io::Result<ReinsertStageOutcome> {
+    let (canonical_shard, outcome) = state.regions.try_stage_reinsert(&state.staging, record)?;
+    match outcome {
+        RegionStageReinsert::Value(RegionStageValue::Staged {
+            previous_bytes,
+            current_bytes,
+            footerless_full,
+            ..
+        }) => {
+            touched_shards[canonical_shard] = true;
+            if footerless_full
+                || should_wake_write(
+                    previous_bytes,
+                    current_bytes,
+                    state.write_flush_threshold_bytes,
+                )
+            {
+                state.append_controls[canonical_shard].notify_if_running(WAKE_DATA)?;
+            }
+            Ok(ReinsertStageOutcome::Staged)
+        }
+        RegionStageReinsert::SkippedStale { index_removed } => {
+            Ok(ReinsertStageOutcome::SkippedStale { index_removed })
+        }
+        RegionStageReinsert::Value(RegionStageValue::NeedsFlush) => {
+            state.append_controls[canonical_shard].notify_if_running(WAKE_URGENT)?;
+            Ok(ReinsertStageOutcome::RejectedPressure)
+        }
+        RegionStageReinsert::Value(RegionStageValue::NeedsRotation) => {
+            state.append_controls[canonical_shard].notify_if_running(WAKE_ROTATE | WAKE_URGENT)?;
+            Ok(ReinsertStageOutcome::RejectedPressure)
+        }
+        RegionStageReinsert::Value(RegionStageValue::Contended) => {
+            Ok(ReinsertStageOutcome::RejectedPressure)
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "footer-driven reclaim coordinates buffer, budget, hot candidates, and pacing state"
@@ -2199,7 +2222,7 @@ fn reclaim_footer_region(
     buffer_capacity: usize,
     align: u64,
     receipt: RegionReclaimReceipt,
-    reinsert_shard: usize,
+    touched_shards: &mut [bool],
     budget: ReinsertBudget,
     hot_candidates: &mut Vec<HotReclaimCandidate>,
     observed_generation: &mut u64,
@@ -2443,16 +2466,7 @@ fn reclaim_footer_region(
                     &mut reinsert_budget,
                     &mut accepting_reinserts,
                     &mut stats,
-                    |record| {
-                        Ok(matches!(
-                            state.regions.try_stage_reinsert(
-                                &state.staging,
-                                reinsert_shard,
-                                record,
-                            )?,
-                            RegionStageValue::Staged { .. }
-                        ))
-                    },
+                    |record| stage_hot_reinsert(state, record, touched_shards),
                 )?;
             }
         } else if let Some(transient) = state.managed_memory.try_read_buffer(span_len) {
@@ -2482,16 +2496,7 @@ fn reclaim_footer_region(
                     &mut reinsert_budget,
                     &mut accepting_reinserts,
                     &mut stats,
-                    |record| {
-                        Ok(matches!(
-                            state.regions.try_stage_reinsert(
-                                &state.staging,
-                                reinsert_shard,
-                                record,
-                            )?,
-                            RegionStageValue::Staged { .. }
-                        ))
-                    },
+                    |record| stage_hot_reinsert(state, record, touched_shards),
                 )?;
             }
             drop(transient);
@@ -4198,20 +4203,103 @@ mod tests {
     }
 
     #[test]
-    fn reclaim_workers_rotate_over_disjoint_append_shards() {
-        for shard_count in 1..=8 {
-            for worker_count in 1..=shard_count {
-                let mut owners = vec![None; shard_count];
-                for worker_id in 0..worker_count {
-                    let mut cursor = ReinsertShardCursor::new(worker_id, worker_count, shard_count);
-                    for shard in (worker_id..shard_count).step_by(worker_count) {
-                        assert_eq!(cursor.take(), shard);
-                        assert_eq!(owners[shard].replace(worker_id), None);
-                    }
-                    assert_eq!(cursor.take(), worker_id);
-                }
-                assert!(owners.iter().all(Option::is_some));
+    fn runtime_reclaim_canonical_reinsert_never_resurrects_deleted_or_stale_keys() {
+        let directory = TestDirectory::new("canonical-reinsert-runtime");
+        let region_size = 16 * 1024_u64;
+        let region_count = 8_u32;
+        let data = test_data_superblock(region_size, region_count);
+        let options = RuntimeOptions {
+            append_shards: 2,
+            l1_capacity_bytes: 512 * 1024,
+            l1_shards: 4,
+            cache_policy: crate::CachePolicy::HighHitRate,
+            stats: StatsOptions {
+                activity_counters: true,
+                ..Default::default()
+            },
+            ..RuntimeOptions::default()
+        };
+        let mut session =
+            CacheSession::for_test_with_options(directory.paths.clone(), data, 512, options)
+                .unwrap();
+        let runtime = session.runtime().unwrap().clone();
+
+        // Populate hot keys across both canonical shards using `put_l2`, drain to
+        // RegionIndex, and read each twice to set both `seen` and `hot` bits
+        // (evicting from L1 or using >L1 / delete+read via put_l2).
+        let val_v1 = vec![0x31_u8; 2048];
+        let val_v2 = vec![0x62_u8; 2048];
+        let hot_delete_key = b"hot-delete-target";
+        let hot_overwrite_key = b"hot-overwrite-target";
+        let hot_keep_key = b"hot-keep-target";
+
+        for key in [
+            hot_delete_key.as_slice(),
+            hot_overwrite_key.as_slice(),
+            hot_keep_key.as_slice(),
+        ] {
+            eventually_admitted(|| runtime.put_l2(key, &val_v1));
+        }
+        runtime.drain().unwrap();
+
+        // Touch twice in L2 (evicting L1 after first promotion so the second
+        // read also probes L2 and sets `hot = 1`).
+        for key in [
+            hot_delete_key.as_slice(),
+            hot_overwrite_key.as_slice(),
+            hot_keep_key.as_slice(),
+        ] {
+            let hash = hash_key(data.hash_seed, key);
+            assert_eq!(
+                runtime.get(key).unwrap().unwrap().value(),
+                val_v1.as_slice()
+            );
+            runtime.state.memory.delete(hash, key, u64::MAX / 2);
+            assert_eq!(
+                runtime.get(key).unwrap().unwrap().value(),
+                val_v1.as_slice()
+            );
+        }
+
+        // Delete `hot_delete_key` and overwrite `hot_overwrite_key` with `put_l2`,
+        // then write filler records to drive Region rotations and background reclaim.
+        eventually_admitted(|| runtime.delete(hot_delete_key));
+        eventually_admitted(|| runtime.put_l2(hot_overwrite_key, &val_v2));
+
+        let filler = vec![0x99_u8; 3072];
+        for idx in 0_u32..48 {
+            let filler_key = format!("filler-{idx:03}");
+            eventually_admitted(|| runtime.put_l2(filler_key.as_bytes(), &filler));
+            if idx % 4 == 3 {
+                runtime.drain().unwrap();
+            }
+            assert!(
+                runtime.get(hot_delete_key).unwrap().is_none(),
+                "deleted hot key resurrected at filler iteration {idx}"
+            );
+            if let Some(found) = runtime.get(hot_overwrite_key).unwrap() {
+                assert_eq!(
+                    found.value(),
+                    val_v2.as_slice(),
+                    "overwritten hot key returned stale V_old at iteration {idx}"
+                );
             }
         }
+        runtime.drain().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while runtime.snapshot().reclaim.regions == 0 {
+            assert!(Instant::now() < deadline, "expected reclaim to run");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(runtime.get(hot_delete_key).unwrap().is_none());
+        let del_hash = hash_key(data.hash_seed, hot_delete_key);
+        assert!(matches!(
+            runtime.state.memory.lookup(del_hash, hot_delete_key),
+            MemoryLookup::Miss(_)
+        ));
+        if let Some(found) = runtime.get(hot_overwrite_key).unwrap() {
+            assert_eq!(found.value(), val_v2.as_slice());
+        }
+        session.close_fast().unwrap();
     }
 }

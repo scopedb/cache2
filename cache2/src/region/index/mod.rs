@@ -386,6 +386,30 @@ impl RegionIndex {
         self.remove_matching(hash, None, false)
     }
 
+    /// Checks non-blockingly whether `hash` still resolves to `expected_location`
+    /// without warming slot heat bits.
+    pub fn try_contains_exact(
+        &self,
+        hash: u64,
+        expected_location: PackedLocation,
+    ) -> Result<bool, IndexStorageError> {
+        let partition = self.storage.try_read_hash_partition(hash)?;
+        let slot_count = partition.slot_count();
+        let fingerprint = fingerprint(hash);
+        let candidates = candidate_slots(hash, slot_count);
+        for displacement in 0..INDEX_CANDIDATES {
+            let slot = candidates[displacement];
+            if candidates[..displacement].contains(&slot) {
+                continue;
+            }
+            let state = partition.slot_state(slot)?;
+            if token_location_matches(state, fingerprint, displacement, expected_location) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Clears a mapping only while it still points at the reclaimed address.
     /// Persisted lengths are size-class upper bounds, so address identity uses
     /// Region, offset, and encoded size class rather than an exact byte count.

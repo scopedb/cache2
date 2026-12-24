@@ -13,4 +13,4 @@
 # limitations under the License.
 
 [files]
-extend-exclude = ["/target"]
+extend-exclude = ["/formal/.lake", "/target"]

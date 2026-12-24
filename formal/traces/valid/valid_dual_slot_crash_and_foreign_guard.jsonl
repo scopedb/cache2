@@ -1,0 +1,10 @@
+{"op":"init","trace_name":"valid_dual_slot_crash_and_foreign_guard","num_shards":2,"num_regions":5,"reclaim_limit":1}
+{"op":"recovery_set_file","kind":"foreign"}
+{"op":"recovery_open","fresh_data_id":10,"expect_outcome":"reject_invalid_input"}
+{"op":"recovery_set_file","kind":"crdata_v1"}
+{"op":"recovery_open","fresh_data_id":20,"expect_outcome":"cold_legacy_dropped"}
+{"op":"packing_check","region_size":65536,"data_end":128,"entry_count":2,"physical_records":2,"footerless":false,"warm_close":true}
+{"op":"recovery_warm_close","data_id":20,"image_id":501,"image_gen":1,"state_gen":3,"slot":0}
+{"op":"recovery_open","fresh_data_id":30,"expect_outcome":"warm"}
+{"op":"recovery_crash","fault":"mutated_data_and_torn_slot1","new_epoch":7}
+{"op":"recovery_open","fresh_data_id":40,"expect_outcome":"cold"}

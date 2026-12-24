@@ -1,0 +1,67 @@
+# Copyright 2026 ScopeDB, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Formal Cache Protocol
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  lean-verify:
+    name: Lean Verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: "1.98.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Lean 4 toolchain
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain "$(tr -d '[:space:]' < formal/lean-toolchain)"
+          echo "${HOME}/.elan/bin" >> "${GITHUB_PATH}"
+      - name: Install Rust 1.98.0
+        run: >-
+          rustup toolchain install 1.98.0
+          --profile minimal
+          --no-self-update
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Verify Lean 4 proofs, axiom footprint, and negative controls
+        run: ./formal/verify.sh
+      - name: Export Rust protocol execution traces
+        env:
+          CACHE2_TRACE_OUT_DIR: ${{ runner.temp }}/cache2-rust-traces
+        run: >-
+          cargo test
+          --package cache2
+          --lib
+          --features test-utils
+          protocol_trace_tests
+      - name: Replay Rust execution traces against Cache2Protocol
+        run: ./formal/verify.sh --rust-traces-dir "${RUNNER_TEMP}/cache2-rust-traces"

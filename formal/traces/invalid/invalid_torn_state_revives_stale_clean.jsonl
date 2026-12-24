@@ -1,0 +1,7 @@
+{"op":"init","trace_name":"invalid_torn_state_revives_stale_clean","num_shards":2,"num_regions":5,"reclaim_limit":1}
+{"op":"recovery_set_file","kind":"empty"}
+{"op":"recovery_open","fresh_data_id":20,"expect_outcome":"cold"}
+{"op":"recovery_warm_close","data_id":20,"image_id":501,"image_gen":1,"state_gen":3,"slot":0}
+{"op":"recovery_open","fresh_data_id":30,"expect_outcome":"warm"}
+{"op":"recovery_crash","fault":"torn_slot1"}
+{"op":"recovery_open","fresh_data_id":40,"expect_outcome":"warm"}
