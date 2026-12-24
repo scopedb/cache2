@@ -24,6 +24,7 @@ use crate::codec::get_u64;
 use crate::codec::put_u16;
 use crate::codec::put_u32;
 use crate::codec::put_u64;
+use crate::io::file::DIRECT_IO_ALIGNMENT;
 
 pub mod codec;
 
@@ -31,6 +32,20 @@ pub const RECORD_FORMAT_VERSION: u16 = 1;
 
 pub const RECORD_HEADER_SIZE: usize = 48;
 pub const RECORD_ALIGNMENT: u32 = 32;
+pub const PAGE_ALIGN_RECORD_THRESHOLD: u32 = 64 * 1024;
+
+/// Returns the aligned start offset for appending a `record_bytes`-byte record
+/// at `cursor`. Records at or above [`PAGE_ALIGN_RECORD_THRESHOLD`] (`64 KiB`)
+/// start on a `4 KiB` direct-I/O page boundary so single-read `O_DIRECT`
+/// fetches never spill across an extra leading page.
+#[inline]
+pub const fn aligned_record_start(cursor: u64, record_bytes: u32) -> Option<u64> {
+    if record_bytes >= PAGE_ALIGN_RECORD_THRESHOLD {
+        cursor.checked_next_multiple_of(DIRECT_IO_ALIGNMENT as u64)
+    } else {
+        Some(cursor)
+    }
+}
 
 pub const MAX_KEY_SIZE: usize = 4 * 1024;
 
@@ -197,5 +212,14 @@ mod tests {
         assert_eq!(RecordHeader::decode(&wrong_version), None);
 
         assert_eq!(RecordHeader::aligned_len(usize::MAX, 1), None);
+    }
+
+    #[test]
+    fn aligned_record_start_enforces_64k_page_threshold_and_overflow() {
+        assert_eq!(aligned_record_start(64, 65_504), Some(64));
+        assert_eq!(aligned_record_start(64, 65_536), Some(4096));
+        assert_eq!(aligned_record_start(0, 32 * 1024 * 1024), Some(0));
+        assert_eq!(aligned_record_start(4096, 65_536), Some(4096));
+        assert_eq!(aligned_record_start(u64::MAX, 65_536), None);
     }
 }

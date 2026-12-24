@@ -25,6 +25,7 @@ use crate::config::runtime::CachePolicy;
 use crate::io::file::DIRECT_IO_ALIGNMENT;
 use crate::region::footer::is_valid_footer_len;
 use crate::region::record::RECORD_ALIGNMENT;
+use crate::region::record::aligned_record_start;
 use crate::region::recovery::PersistentId;
 use crate::region::recovery::metadata::PartitionMetadataRecord;
 use crate::region::recovery::metadata::RegionMetadata;
@@ -513,16 +514,16 @@ impl RegionManager {
             self.append_states[shard_id].rotation_requested = true;
             return Err(RegionMutationError::RegionFull);
         }
-        let end = region
-            .reserved_used
+        let start = aligned_record_start(region.reserved_used, record_bytes)
+            .ok_or(RegionMutationError::ArithmeticOverflow)?;
+        let end = start
             .checked_add(u64::from(record_bytes))
             .ok_or(RegionMutationError::ArithmeticOverflow)?;
         if end > self.region_size {
             self.append_states[shard_id].rotation_requested = true;
             return Err(RegionMutationError::FlushBeforeRotation);
         }
-        let offset = u32::try_from(region.reserved_used)
-            .map_err(|_| RegionMutationError::ArithmeticOverflow)?;
+        let offset = u32::try_from(start).map_err(|_| RegionMutationError::ArithmeticOverflow)?;
         let seqno = self.allocate_seqno()?;
         let receipt = RegionAppendReservation {
             shard_id,

@@ -38,6 +38,15 @@ const TRANSITION_SIZE_CLASS_STEPS: u32 = 13;
 const LOG_SIZE_CLASS_FIRST_CODE: u32 = 46;
 const LOG_SIZE_CLASS_FIRST_EXPONENT: u32 = 6;
 const LOG_SIZE_CLASS_STEPS: u32 = 15;
+const PAGE_ALIGNED_SIZE_CLASS_FIRST_CODE: u32 = 121;
+const PAGE_ALIGNED_SIZE_CLASS_FIRST_EXPONENT: u32 = 11;
+const PAGE_ALIGNED_SIZE_CLASS_FIRST_PAGES: u32 = 16;
+const PAGE_ALIGNED_SIZE_CLASS_OCTAVES: u32 = 9;
+const PAGE_ALIGNED_SIZE_CLASS_BYTES: u32 = 4096;
+const PAGE_ALIGNED_SIZE_CLASS_THRESHOLD_UNITS: u32 = 2048;
+const GEOM_STEP_Q16: [u32; 14] = [
+    3326, 6822, 10494, 14353, 18408, 22669, 27146, 31850, 36793, 41987, 47445, 53179, 59205, 65536,
+];
 const RECORD_SIZE_CLASS_UPPER_BOUNDS: [u32; 256] = build_record_size_class_upper_bounds();
 
 const MAX_REGION_ID: u32 = REGION_MASK as u32;
@@ -118,8 +127,9 @@ impl PackedLocation {
 }
 
 /// Encodes one exact 32-byte unit count into the smallest representable upper
-/// bound. Sizes through 1 KiB remain exact; larger classes add less than 7%
-/// over-read while covering the complete 32 MiB Region limit with one byte.
+/// bound. Sizes through 1 KiB remain exact; classes above 64 KiB (`121..=255`)
+/// align strictly to 4 KiB page boundaries while keeping over-read below 7%
+/// across the complete 32 MiB Region limit.
 fn record_size_class(record_len: u32) -> Option<u8> {
     if record_len == 0
         || record_len > MAX_RECORD_LEN
@@ -135,7 +145,7 @@ fn record_size_class(record_len: u32) -> Option<u8> {
             / EXACT_SIZE_CLASS_UNITS)
             + 1;
         EXACT_SIZE_CLASS_UNITS + step
-    } else {
+    } else if units <= PAGE_ALIGNED_SIZE_CLASS_THRESHOLD_UNITS {
         let exponent = u32::BITS - 1 - (units - 1).leading_zeros();
         let base = 1_u32 << exponent;
         let step = ((units - base - 1) * LOG_SIZE_CLASS_STEPS / base) + 1;
@@ -143,6 +153,16 @@ fn record_size_class(record_len: u32) -> Option<u8> {
             + (exponent - LOG_SIZE_CLASS_FIRST_EXPONENT) * LOG_SIZE_CLASS_STEPS
             + step
             - 1
+    } else {
+        let exponent = u32::BITS - 1 - (units - 1).leading_zeros();
+        let octave = exponent - PAGE_ALIGNED_SIZE_CLASS_FIRST_EXPONENT;
+        let base_code =
+            (PAGE_ALIGNED_SIZE_CLASS_FIRST_CODE + octave * LOG_SIZE_CLASS_STEPS) as usize;
+        let slice =
+            &RECORD_SIZE_CLASS_UPPER_BOUNDS[base_code..base_code + LOG_SIZE_CLASS_STEPS as usize];
+        let offset = slice.partition_point(|&upper| upper < record_len);
+        debug_assert!(offset < slice.len());
+        (base_code + offset) as u32
     };
     u8::try_from(code).ok()
 }
@@ -155,7 +175,7 @@ pub fn record_size_class_upper_bound(class: u8) -> Option<u32> {
 const fn build_record_size_class_upper_bounds() -> [u32; 256] {
     let mut bounds = [0_u32; 256];
     let mut class = 1_u32;
-    while class <= u8::MAX as u32 {
+    while class < PAGE_ALIGNED_SIZE_CLASS_FIRST_CODE {
         let units = if class <= EXACT_SIZE_CLASS_UNITS {
             class
         } else if class < LOG_SIZE_CLASS_FIRST_CODE {
@@ -171,6 +191,28 @@ const fn build_record_size_class_upper_bounds() -> [u32; 256] {
         };
         bounds[class as usize] = units * RECORD_LEN_ALIGNMENT;
         class += 1;
+    }
+
+    let mut octave = 0_u32;
+    while octave < PAGE_ALIGNED_SIZE_CLASS_OCTAVES {
+        let base_p = PAGE_ALIGNED_SIZE_CLASS_FIRST_PAGES << octave;
+        let mut prev_p = base_p;
+        let mut step = 0_u32;
+        while step < LOG_SIZE_CLASS_STEPS {
+            let pages = if step == 0 {
+                base_p + 1
+            } else if step == LOG_SIZE_CLASS_STEPS - 1 {
+                2 * base_p
+            } else {
+                let geom = base_p + ((base_p * GEOM_STEP_Q16[(step - 1) as usize] + 32_768) >> 16);
+                if prev_p + 1 > geom { prev_p + 1 } else { geom }
+            };
+            let code = PAGE_ALIGNED_SIZE_CLASS_FIRST_CODE + octave * LOG_SIZE_CLASS_STEPS + step;
+            bounds[code as usize] = pages * PAGE_ALIGNED_SIZE_CLASS_BYTES;
+            prev_p = pages;
+            step += 1;
+        }
+        octave += 1;
     }
     bounds
 }
@@ -279,5 +321,30 @@ mod tests {
         assert_eq!(previous_upper, MAX_RECORD_LEN);
         assert_eq!(record_size_class(0), None);
         assert_eq!(record_size_class_upper_bound(0), None);
+    }
+
+    #[test]
+    fn large_size_classes_are_page_aligned_and_fit_power_of_two_payloads() {
+        for class in 120_u8..=u8::MAX {
+            let upper = record_size_class_upper_bound(class).unwrap();
+            assert_eq!(
+                upper % PAGE_ALIGNED_SIZE_CLASS_BYTES,
+                0,
+                "class {class} upper bound {upper} must be 4 KiB aligned"
+            );
+        }
+        for octave in 0_u32..PAGE_ALIGNED_SIZE_CLASS_OCTAVES {
+            let base_p = PAGE_ALIGNED_SIZE_CLASS_FIRST_PAGES << octave;
+            let payload_bytes = base_p * PAGE_ALIGNED_SIZE_CLASS_BYTES;
+            // Value of exact power-of-two size + 48B header + small key (64B total overhead).
+            let record_len = payload_bytes + 64;
+            let class = record_size_class(record_len).unwrap();
+            let upper = record_size_class_upper_bound(class).unwrap();
+            assert_eq!(
+                class,
+                (PAGE_ALIGNED_SIZE_CLASS_FIRST_CODE + octave * LOG_SIZE_CLASS_STEPS) as u8
+            );
+            assert_eq!(upper, (base_p + 1) * PAGE_ALIGNED_SIZE_CLASS_BYTES);
+        }
     }
 }

@@ -3004,6 +3004,21 @@ fn flushed_tombstone_only_active_region_rotates_cleanly_without_stale_receipt() 
         drop(held_1);
         runtime.drain().unwrap();
 
+        let wait_reclaim_idle = || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let region = runtime.detailed_snapshot().unwrap().region;
+                if region.reclaiming_region_count == 0 && region.sealed_region_count == 0 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "reclaim worker did not go idle before single-partition read: {region:?}"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+
         // `FooterlessSingle` put (`record_bytes == region_size - 32 > region_size - 80`)
         // requires `entry_count == 0`, triggering `NeedsRotation` on the
         // flushed tombstone-only Region.
@@ -3011,6 +3026,7 @@ fn flushed_tombstone_only_active_region_rotates_cleanly_without_stale_receipt() 
         let footerless_val = vec![0x5a_u8; (region_size as usize) - 64 - footerless_key.len()];
         eventually_admitted(|| runtime.put_l2(footerless_key, &footerless_val));
         runtime.drain().unwrap();
+        wait_reclaim_idle();
         assert_eq!(runtime.snapshot().health, crate::CacheHealth::Running);
         assert!(runtime.regions().is_healthy());
         assert_eq!(
@@ -3054,6 +3070,7 @@ fn flushed_tombstone_only_active_region_rotates_cleanly_without_stale_receipt() 
         let tail_val = b"tail-normal-value";
         eventually_admitted(|| runtime.put_l2(tail_key, tail_val));
         runtime.drain().unwrap();
+        wait_reclaim_idle();
         assert_eq!(runtime.snapshot().health, crate::CacheHealth::Running);
         assert!(runtime.regions().is_healthy());
         assert_eq!(
@@ -3210,6 +3227,526 @@ fn reused_memtable_disk_regions_zero_gap_and_padding_across_full_seal_and_warm_c
         "WarmCloseSeal Region 4 [data_end..footer_start] gap on disk leaked stale bytes"
     );
     verify_records_padding(&region4_page, trailer4.data_end_offset as usize, 1);
+}
+
+#[test]
+fn page_aligned_large_record_zeroes_alignment_gap_and_reads_exact_17_pages() {
+    use crate::region::footer::FOOTER_TRAILER_SIZE;
+    use crate::region::footer::FooterTrailer;
+    use crate::region::reader::describe_read;
+
+    let directory = TestDirectory::new("page-aligned-64k-zero-gap");
+    let region_size = 256 * 1024_u64;
+    let data = DataSuperblock {
+        geometry: DataGeometry {
+            data_file_len: DataGeometry::expected_file_len(region_size, 6).unwrap(),
+            region_size,
+            region_count: 6,
+        },
+        ..test_data_superblock()
+    };
+    let options = RuntimeOptions {
+        append_shards: 1,
+        l1_capacity_bytes: 0,
+        io_engine: IoEngineOptions::Posix(PosixIoOptions {
+            read_workers: 1,
+            write_workers: 1,
+            reclaim_workers: 1,
+        }),
+        fill_control: crate::FillControlOptions::Disabled,
+        ..RuntimeOptions::default()
+    };
+    let mut session =
+        CacheSession::for_test_with_options(directory.paths.clone(), data, 256, options).unwrap();
+
+    // Rounds 1 & 2: fill both double-buffered MemTables (`active` and `spare`)
+    // with `0xAB` and recycle them through `FullSeal` -> `reset_exclusive`.
+    let fill_key = b"fill-0";
+    let fill_val = vec![0xAB_u8; (region_size as usize) - 96 - RECORD_HEADER_SIZE - fill_key.len()];
+    assert_eq!(
+        required_record_bytes(fill_key.len(), fill_val.len()).unwrap() as u64,
+        region_size - 96
+    );
+    let small_key_a = b"small-a";
+    let small_val_a = b"hello";
+    let small_len_a = required_record_bytes(small_key_a.len(), small_val_a.len()).unwrap() as usize;
+    let large_key_a = b"large-64k-a";
+    let large_val_a = vec![0x33_u8; 64 * 1024];
+    let large_len_a = required_record_bytes(large_key_a.len(), large_val_a.len()).unwrap() as usize;
+    assert_eq!(large_len_a, 65_600);
+    let small_key_b = b"small-b";
+    let small_val_b = b"world";
+    let small_len_b = required_record_bytes(small_key_b.len(), small_val_b.len()).unwrap() as usize;
+    let large_key_b = b"large-64k-b";
+    let large_val_b = vec![0x44_u8; 64 * 1024];
+    let warm_small_key = b"warm-sm";
+    let warm_small_val = b"tail";
+    let warm_small_len =
+        required_record_bytes(warm_small_key.len(), warm_small_val.len()).unwrap() as usize;
+    let warm_large_key = b"warm-64k";
+    let warm_large_val = vec![0x55_u8; 64 * 1024];
+    let warm_large_len =
+        required_record_bytes(warm_large_key.len(), warm_large_val.len()).unwrap() as usize;
+
+    {
+        let runtime = session.runtime().unwrap().clone();
+        eventually_admitted(|| runtime.put_l2(fill_key, &fill_val));
+        eventually_admitted(|| runtime.put_l2(b"fill-1", &fill_val));
+        runtime.drain().unwrap();
+
+        // Region 2 (reused dirty buffer A): small record + partial flush, then
+        // 64 KiB record + partial flush.
+        eventually_admitted(|| runtime.put_l2(small_key_a, small_val_a));
+        runtime.drain().unwrap();
+        eventually_admitted(|| runtime.put_l2(large_key_a, &large_val_a));
+        runtime.drain().unwrap();
+
+        // Verify partial flush wrote zeroed alignment gap [small_len_a..4096]
+        // directly to disk before FullSeal even happens.
+        let inspect = File::open(&directory.paths.data).unwrap();
+        let mut partial_page = vec![0_u8; 4096];
+        read_exact_file_at(
+            &inspect,
+            &mut partial_page,
+            data.geometry.region_offset(2).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            partial_page[small_len_a..4096].iter().all(|&b| b == 0),
+            "partial flush alignment gap [small_len_a..4096] leaked stale bytes"
+        );
+
+        let hash_large_a = hash_key(data.hash_seed, large_key_a);
+        let candidate_a = runtime.regions().begin_point_read(hash_large_a).unwrap();
+        assert_eq!(candidate_a.entry.location.region_id(), 2);
+        assert_eq!(candidate_a.entry.location.offset(), 4096);
+        assert_eq!(candidate_a.entry.location.offset() % 4096, 0);
+        let desc_a = describe_read(data.geometry, hash_large_a, candidate_a, true).unwrap();
+        assert_eq!(desc_a.read_len, 17 * 4096);
+        assert_eq!(desc_a.record_range.start, 0);
+
+        // Append a second small + 64 KiB pair into Region 2, then force FullSeal
+        // into Region 3 (reused dirty buffer B), then rotate into Region 4.
+        eventually_admitted(|| runtime.put_l2(small_key_b, small_val_b));
+        eventually_admitted(|| runtime.put_l2(large_key_b, &large_val_b));
+        runtime.drain().unwrap();
+        let hash_large_b = hash_key(data.hash_seed, large_key_b);
+        let candidate_b = runtime.regions().begin_point_read(hash_large_b).unwrap();
+        let expected_b_offset = (4096 + large_len_a + small_len_b).next_multiple_of(4096);
+        assert_eq!(
+            candidate_b.entry.location.offset() as usize,
+            expected_b_offset
+        );
+        let desc_b = describe_read(data.geometry, hash_large_b, candidate_b, true).unwrap();
+        assert_eq!(desc_b.read_len, 17 * 4096);
+        assert_eq!(desc_b.record_range.start, 0);
+
+        // Force FullSeal on Region 2 via fill-3 (Region 3), then start Region 4
+        // (reused dirty buffer A) with a small + 64 KiB pair for `close_warm()`.
+        eventually_admitted(|| runtime.put_l2(b"fill-3", &fill_val));
+        runtime.drain().unwrap();
+        eventually_admitted(|| runtime.put_l2(warm_small_key, warm_small_val));
+        runtime.drain().unwrap();
+        eventually_admitted(|| runtime.put_l2(warm_large_key, &warm_large_val));
+    }
+    session.close_warm().unwrap();
+
+    let inspect = File::open(&directory.paths.data).unwrap();
+    // Inspect Region 2 (FullSeal): both alignment skip gaps + tail gap are zeroed.
+    let mut region2 = vec![0_u8; region_size as usize];
+    read_exact_file_at(
+        &inspect,
+        &mut region2,
+        data.geometry.region_offset(2).unwrap(),
+    )
+    .unwrap();
+    let trailer2 = FooterTrailer::decode(&region2[region2.len() - FOOTER_TRAILER_SIZE..]).unwrap();
+    assert_eq!(trailer2.physical_record_count, 4);
+    assert!(region2[small_len_a..4096].iter().all(|&b| b == 0));
+    let second_gap_start = 4096 + large_len_a + small_len_b;
+    let second_gap_end = second_gap_start.next_multiple_of(4096);
+    assert!(second_gap_end > second_gap_start);
+    assert!(
+        region2[second_gap_start..second_gap_end]
+            .iter()
+            .all(|&b| b == 0),
+        "FullSeal second alignment gap leaked stale bytes"
+    );
+    assert!(
+        region2[trailer2.data_end_offset as usize..trailer2.footer_start_offset as usize]
+            .iter()
+            .all(|&b| b == 0),
+        "FullSeal [data_end..footer_start] gap leaked stale bytes"
+    );
+    assert!(RecordHeader::decode(&region2[4096..4096 + RECORD_HEADER_SIZE]).is_some());
+    assert!(
+        RecordHeader::decode(&region2[second_gap_end..second_gap_end + RECORD_HEADER_SIZE])
+            .is_some()
+    );
+
+    // Inspect Region 4 (WarmCloseSeal): alignment skip gap + compacted footer gap zeroed.
+    let expected_warm_used =
+        (4096 + warm_large_len + 2 * 16 + FOOTER_TRAILER_SIZE).next_multiple_of(4096);
+    let mut region4 = vec![0_u8; expected_warm_used];
+    read_exact_file_at(
+        &inspect,
+        &mut region4,
+        data.geometry.region_offset(4).unwrap(),
+    )
+    .unwrap();
+    let trailer4 = FooterTrailer::decode(&region4[region4.len() - FOOTER_TRAILER_SIZE..]).unwrap();
+    assert_eq!(trailer4.physical_record_count, 2);
+    assert_eq!(trailer4.data_end_offset as usize, 4096 + warm_large_len);
+    assert!(
+        region4[warm_small_len..4096].iter().all(|&b| b == 0),
+        "WarmCloseSeal alignment gap leaked stale bytes"
+    );
+    assert!(
+        region4[trailer4.data_end_offset as usize..trailer4.footer_start_offset as usize]
+            .iter()
+            .all(|&b| b == 0),
+        "WarmCloseSeal [data_end..footer_start] gap leaked stale bytes"
+    );
+    assert!(RecordHeader::decode(&region4[4096..4096 + RECORD_HEADER_SIZE]).is_some());
+}
+
+#[test]
+fn warm_reopen_unaligned_tail_then_append_page_aligned_64k_record() {
+    use crate::region::reader::describe_read;
+
+    let directory = TestDirectory::new("warm-reopen-unaligned-tail-64k");
+    let region_size = 256 * 1024_u64;
+    let data = DataSuperblock {
+        geometry: DataGeometry {
+            data_file_len: DataGeometry::expected_file_len(region_size, 4).unwrap(),
+            region_size,
+            region_count: 4,
+        },
+        ..test_data_superblock()
+    };
+    let options = RuntimeOptions {
+        append_shards: 1,
+        l1_capacity_bytes: 0,
+        io_engine: IoEngineOptions::Posix(PosixIoOptions {
+            read_workers: 1,
+            write_workers: 1,
+            reclaim_workers: 1,
+        }),
+        fill_control: crate::FillControlOptions::Disabled,
+        ..RuntimeOptions::default()
+    };
+
+    let pre1_len = required_record_bytes(b"pre-1".len(), b"alpha".len()).unwrap() as usize;
+    let pre2_len = required_record_bytes(b"pre-2".len(), b"beta".len()).unwrap() as usize;
+    let pre_end = pre1_len + pre2_len;
+    assert_ne!(pre_end % 4096, 0);
+
+    {
+        let mut session = CacheSession::for_test_with_options(
+            directory.paths.clone(),
+            data,
+            256,
+            options.clone(),
+        )
+        .unwrap();
+        let runtime = session.runtime().unwrap().clone();
+        eventually_admitted(|| runtime.put_l2(b"pre-1", b"alpha"));
+        eventually_admitted(|| runtime.put_l2(b"pre-2", b"beta"));
+        session.close_warm().unwrap();
+    }
+
+    let large_val = vec![0x5C_u8; 64 * 1024];
+    {
+        let mut reopened = CacheSession::for_test_with_options(
+            directory.paths.clone(),
+            data,
+            256,
+            options.clone(),
+        )
+        .unwrap();
+        assert_eq!(reopened.startup(), StartupMode::Warm);
+        let runtime = reopened.runtime().unwrap().clone();
+        eventually_admitted(|| runtime.put_l2(b"post-64k", &large_val));
+        // Volatile read before drain succeeds immediately.
+        assert_eq!(
+            runtime.get(b"post-64k").unwrap().unwrap().value(),
+            large_val.as_slice()
+        );
+        runtime.drain().unwrap();
+
+        let hash = hash_key(data.hash_seed, b"post-64k");
+        let candidate = runtime.regions().begin_point_read(hash).unwrap();
+        assert_eq!(candidate.entry.location.region_id(), 0);
+        assert_eq!(candidate.entry.location.offset(), 4096);
+        let desc = describe_read(data.geometry, hash, candidate, true).unwrap();
+        assert_eq!(desc.read_len, 17 * 4096);
+        assert_eq!(desc.record_range.start, 0);
+
+        let inspect = File::open(&directory.paths.data).unwrap();
+        let mut first_page = vec![0_u8; 4096];
+        read_exact_file_at(
+            &inspect,
+            &mut first_page,
+            data.geometry.region_offset(0).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            first_page[pre_end..4096].iter().all(|&b| b == 0),
+            "warm reopen alignment skip gap [pre_end..4096] must be zeroed on disk"
+        );
+        reopened.close_warm().unwrap();
+    }
+
+    let mut third =
+        CacheSession::for_test_with_options(directory.paths.clone(), data, 256, options).unwrap();
+    assert_eq!(third.startup(), StartupMode::Warm);
+    assert_eq!(
+        third.get_value(b"pre-1").unwrap().unwrap().value(),
+        b"alpha"
+    );
+    assert_eq!(third.get_value(b"pre-2").unwrap().unwrap().value(), b"beta");
+    assert_eq!(
+        third.get_value(b"post-64k").unwrap().unwrap().value(),
+        large_val.as_slice()
+    );
+    third.close_fast().unwrap();
+}
+
+#[test]
+fn mixed_small_and_64k_records_reclaim_and_hot_reinsert() {
+    use crate::region::reader::describe_read;
+
+    let directory = TestDirectory::new("mixed-small-64k-reclaim-reinsert");
+    let region_size = 1024 * 1024_u64;
+    let data = DataSuperblock {
+        geometry: DataGeometry {
+            data_file_len: DataGeometry::expected_file_len(region_size, 5).unwrap(),
+            region_size,
+            region_count: 5,
+        },
+        ..test_data_superblock()
+    };
+    // With `append_shards = 2` and `region_count = 5`, `ahead_watermark = 2`
+    // and `free_regions` starts at 3. After 2 rotations `free_regions` drops
+    // to 1 (< ahead_watermark, > 0), triggering ahead reclaim with Standard
+    // reinsert budget (`1 MiB / 8 - 4 KiB = 124 KiB`, enough for 1 KiB + 64 KiB).
+    let options = RuntimeOptions {
+        append_shards: 2,
+        l1_capacity_bytes: 0,
+        cache_policy: crate::CachePolicy::HighHitRate,
+        io_engine: IoEngineOptions::Posix(PosixIoOptions {
+            read_workers: 1,
+            write_workers: 2,
+            reclaim_workers: 1,
+        }),
+        fill_control: crate::FillControlOptions::Disabled,
+        stats: StatsOptions {
+            activity_counters: true,
+            ..Default::default()
+        },
+        ..RuntimeOptions::default()
+    };
+    let mut session =
+        CacheSession::for_test_with_options(directory.paths.clone(), data, 1024, options.clone())
+            .unwrap();
+    let runtime = session.runtime().unwrap().clone();
+
+    let key_for_shard = |target_shard: usize, prefix: &str, start: u32| -> String {
+        for n in start.. {
+            let candidate = format!("{prefix}-{n}");
+            if runtime
+                .regions()
+                .append_shard(hash_key(data.hash_seed, candidate.as_bytes()))
+                == target_shard
+            {
+                return candidate;
+            }
+        }
+        unreachable!()
+    };
+
+    // Phase 1: insert `hot-small` and `hot-64k` into shard 0's first Region,
+    // `drain()` to publish them to `RegionIndex`, and heat both keys immediately.
+    // Then fill shard 0 until the first `WouldBlock` triggers rotation 1
+    // (`free_regions: 3 -> 2 == ahead_watermark`) and stop immediately without
+    // retrying into the newly swapped active buffer (so a slow `pwrite` can
+    // never cause a 2nd rotation during Phase 1).
+    let hot_small_key = key_for_shard(0, "hot-sm", 0);
+    let hot_large_key = key_for_shard(0, "hot-64k", 0);
+    let hot_small_val = vec![0x11_u8; 1024];
+    let hot_large_val = vec![0x22_u8; 64 * 1024];
+    let cold_small_val = vec![0x33_u8; 1024];
+    let cold_large_val = vec![0x44_u8; 64 * 1024];
+
+    eventually_admitted(|| runtime.put_l2(hot_small_key.as_bytes(), &hot_small_val));
+    eventually_admitted(|| runtime.put_l2(hot_large_key.as_bytes(), &hot_large_val));
+    runtime.drain().unwrap();
+    for _ in 0..3 {
+        assert_eq!(
+            runtime
+                .get(hot_small_key.as_bytes())
+                .unwrap()
+                .unwrap()
+                .value(),
+            hot_small_val.as_slice()
+        );
+        assert_eq!(
+            runtime
+                .get(hot_large_key.as_bytes())
+                .unwrap()
+                .unwrap()
+                .value(),
+            hot_large_val.as_slice()
+        );
+    }
+
+    let fill_shard_until_rotation = |target_shard: usize,
+                                     sm_prefix: &str,
+                                     lg_prefix: &str,
+                                     target_rotations: u64| {
+        let mut seq = 0_u32;
+        'fill: while runtime.snapshot().region_rotations < target_rotations {
+            let sk = key_for_shard(target_shard, sm_prefix, seq);
+            seq += 1;
+            let lk = key_for_shard(target_shard, lg_prefix, seq);
+            seq += 1;
+            for (key, val) in [
+                (sk.as_bytes(), cold_small_val.as_slice()),
+                (lk.as_bytes(), cold_large_val.as_slice()),
+            ] {
+                loop {
+                    let rotation_started = || {
+                        runtime.snapshot().region_rotations >= target_rotations
+                            || runtime.regions().rotation_requested(target_shard).unwrap()
+                            || u64::from(
+                                runtime
+                                    .detailed_snapshot()
+                                    .unwrap()
+                                    .region
+                                    .free_region_count,
+                            ) <= 3 - target_rotations
+                    };
+                    if rotation_started() {
+                        let rot_deadline = std::time::Instant::now() + Duration::from_secs(5);
+                        while runtime.snapshot().region_rotations < target_rotations
+                            && std::time::Instant::now() < rot_deadline
+                        {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        assert!(
+                            runtime.snapshot().region_rotations >= target_rotations,
+                            "shard {target_shard} rotation {target_rotations} did not complete"
+                        );
+                        break 'fill;
+                    }
+                    match runtime.put_l2(key, val) {
+                        Ok(_) => break,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            if rotation_started() {
+                                let rot_deadline =
+                                    std::time::Instant::now() + Duration::from_secs(5);
+                                while runtime.snapshot().region_rotations < target_rotations
+                                    && std::time::Instant::now() < rot_deadline
+                                {
+                                    thread::sleep(Duration::from_millis(2));
+                                }
+                                assert!(
+                                    runtime.snapshot().region_rotations >= target_rotations,
+                                    "shard {target_shard} rotation {target_rotations} did not complete"
+                                );
+                                break 'fill;
+                            }
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(error) => {
+                            panic!("unexpected shard {target_shard} put_l2 error: {error}")
+                        }
+                    }
+                }
+            }
+            assert!(
+                seq < 200,
+                "failed to trigger shard {target_shard} rotation {target_rotations}"
+            );
+        }
+    };
+
+    fill_shard_until_rotation(0, "cold-s0-sm", "cold-s0-64k", 1);
+    runtime.drain().unwrap();
+    assert_eq!(runtime.snapshot().region_rotations, 1);
+    assert_eq!(runtime.snapshot().reclaim.regions, 0);
+
+    // Phase 2: fill shard 1's Active Region until the first `WouldBlock`
+    // (`NeedsRotation`) triggers the 2nd rotation, then stop immediately without
+    // retrying or calling `drain()`. That leaves both `append_gates[0]` and the
+    // global `RegionManager` mutex idle when ahead reclaim reinserts `hot-small`
+    // and `hot-64k` onto shard 0.
+    fill_shard_until_rotation(1, "cold-s1-sm", "cold-s1-64k", 2);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while runtime.snapshot().reclaim.regions == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "mixed small/64k Region reclaim did not complete (snap={:?})",
+            runtime.snapshot().reclaim
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    runtime.drain().unwrap();
+
+    let snap = runtime.snapshot();
+    assert!(snap.reclaim.regions >= 1);
+    assert!(
+        snap.reclaim.reinsert_records >= 2,
+        "expected both hot-small and hot-64k to reinsert, got {:?}",
+        snap.reclaim
+    );
+    assert_eq!(
+        runtime
+            .get(hot_small_key.as_bytes())
+            .unwrap()
+            .unwrap()
+            .value(),
+        hot_small_val.as_slice()
+    );
+    assert_eq!(
+        runtime
+            .get(hot_large_key.as_bytes())
+            .unwrap()
+            .unwrap()
+            .value(),
+        hot_large_val.as_slice()
+    );
+
+    // Reinserted `hot-64k` must remain 4 KiB page-aligned and read in 17 pages.
+    let hash_hot_64k = hash_key(data.hash_seed, hot_large_key.as_bytes());
+    let candidate = runtime.regions().begin_point_read(hash_hot_64k).unwrap();
+    assert_eq!(candidate.entry.location.offset() % 4096, 0);
+    let desc = describe_read(data.geometry, hash_hot_64k, candidate, true).unwrap();
+    assert_eq!(desc.read_len, 17 * 4096);
+    assert_eq!(desc.record_range.start, 0);
+
+    session.close_warm().unwrap();
+    let mut reopened =
+        CacheSession::for_test_with_options(directory.paths.clone(), data, 1024, options).unwrap();
+    assert_eq!(reopened.startup(), StartupMode::Warm);
+    assert_eq!(
+        reopened
+            .get_value(hot_small_key.as_bytes())
+            .unwrap()
+            .unwrap()
+            .value(),
+        hot_small_val.as_slice()
+    );
+    assert_eq!(
+        reopened
+            .get_value(hot_large_key.as_bytes())
+            .unwrap()
+            .unwrap()
+            .value(),
+        hot_large_val.as_slice()
+    );
+    reopened.close_fast().unwrap();
 }
 
 #[cfg(feature = "test-utils")]
