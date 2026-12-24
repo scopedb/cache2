@@ -21,20 +21,15 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
-use std::sync::OnceLock;
 use std::sync::TryLockError;
 use std::sync::atomic::AtomicU8;
-use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use crate::checksum::crc32c;
 use crate::config::runtime::CachePolicy;
 use crate::hashing::route_hash;
 use crate::io::background::BackgroundIoAttempt;
-#[cfg(test)]
-use crate::io::engine::CACHE_IO_COMPLETION_TIMEOUT;
 use crate::io::engine::IoBuffer;
 use crate::io::engine::IoEngine;
 use crate::io::engine::ReadSlot;
@@ -61,7 +56,6 @@ use crate::region::manager::RegionMutationError;
 use crate::region::manager::RegionReclaimReceipt;
 use crate::region::manager::RegionWriteSpan;
 use crate::region::manager::ReinsertBudget;
-use crate::region::persistence::JournalCoordinator;
 use crate::region::reader::PendingRead;
 use crate::region::reader::ReadCandidate;
 use crate::region::reader::ReadCompletion;
@@ -104,7 +98,6 @@ pub mod staging;
 
 const REGION_HEALTHY: u8 = 0;
 const REGION_MISS_ONLY: u8 = 1;
-const MAX_CONSECUTIVE_CORRUPT_RECLAIM_REGIONS: u32 = 8;
 /// One-way health fence shared by the live, frozen, and prepared-clean owners.
 /// Once a lazy index fault rejects the recovery image, no later phase may
 /// publish CLEAN from the partially trusted authority.
@@ -234,8 +227,6 @@ pub struct RegionStore {
     manager: RegionManagerLock,
     append_gates: Box<[Mutex<()>]>,
     region_generations: Box<[AtomicU64]>,
-    consecutive_corrupt_regions: AtomicU32,
-    journal: OnceLock<Arc<JournalCoordinator>>,
     health: RegionHealthLatch,
 }
 
@@ -248,7 +239,6 @@ pub struct RegionReclaimStats {
     pub reinsert_bytes: u64,
     pub reinsert_skipped: u64,
     pub reinsert_budget_skipped: u64,
-    pub corrupt_region: bool,
 }
 
 pub struct RegionReinsertRecord<'a> {
@@ -316,11 +306,6 @@ impl RegionStore {
         self.append_gates[shard_id].lock().unwrap()
     }
 
-    #[cfg(test)]
-    pub fn journal_for_test(&self) -> Option<&Arc<JournalCoordinator>> {
-        self.journal.get()
-    }
-
     /// Consume the index and Region metadata into one live store.
     pub fn from_recovery(
         index: PartitionedIndexStorage,
@@ -380,56 +365,8 @@ impl RegionStore {
             manager: RegionManagerLock::new(manager, health.clone()),
             append_gates: append_gates.into_boxed_slice(),
             region_generations: region_generations.into_boxed_slice(),
-            consecutive_corrupt_regions: AtomicU32::new(0),
-            journal: OnceLock::new(),
             health,
         })
-    }
-
-    pub fn attach_journal(&self, journal: Arc<JournalCoordinator>) {
-        let _ = self.journal.set(journal);
-    }
-
-    pub fn set_durable_seqno_high_water(&self, high_water: u64) -> io::Result<()> {
-        self.manager
-            .lock()?
-            .set_durable_seqno_high_water(high_water);
-        Ok(())
-    }
-
-    pub fn active_and_reclaiming_regions(&self) -> io::Result<(Vec<u32>, Vec<u32>)> {
-        Ok(self.manager.lock()?.active_and_reclaiming_regions())
-    }
-
-    pub fn snapshot_active_seqno_and_advance_epoch(
-        &self,
-        next_epoch: u64,
-    ) -> io::Result<(Vec<u32>, Vec<u32>, u64)> {
-        let mut manager = self.manager.lock()?;
-        manager.set_journal_epoch(next_epoch);
-        let (active, reclaiming) = manager.active_and_reclaiming_regions();
-        let next_seqno = manager.current_next_seqno();
-        Ok((active, reclaiming, next_seqno))
-    }
-
-    pub fn stop_background_warmer(&self) {
-        self.index.storage().stop_background_warmer();
-    }
-
-    pub fn is_index_rejected(&self) -> bool {
-        self.index.storage().is_image_rejected()
-    }
-
-    pub fn snapshot_fuzzy_metadata(
-        &self,
-        partitions: Box<[PartitionMetadataRecord]>,
-    ) -> io::Result<(RegionMetadata, Vec<u32>, Vec<u32>)> {
-        let manager = self.manager.lock()?;
-        let metadata = manager
-            .snapshot_fuzzy_metadata(partitions)
-            .map_err(region_metadata_io_error)?;
-        let (active, reclaiming) = manager.active_and_reclaiming_regions();
-        Ok((metadata, active, reclaiming))
     }
 
     /// Freeze the quiescent index and Region metadata for a recovery image.
@@ -456,12 +393,6 @@ impl RegionStore {
 
     pub fn release_index_backing(&self) {
         self.index.storage().release_backing();
-    }
-
-    pub fn start_background_warmer(&self, max_bytes_per_second: u64) -> io::Result<()> {
-        self.index
-            .storage()
-            .start_background_warmer(max_bytes_per_second)
     }
 
     pub const fn shard_count(&self) -> usize {
@@ -507,36 +438,10 @@ impl RegionStore {
     }
 
     pub fn begin_reclaim(&self) -> io::Result<Option<RegionReclaimReceipt>> {
-        loop {
-            let candidate = {
-                let manager = self.manager.lock()?;
-                manager.peek_reclaim_victim()
-            };
-            let Some(region_id) = candidate else {
-                return Ok(None);
-            };
-            let fenced_epoch = if let Some(journal) = self.journal.get() {
-                match journal.fence_begin_reclaim(region_id) {
-                    Ok(epoch) => Some(epoch),
-                    Err(error) => {
-                        self.health
-                            .enter_miss_only_with_error("journal_begin_reclaim_failed", &error);
-                        return Err(error);
-                    }
-                }
-            } else {
-                None
-            };
-            let mut manager = self.manager.lock()?;
-            if fenced_epoch.is_some_and(|epoch| manager.journal_epoch() != epoch)
-                || manager.peek_reclaim_victim() != Some(region_id)
-            {
-                continue;
-            }
-            return manager
-                .begin_reclaim()
-                .map_err(|error| region_mutation_context("reclaim begin", error));
-        }
+        self.manager
+            .lock()?
+            .begin_reclaim()
+            .map_err(|error| region_mutation_context("reclaim begin", error))
     }
 
     pub fn reclaim_needed(&self) -> io::Result<bool> {
@@ -588,54 +493,60 @@ impl RegionStore {
         let raw_budget = (receipt.used_offset / divisor).saturating_sub(DIRECT_IO_ALIGNMENT as u64);
         let mut reinsert_budget = raw_budget - raw_budget % alignment;
         while offset < bytes.len() {
-            let Some(header_end) = offset.checked_add(RECORD_HEADER_SIZE) else {
-                log_corrupt_reclaim_region(receipt, offset, "header_offset_overflow", &stats);
-                stats.corrupt_region = true;
-                break;
-            };
-            let Some(header) = bytes.get(offset..header_end).and_then(RecordHeader::decode) else {
-                log_corrupt_reclaim_region(receipt, offset, "invalid_record_header", &stats);
-                stats.corrupt_region = true;
-                break;
-            };
-            let Ok(record_len) = usize::try_from(header.record_len) else {
-                log_corrupt_reclaim_region(receipt, offset, "record_len_overflow", &stats);
-                stats.corrupt_region = true;
-                break;
-            };
-            let Some(record_end) = offset
+            let header_end = offset.checked_add(RECORD_HEADER_SIZE).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "reclaim header offset overflow")
+            })?;
+            let header = bytes
+                .get(offset..header_end)
+                .and_then(RecordHeader::decode)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "reclaim found an invalid record header",
+                    )
+                })?;
+            let record_len = usize::try_from(header.record_len).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "reclaim record length is too large",
+                )
+            })?;
+            let record_end = offset
                 .checked_add(record_len)
                 .filter(|end| *end <= bytes.len())
-            else {
-                log_corrupt_reclaim_region(receipt, offset, "record_exceeds_sealed_prefix", &stats);
-                stats.corrupt_region = true;
-                break;
-            };
-            let Some(payload_end) = header_end
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "reclaim record crosses the sealed prefix",
+                    )
+                })?;
+            let payload_end = header_end
                 .checked_add(usize::from(header.key_len))
                 .and_then(|end| end.checked_add(header.value_len as usize))
                 .filter(|end| *end <= record_end)
-            else {
-                log_corrupt_reclaim_region(receipt, offset, "payload_out_of_bounds", &stats);
-                stats.corrupt_region = true;
-                break;
-            };
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "reclaim record payload is out of bounds",
+                    )
+                })?;
             if header.region_generation != receipt.created_seqno {
-                log_corrupt_reclaim_region(receipt, offset, "region_generation_mismatch", &stats);
-                stats.corrupt_region = true;
-                break;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "reclaim record belongs to another Region generation",
+                ));
             }
-            let Ok(location) = u32::try_from(offset)
-                .ok()
-                .and_then(|record_offset| {
-                    PackedLocation::new(receipt.region_id, record_offset, header.record_len).ok()
-                })
-                .ok_or(())
-            else {
-                log_corrupt_reclaim_region(receipt, offset, "invalid_record_location", &stats);
-                stats.corrupt_region = true;
-                break;
-            };
+            let location = PackedLocation::new(
+                receipt.region_id,
+                u32::try_from(offset).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "reclaim record offset is too large",
+                    )
+                })?,
+                header.record_len,
+            )
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
             let action = self
                 .index
                 .prepare_reclaim(header.key_hash, location)
@@ -649,17 +560,13 @@ impl RegionStore {
                     let key_end = header_end + usize::from(header.key_len);
                     let key = &bytes[header_end..key_end];
                     let value = &bytes[key_end..payload_end];
-                    let Some(rewrite_bytes) = RecordHeader::aligned_len(key.len(), value.len())
-                    else {
-                        log_corrupt_reclaim_region(
-                            receipt,
-                            offset,
-                            "replacement_record_len_overflow",
-                            &stats,
-                        );
-                        stats.corrupt_region = true;
-                        break;
-                    };
+                    let rewrite_bytes = RecordHeader::aligned_len(key.len(), value.len())
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "reclaim replacement record is too large",
+                            )
+                        })?;
                     let within_budget = u64::from(rewrite_bytes) <= reinsert_budget;
                     // Once the sink stops, in-budget records will only be removed.
                     // Over-budget records still need validation because the
@@ -704,35 +611,13 @@ impl RegionStore {
             stats.records_scanned = stats.records_scanned.saturating_add(1);
             offset = record_end;
         }
-        if !stats.corrupt_region && stats.records_scanned != receipt.physical_record_count {
-            log_corrupt_reclaim_region(receipt, offset, "record_count_mismatch", &stats);
-            stats.corrupt_region = true;
+        if stats.records_scanned != receipt.physical_record_count {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "reclaim record count does not match Region metadata",
+            ));
         }
         Ok(stats)
-    }
-
-    /// Updates consecutive corrupt-Region tracking after one reclaimed Region
-    /// has been safely returned to `Free`. Escalates to `MissOnly` only after
-    /// sustained consecutive corruption.
-    pub fn record_reclaim_health(&self, corrupt_region: bool) {
-        if !corrupt_region {
-            if self.consecutive_corrupt_regions.load(Ordering::Acquire) != 0 {
-                self.consecutive_corrupt_regions.store(0, Ordering::Release);
-            }
-            return;
-        }
-        let consecutive = self
-            .consecutive_corrupt_regions
-            .fetch_add(1, Ordering::AcqRel)
-            + 1;
-        if consecutive >= MAX_CONSECUTIVE_CORRUPT_RECLAIM_REGIONS {
-            let error = io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("reclaim encountered {consecutive} consecutive corrupt Regions"),
-            );
-            self.health
-                .enter_miss_only_with_error("reclaim_consecutive_corrupt_regions", &error);
-        }
     }
 
     /// Releases one fully scanned source only after every accepted replacement
@@ -883,8 +768,7 @@ impl RegionStore {
         desc: ReadDesc,
         key: &[u8],
     ) -> io::Result<Option<RegionValue>> {
-        let pending =
-            self.submit_value_read(engine, slot, buffer, desc, CACHE_IO_COMPLETION_TIMEOUT)?;
+        let pending = self.submit_value_read(engine, slot, buffer, desc)?;
         let completion = pending.wait(engine);
         self.finish_value_read(completion, key)
     }
@@ -895,9 +779,8 @@ impl RegionStore {
         slot: ReadSlot,
         buffer: BufferLease,
         desc: ReadDesc,
-        timeout: Duration,
     ) -> io::Result<PendingRead> {
-        match submit_read(engine, slot, desc, buffer, timeout) {
+        match submit_read(engine, slot, desc, buffer) {
             Ok(pending) => Ok(pending),
             Err(error) => {
                 if !is_read_pressure(&error) {
@@ -915,8 +798,6 @@ impl RegionStore {
         key: &[u8],
     ) -> io::Result<Option<RegionValue>> {
         let hash = completion.desc.hash;
-        let indexed_location = completion.desc.entry.location;
-        let expected_generation = completion.desc.region_generation;
         let buffer = match completion.result {
             Ok(buffer) => buffer,
             Err(error) => {
@@ -943,35 +824,27 @@ impl RegionStore {
             .get(..RECORD_HEADER_SIZE)
             .and_then(RecordHeader::decode)
         else {
-            self.try_heal_corrupt_index_slot(hash, indexed_location, expected_generation);
             return Ok(None);
         };
-        if header.region_generation != expected_generation {
-            self.try_heal_corrupt_index_slot(hash, indexed_location, expected_generation);
+        if header.region_generation != completion.desc.region_generation || header.key_hash != hash
+        {
             return Ok(None);
         }
-        // A key hash mismatch may be a benign 14-bit index fingerprint
-        // collision against another valid key; do not evict that slot.
-        if header.key_hash != hash {
-            return Ok(None);
-        }
+        let indexed_location = completion.desc.entry.location;
         let Ok(exact_location) = PackedLocation::new(
             indexed_location.region_id(),
             indexed_location.offset(),
             header.record_len,
         ) else {
-            self.try_heal_corrupt_index_slot(hash, indexed_location, expected_generation);
             return Ok(None);
         };
         if !indexed_location.index_equivalent(exact_location) {
-            self.try_heal_corrupt_index_slot(hash, indexed_location, expected_generation);
             return Ok(None);
         }
         let Some(record) = usize::try_from(header.record_len)
             .ok()
             .and_then(|record_len| record.get(..record_len))
         else {
-            self.try_heal_corrupt_index_slot(hash, indexed_location, expected_generation);
             return Ok(None);
         };
         let key_len = usize::from(header.key_len);
@@ -981,7 +854,6 @@ impl RegionStore {
             .and_then(|end| end.checked_add(value_len))
             .filter(|end| *end <= record.len())
         else {
-            self.try_heal_corrupt_index_slot(hash, indexed_location, expected_generation);
             return Ok(None);
         };
         let encoded_key = &record[RECORD_HEADER_SIZE..RECORD_HEADER_SIZE + key_len];
@@ -989,7 +861,6 @@ impl RegionStore {
             return Ok(None);
         }
         if crc32c(&[&record[RECORD_HEADER_SIZE..payload_end]]) != header.payload_crc {
-            self.try_heal_corrupt_index_slot(hash, indexed_location, expected_generation);
             return Ok(None);
         }
         let value_start = completion.desc.record_range.start + RECORD_HEADER_SIZE + key_len;
@@ -1002,22 +873,6 @@ impl RegionStore {
             value_range: value_start..value_end,
             seqno: header.seqno,
         }))
-    }
-
-    fn try_heal_corrupt_index_slot(
-        &self,
-        hash: u64,
-        location: PackedLocation,
-        expected_generation: u64,
-    ) {
-        let same_generation = self
-            .region_generations
-            .get(location.region_id() as usize)
-            .is_some_and(|generation| generation.load(Ordering::Acquire) == expected_generation);
-        if !same_generation {
-            return;
-        }
-        let _ = self.index.try_remove_if_match(hash, location);
     }
 
     /// Preflights, reserves, and encodes one value directly into a shard's
@@ -1099,64 +954,45 @@ impl RegionStore {
                 return Err(staging_io_error(error));
             }
         };
-        let receipt = loop {
-            let need_lease = {
-                let Some(mut manager) = self.manager.try_lock()? else {
-                    return Ok(RegionStageValue::Contended);
-                };
-                if needs_seal {
-                    let needs_rotation = manager
-                        .request_rotation_for_append(shard_id, record_bytes)
-                        .map_err(|error| {
-                            self.health.enter_miss_only();
-                            region_mutation_io_error(error)
-                        })?;
-                    return Ok(if needs_rotation {
-                        RegionStageValue::NeedsRotation
-                    } else {
-                        RegionStageValue::NeedsFlush
-                    });
-                }
-                match manager.reserve_append(shard_id, record_bytes) {
-                    Ok(receipt) => {
-                        if let Err(error) = manager.stage_reservation(receipt) {
-                            self.health.enter_miss_only();
-                            staging.close();
-                            return Err(region_mutation_io_error(error));
-                        }
-                        break receipt;
-                    }
-                    Err(RegionMutationError::SeqnoLeaseRequired) => manager.current_next_seqno(),
-                    Err(RegionMutationError::WouldBlock) => {
-                        return Ok(RegionStageValue::NeedsFlush);
-                    }
-                    Err(RegionMutationError::FlushBeforeRotation)
-                    | Err(RegionMutationError::RegionFull) => {
-                        return Ok(RegionStageValue::NeedsRotation);
-                    }
-                    Err(error) => {
+        let receipt = {
+            let Some(mut manager) = self.manager.try_lock()? else {
+                return Ok(RegionStageValue::Contended);
+            };
+            if needs_seal {
+                let needs_rotation = manager
+                    .request_rotation_for_append(shard_id, record_bytes)
+                    .map_err(|error| {
                         self.health.enter_miss_only();
-                        return Err(region_mutation_io_error(error));
-                    }
+                        region_mutation_io_error(error)
+                    })?;
+                return Ok(if needs_rotation {
+                    RegionStageValue::NeedsRotation
+                } else {
+                    RegionStageValue::NeedsFlush
+                });
+            }
+            let receipt = match manager.reserve_append(shard_id, record_bytes) {
+                Ok(receipt) => receipt,
+                Err(RegionMutationError::WouldBlock) => {
+                    return Ok(RegionStageValue::NeedsFlush);
                 }
-            };
-            let Some(journal) = self.journal.get() else {
-                self.health.enter_miss_only();
-                return Err(region_mutation_io_error(
-                    RegionMutationError::SeqnoLeaseRequired,
-                ));
-            };
-            let new_hw = match journal.extend_seqno_lease(need_lease) {
-                Ok(new_hw) => new_hw,
+                Err(RegionMutationError::FlushBeforeRotation) => {
+                    return Ok(RegionStageValue::NeedsRotation);
+                }
+                Err(RegionMutationError::RegionFull) => {
+                    return Ok(RegionStageValue::NeedsRotation);
+                }
                 Err(error) => {
-                    self.health
-                        .enter_miss_only_with_error("journal_seqno_lease_failed", &error);
-                    return Err(error);
+                    self.health.enter_miss_only();
+                    return Err(region_mutation_io_error(error));
                 }
             };
-            self.manager
-                .lock()?
-                .advance_durable_seqno_high_water(new_hw);
+            if let Err(error) = manager.stage_reservation(receipt) {
+                self.health.enter_miss_only();
+                staging.close();
+                return Err(region_mutation_io_error(error));
+            }
+            receipt
         };
 
         let staged = staging.encode_reserved(receipt, |destination| {
@@ -1213,37 +1049,17 @@ impl RegionStore {
     /// with a single non-waiting bounded index probe. No Region bytes are
     /// reserved or written for a deletion.
     pub fn try_delete_value(&self, hash: u64) -> io::Result<Option<u64>> {
-        let seqno = loop {
-            let need_lease = {
-                let Some(mut manager) = self.manager.try_lock()? else {
-                    return Ok(None);
-                };
-                match manager.allocate_seqno() {
-                    Ok(seqno) => break seqno,
-                    Err(RegionMutationError::SeqnoLeaseRequired) => manager.current_next_seqno(),
-                    Err(error) => {
-                        self.health.enter_miss_only();
-                        return Err(region_mutation_io_error(error));
-                    }
-                }
+        let seqno = {
+            let Some(mut manager) = self.manager.try_lock()? else {
+                return Ok(None);
             };
-            let Some(journal) = self.journal.get() else {
-                self.health.enter_miss_only();
-                return Err(region_mutation_io_error(
-                    RegionMutationError::SeqnoLeaseRequired,
-                ));
-            };
-            let new_hw = match journal.extend_seqno_lease(need_lease) {
-                Ok(new_hw) => new_hw,
+            match manager.allocate_seqno() {
+                Ok(seqno) => seqno,
                 Err(error) => {
-                    self.health
-                        .enter_miss_only_with_error("journal_seqno_lease_failed", &error);
-                    return Err(error);
+                    self.health.enter_miss_only();
+                    return Err(region_mutation_io_error(error));
                 }
-            };
-            self.manager
-                .lock()?
-                .advance_durable_seqno_high_water(new_hw);
+            }
         };
         match self.index.try_delete(hash) {
             Ok(_) => Ok(Some(seqno)),
@@ -1403,78 +1219,33 @@ impl RegionStore {
     /// record identity and may observe either valid generation.
     pub fn rotate_shard(&self, shard_id: usize) -> io::Result<RegionRotation> {
         let _shard_mutation = self.lock_shard_mutation(shard_id)?;
-        loop {
-            let candidate = {
-                let manager = self.manager.lock()?;
-                if !manager
-                    .rotation_requested(shard_id)
-                    .map_err(|error| region_mutation_context("rotation selection", error))?
-                {
-                    return Ok(RegionRotation::Idle);
-                }
-                match manager
-                    .peek_rotation_victim(shard_id)
-                    .map_err(|error| region_mutation_context("rotation selection", error))?
-                {
-                    Some(victim) => victim,
-                    None => return Ok(RegionRotation::Pending),
-                }
-            };
-            let fenced = if let Some(journal) = self.journal.get() {
-                match journal.fence_activate(candidate.0, candidate.1) {
-                    Ok(fenced) => Some(fenced),
-                    Err(error) => {
-                        self.health
-                            .enter_miss_only_with_error("journal_activate_failed", &error);
-                        return Err(error);
-                    }
-                }
-            } else {
-                None
-            };
-            let mut manager = self.manager.lock()?;
-            if let Some((fenced_epoch, durable_hw)) = fenced {
-                if manager.journal_epoch() != fenced_epoch {
-                    continue;
-                }
-                if durable_hw < u64::MAX - 1 {
-                    manager.advance_durable_seqno_high_water(durable_hw);
-                }
-            }
-            if !manager
-                .rotation_requested(shard_id)
-                .map_err(|error| region_mutation_context("rotation selection", error))?
-            {
-                return Ok(RegionRotation::Idle);
-            }
-            let current_victim = manager
-                .peek_rotation_victim(shard_id)
-                .map_err(|error| region_mutation_context("rotation selection", error))?;
-            if current_victim.map(|(id, _)| id) != Some(candidate.0) {
-                continue;
-            }
-            let receipt = match manager.rotate_shard(shard_id) {
-                Ok(receipt) => receipt,
-                Err(RegionMutationError::WouldBlock) => return Ok(RegionRotation::Pending),
-                Err(RegionMutationError::SeqnoLeaseRequired) => continue,
-                Err(error) => {
-                    self.health.enter_miss_only();
-                    return Err(region_mutation_context("rotation", error));
-                }
-            };
-            let Some(generation) = self
-                .region_generations
-                .get(receipt.activated_region_id as usize)
-            else {
-                self.health.enter_miss_only();
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "rotation activated an untracked Region",
-                ));
-            };
-            generation.store(receipt.activated_created_seqno, Ordering::Release);
-            return Ok(RegionRotation::Rotated);
+        let mut manager = self.manager.lock()?;
+        if !manager
+            .rotation_requested(shard_id)
+            .map_err(|error| region_mutation_context("rotation selection", error))?
+        {
+            return Ok(RegionRotation::Idle);
         }
+        let receipt = match manager.rotate_shard(shard_id) {
+            Ok(receipt) => receipt,
+            Err(RegionMutationError::WouldBlock) => return Ok(RegionRotation::Pending),
+            Err(error) => {
+                self.health.enter_miss_only();
+                return Err(region_mutation_context("rotation", error));
+            }
+        };
+        let Some(generation) = self
+            .region_generations
+            .get(receipt.activated_region_id as usize)
+        else {
+            self.health.enter_miss_only();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "rotation activated an untracked Region",
+            ));
+        };
+        generation.store(receipt.activated_created_seqno, Ordering::Release);
+        Ok(RegionRotation::Rotated)
     }
 
     /// Publishes a completed batch without entering global Region authority.
@@ -1524,38 +1295,10 @@ pub fn is_read_pressure(error: &io::Error) -> bool {
         )
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RegionFixedMemoryBreakdown {
-    pub index_image_bytes: usize,
-    pub index_page_state_bytes: usize,
-    pub slot_heat_bytes: usize,
-    pub region_tracking_bytes: usize,
-    pub recovery_scratch_bytes: usize,
-}
-
-impl RegionFixedMemoryBreakdown {
-    pub fn total(self) -> Option<usize> {
-        self.index_image_bytes
-            .checked_add(self.index_page_state_bytes)?
-            .checked_add(self.slot_heat_bytes)?
-            .checked_add(self.region_tracking_bytes)?
-            .checked_add(self.recovery_scratch_bytes)
-    }
-
-    pub fn metadata_and_scratch_bytes(self) -> Option<usize> {
-        self.index_page_state_bytes
-            .checked_add(self.region_tracking_bytes)?
-            .checked_add(self.recovery_scratch_bytes)
-    }
-}
-
-pub fn runtime_fixed_memory_breakdown(
-    index_slots: usize,
-    region_count: u32,
-) -> io::Result<RegionFixedMemoryBreakdown> {
+pub fn runtime_fixed_memory_bytes(index_slots: usize, region_count: u32) -> io::Result<usize> {
     let slots = u64::try_from(index_slots)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "index capacity is too large"))?;
-    let index_image_bytes = recovery_image_index_len(slots)
+    let index_bytes = recovery_image_index_len(slots)
         .and_then(|bytes| usize::try_from(bytes).ok())
         .ok_or_else(|| {
             io::Error::new(
@@ -1563,7 +1306,7 @@ pub fn runtime_fixed_memory_breakdown(
                 "index memory does not fit the platform",
             )
         })?;
-    let index_page_state_bytes = (index_image_bytes / INDEX_IMAGE_PAGE_SIZE)
+    let index_page_state_bytes = (index_bytes / INDEX_IMAGE_PAGE_SIZE)
         .checked_mul(size_of::<AtomicU8>())
         .ok_or_else(|| {
             io::Error::new(
@@ -1576,74 +1319,38 @@ pub fn runtime_fixed_memory_breakdown(
     // Manager, read-directory, shard gates, and FIFO nodes are all fixed by
     // Region count. Charge a conservative constant per Region instead of
     // exposing allocator-specific layout as a tuning surface.
-    let region_tracking_bytes = region_count_usize
+    let region_bytes = region_count_usize
         .checked_mul(256)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "memory size overflow"))?;
-    let partition_ranges =
-        canonical_index_partition_ranges(index_slots).map_err(index_storage_io_error)?;
-    let partition_count = u32::try_from(partition_ranges.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many index partitions"))?;
-    let max_partition_bytes = partition_ranges
-        .iter()
-        .map(|range| range.page_count)
-        .max()
-        .unwrap_or(0)
-        .checked_mul(INDEX_IMAGE_PAGE_SIZE)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "recovery memory overflow"))?;
+    let partition_count = u32::try_from(
+        canonical_index_partition_ranges(index_slots)
+            .map_err(index_storage_io_error)?
+            .len(),
+    )
+    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many index partitions"))?;
     let metadata_bytes = region_metadata_encoded_len(region_count, partition_count)
         .and_then(|bytes| usize::try_from(bytes).ok())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "metadata size overflow"))?;
-    // Warm close and concurrent background warmer/checkpoint paths may hold an
-    // encoded metadata image, its cloned record tables, a 1 MiB batch buffer,
-    // and one whole-partition atomic copy buffer (at least 1 MiB) at once.
-    let scratch_buffers = WARM_IMAGE_WRITE_BATCH_BYTES
-        .checked_add(max_partition_bytes.max(WARM_IMAGE_WRITE_BATCH_BYTES))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "recovery memory overflow"))?;
-    let recovery_scratch_bytes = metadata_bytes
+    // Warm close may hold an encoded metadata image, its cloned record tables,
+    // and the fixed sequential write batch at once. Two encoded lengths are a
+    // conservative bound for the first two components. The same reservation
+    // also covers owned metadata decoding during warm open.
+    let recovery_scratch = metadata_bytes
         .checked_mul(2)
-        .and_then(|bytes| bytes.checked_add(scratch_buffers))
+        .and_then(|bytes| bytes.checked_add(WARM_IMAGE_WRITE_BATCH_BYTES))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "recovery memory overflow"))?;
-    let slot_heat_bytes = heat_memory_bytes(index_slots).ok_or_else(|| {
+    let heat_bytes = heat_memory_bytes(index_slots).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "index heat memory does not fit the platform",
         )
     })?;
-    let breakdown = RegionFixedMemoryBreakdown {
-        index_image_bytes,
-        index_page_state_bytes,
-        slot_heat_bytes,
-        region_tracking_bytes,
-        recovery_scratch_bytes,
-    };
-    breakdown
-        .total()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "memory size overflow"))?;
-    Ok(breakdown)
-}
-
-pub fn runtime_fixed_memory_bytes(index_slots: usize, region_count: u32) -> io::Result<usize> {
-    runtime_fixed_memory_breakdown(index_slots, region_count)?
-        .total()
+    index_bytes
+        .checked_add(index_page_state_bytes)
+        .and_then(|bytes| bytes.checked_add(heat_bytes))
+        .and_then(|bytes| bytes.checked_add(region_bytes))
+        .and_then(|bytes| bytes.checked_add(recovery_scratch))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "memory size overflow"))
-}
-
-fn log_corrupt_reclaim_region(
-    receipt: RegionReclaimReceipt,
-    offset: usize,
-    reason: &'static str,
-    stats: &RegionReclaimStats,
-) {
-    log::warn!(
-        target: "cache2::reclaim",
-        event = "cache_reclaim_corrupt_region",
-        region_id = receipt.region_id,
-        offset,
-        reason,
-        records_scanned = stats.records_scanned,
-        expected_records = receipt.physical_record_count;
-        "skipping corrupt sealed Region tail during reclaim"
-    );
 }
 
 fn region_metadata_io_error(error: RegionMetadataError) -> io::Error {

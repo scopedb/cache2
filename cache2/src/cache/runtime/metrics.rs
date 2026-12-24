@@ -56,7 +56,6 @@ pub struct RuntimeMetrics {
     reclaim_reinsert_bytes: AtomicU64,
     reclaim_reinsert_skipped: AtomicU64,
     reclaim_reinsert_budget_skipped: AtomicU64,
-    reclaim_corrupt_regions: AtomicU64,
 }
 
 #[derive(Default)]
@@ -71,8 +70,6 @@ pub struct ActivityMetrics {
     pub l2_misses: AtomicU64,
     pub l2_read_memory_misses: AtomicU64,
     pub l2_read_busy_misses: AtomicU64,
-    pub l2_read_timeouts: AtomicU64,
-    pub l2_read_circuit_misses: AtomicU64,
     pub served_bytes: AtomicU64,
     pub l1_promotions: AtomicU64,
 }
@@ -111,7 +108,6 @@ impl RuntimeMetrics {
             reclaim_reinsert_bytes: AtomicU64::new(0),
             reclaim_reinsert_skipped: AtomicU64::new(0),
             reclaim_reinsert_budget_skipped: AtomicU64::new(0),
-            reclaim_corrupt_regions: AtomicU64::new(0),
         })
     }
 
@@ -161,9 +157,6 @@ impl RuntimeMetrics {
             .fetch_add(stats.reinsert_skipped, Ordering::Relaxed);
         self.reclaim_reinsert_budget_skipped
             .fetch_add(stats.reinsert_budget_skipped, Ordering::Relaxed);
-        if stats.corrupt_region {
-            Self::increment(&self.reclaim_corrupt_regions);
-        }
     }
 
     pub fn snapshot(
@@ -192,8 +185,6 @@ impl RuntimeMetrics {
         let mut l2_misses = 0_u64;
         let mut l2_read_memory_misses = 0_u64;
         let mut l2_read_busy_misses = 0_u64;
-        let mut l2_read_timeouts = 0_u64;
-        let mut l2_read_circuit_misses = 0_u64;
         let mut served_bytes = 0_u64;
         let mut l1_promotions = 0_u64;
         for activity in &self.activity {
@@ -209,10 +200,6 @@ impl RuntimeMetrics {
                 .saturating_add(activity.l2_read_memory_misses.load(Ordering::Relaxed));
             l2_read_busy_misses = l2_read_busy_misses
                 .saturating_add(activity.l2_read_busy_misses.load(Ordering::Relaxed));
-            l2_read_timeouts =
-                l2_read_timeouts.saturating_add(activity.l2_read_timeouts.load(Ordering::Relaxed));
-            l2_read_circuit_misses = l2_read_circuit_misses
-                .saturating_add(activity.l2_read_circuit_misses.load(Ordering::Relaxed));
             served_bytes =
                 served_bytes.saturating_add(activity.served_bytes.load(Ordering::Relaxed));
             l1_promotions =
@@ -232,8 +219,6 @@ impl RuntimeMetrics {
             l2_misses,
             l2_read_memory_misses,
             l2_read_busy_misses,
-            l2_read_timeouts,
-            l2_read_circuit_misses,
             l2_read_overloads: self.l2_read_overloads.load(Ordering::Relaxed),
             l2_read_wait_ns: self.l2_read_wait_ns.load(Ordering::Relaxed),
             served_bytes,
@@ -254,7 +239,6 @@ impl RuntimeMetrics {
                 reinsert_budget_skipped: self
                     .reclaim_reinsert_budget_skipped
                     .load(Ordering::Relaxed),
-                corrupt_regions: self.reclaim_corrupt_regions.load(Ordering::Relaxed),
             },
             managed_memory_bytes: memory.current_bytes,
             managed_memory_peak_bytes: memory.peak_bytes,

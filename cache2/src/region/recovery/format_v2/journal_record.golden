@@ -1,7 +1,0 @@
-# Sparse byte fixture. Unspecified bytes are zero.
-length 32
-0000 43524a4c0b
-000f 01
-0014 07
-0018 01
-001c 5b0ca583

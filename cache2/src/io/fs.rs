@@ -24,8 +24,8 @@ use crate::io::file::StorageFile;
 use crate::io::file::replace_file;
 use crate::io::file::sync_parent_dir;
 
-pub trait FileSystem: Send + Sync + 'static {
-    type File: StorageFile + 'static;
+pub trait FileSystem {
+    type File: StorageFile;
 
     fn open(&self, path: &Path, create: bool, mode: IoMode) -> io::Result<Self::File>;
 

@@ -421,52 +421,6 @@ impl FillLimits {
     }
 }
 
-/// Periodic non-blocking background checkpoint and warm-index prefetch settings.
-///
-/// When enabled, the cache periodically writes a fuzzy checkpoint into the
-/// inactive A/B image slot without pausing foreground reads or mutations and
-/// prefetches untouched warm-recovery index pages sequentially in the background.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CheckpointOptions {
-    /// Whether periodic background checkpoints and warm-index prefetching are
-    /// enabled. Defaults to `true`.
-    pub enabled: bool,
-    /// Maximum wall-clock interval between periodic checkpoints. Defaults to
-    /// 300 seconds.
-    pub interval: Duration,
-    /// Number of Region rotations that triggers an early checkpoint. Defaults
-    /// to 1024 Regions (32 GiB at the default 32 MiB Region size).
-    pub rotation_threshold: u64,
-    /// Bandwidth ceiling in bytes per second for background checkpoint image
-    /// writes and warm-index sequential prefetching. Defaults to 256 MiB/s.
-    pub max_bytes_per_second: u64,
-}
-
-impl Default for CheckpointOptions {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            interval: Duration::from_secs(300),
-            rotation_threshold: 1024,
-            max_bytes_per_second: 256 << 20,
-        }
-    }
-}
-
-impl CheckpointOptions {
-    /// Returns options with periodic background checkpoints and warm-index
-    /// prefetching disabled.
-    pub const fn disabled() -> Self {
-        Self {
-            enabled: false,
-            interval: Duration::from_secs(300),
-            rotation_threshold: 1024,
-            max_bytes_per_second: 256 << 20,
-        }
-    }
-}
-
 /// Process-local runtime configuration checked together by [`CacheConfig::new`].
 ///
 /// These options may change across opens. Warm recovery rebinds append shards
@@ -483,13 +437,6 @@ pub struct RuntimeOptions {
     pub io_mode: IoMode,
     /// Admission policy after an L2 candidate has been selected.
     pub read_admission: ReadAdmission,
-    /// Deadline for each admitted foreground L2 read I/O operation.
-    ///
-    /// Defaults to five seconds. Must be positive and representable as an
-    /// absolute deadline. Does not change background write or reclaim
-    /// deadlines. Repeated foreground read timeouts open a circuit breaker that
-    /// fast-misses subsequent L2 reads while the device recovers.
-    pub read_io_timeout: Duration,
     /// Cache work budget. Defaults to [`CachePolicy::LowLatency`].
     ///
     /// [`Self::read_admission`] controls L2 queueing independently.
@@ -553,12 +500,6 @@ pub struct RuntimeOptions {
     /// Defaults disable collection; health and resource gauges remain
     /// available.
     pub stats: StatsOptions,
-    /// Periodic non-blocking background checkpoint and warm-index prefetch
-    /// settings.
-    ///
-    /// Defaults enable checkpoints every 300 seconds or 1024 Region rotations
-    /// at up to 256 MiB/s.
-    pub checkpoint: CheckpointOptions,
 }
 
 impl Default for RuntimeOptions {
@@ -567,7 +508,6 @@ impl Default for RuntimeOptions {
             io_engine: IoEngineOptions::default(),
             io_mode: IoMode::Buffered,
             read_admission: ReadAdmission::Immediate,
-            read_io_timeout: CACHE_IO_COMPLETION_TIMEOUT,
             cache_policy: CachePolicy::LowLatency,
             reclaim_io_timeout: Duration::from_secs(5),
             io_recovery_timeout: None,
@@ -579,7 +519,6 @@ impl Default for RuntimeOptions {
             l1_shards: DEFAULT_L1_SHARDS,
             write_flush_threshold_bytes: MAX_WRITE_FLUSH_THRESHOLD_BYTES,
             stats: StatsOptions::default(),
-            checkpoint: CheckpointOptions::default(),
         }
     }
 }
@@ -731,13 +670,6 @@ impl RuntimeOptions {
         if self.append_shards == 0 || self.append_shards > MAX_APPEND_SHARDS {
             return Err(invalid_config("append shards must be in 1..=256"));
         }
-        if self.read_io_timeout.is_zero()
-            || Instant::now().checked_add(self.read_io_timeout).is_none()
-        {
-            return Err(invalid_config(
-                "read I/O timeout must be positive and fit an absolute deadline",
-            ));
-        }
         if self.reclaim_io_timeout.is_zero()
             || Instant::now()
                 .checked_add(self.reclaim_io_timeout)
@@ -750,7 +682,6 @@ impl RuntimeOptions {
         if let Some(recovery_timeout) = self.io_recovery_timeout
             && self
                 .reclaim_io_timeout
-                .max(self.read_io_timeout)
                 .max(CACHE_IO_COMPLETION_TIMEOUT)
                 .checked_add(recovery_timeout)
                 .and_then(|timeout| Instant::now().checked_add(timeout))
@@ -822,35 +753,10 @@ impl RuntimeOptions {
                 "write flush threshold must be 4 KiB aligned and within 4 KiB..=4 MiB",
             ));
         }
-        if self.checkpoint.enabled {
-            if self.checkpoint.interval.is_zero()
-                || Instant::now()
-                    .checked_add(self.checkpoint.interval)
-                    .is_none()
-            {
-                return Err(invalid_config(
-                    "checkpoint interval must be positive and fit an absolute deadline",
-                ));
-            }
-            if self.checkpoint.rotation_threshold == 0 {
-                return Err(invalid_config(
-                    "checkpoint rotation threshold must be at least 1",
-                ));
-            }
-            if self.checkpoint.max_bytes_per_second == 0 {
-                return Err(invalid_config(
-                    "checkpoint max bytes per second must be non-zero",
-                ));
-            }
-        }
         Ok(())
     }
 
-    pub(crate) fn l1_entry_capacity(
-        &self,
-        geometry: DataGeometry,
-        index_slots: usize,
-    ) -> io::Result<usize> {
+    fn l1_entry_capacity(&self, geometry: DataGeometry, index_slots: usize) -> io::Result<usize> {
         if self.l1_capacity_bytes == 0 {
             return Ok(0);
         }
@@ -905,7 +811,7 @@ impl RuntimeOptions {
     }
 }
 
-pub(crate) fn runtime_topology_memory_bytes(options: &RuntimeOptions) -> Option<usize> {
+fn runtime_topology_memory_bytes(options: &RuntimeOptions) -> Option<usize> {
     let shard_count = options.append_shards as usize;
     // Reserve one stack per physical I/O thread, one possible shutdown reaper
     // per engine, and every append/reclaim worker.
@@ -916,15 +822,13 @@ pub(crate) fn runtime_topology_memory_bytes(options: &RuntimeOptions) -> Option<
         .engine_count()
         .checked_add(write.engine_count())?
         .checked_add(reclaim.engine_count())?;
-    let background_checkpoint_threads = if options.checkpoint.enabled { 2 } else { 0 };
     let stack_count = read
         .worker_threads()
         .checked_add(write.worker_threads())?
         .checked_add(reclaim.worker_threads())?
         .checked_add(engine_count)?
         .checked_add(shard_count)?
-        .checked_add(reclaim.max_in_flight())?
-        .checked_add(background_checkpoint_threads)?;
+        .checked_add(reclaim.max_in_flight())?;
     let stacks = stack_count.checked_mul(CACHE_THREAD_STACK_BYTES)?;
     let read_wait_queue = read_io_wait_capacity(options);
     let queue = write
@@ -996,54 +900,6 @@ mod tests {
     use crate::StorageOptions;
 
     #[test]
-    fn checkpoint_options_validate_and_account_background_stacks() {
-        let storage = StorageOptions::new(1024 * 1024 * 1024).build().unwrap();
-        let enabled = RuntimeOptions::default();
-        assert!(enabled.checkpoint.enabled);
-        assert_eq!(enabled.checkpoint.interval, Duration::from_secs(300));
-        assert_eq!(enabled.checkpoint.rotation_threshold, 1024);
-        assert_eq!(enabled.checkpoint.max_bytes_per_second, 256 << 20);
-
-        let disabled = RuntimeOptions {
-            checkpoint: CheckpointOptions::disabled(),
-            ..RuntimeOptions::default()
-        };
-        assert!(!disabled.checkpoint.enabled);
-        let enabled_cfg = CacheConfig::new(storage.clone(), enabled).unwrap();
-        let disabled_cfg = CacheConfig::new(storage.clone(), disabled).unwrap();
-        assert_eq!(
-            enabled_cfg.minimum_memory_bytes() - disabled_cfg.minimum_memory_bytes(),
-            2 * CACHE_THREAD_STACK_BYTES
-        );
-
-        for bad_checkpoint in [
-            CheckpointOptions {
-                interval: Duration::ZERO,
-                ..CheckpointOptions::default()
-            },
-            CheckpointOptions {
-                rotation_threshold: 0,
-                ..CheckpointOptions::default()
-            },
-            CheckpointOptions {
-                max_bytes_per_second: 0,
-                ..CheckpointOptions::default()
-            },
-        ] {
-            let options = RuntimeOptions {
-                checkpoint: bad_checkpoint,
-                ..RuntimeOptions::default()
-            };
-            assert_eq!(
-                CacheConfig::new(storage.clone(), options)
-                    .unwrap_err()
-                    .kind(),
-                ErrorKind::InvalidInput
-            );
-        }
-    }
-
-    #[test]
     fn fill_control_validates_ceilings_and_accounts_observation_memory() {
         let storage = StorageOptions::new(1024 * 1024 * 1024).build().unwrap();
         let base = CacheConfig::new(storage.clone(), RuntimeOptions::default()).unwrap();
@@ -1107,34 +963,6 @@ mod tests {
             CacheConfig::new(storage, options).unwrap_err().kind(),
             ErrorKind::InvalidInput
         );
-    }
-
-    #[test]
-    fn read_timeout_is_validated_at_config_construction() {
-        let storage = StorageOptions::new(1024 * 1024 * 1024).build().unwrap();
-        assert_eq!(
-            RuntimeOptions::default().read_io_timeout,
-            Duration::from_secs(5)
-        );
-        for timeout in [Duration::ZERO, Duration::MAX] {
-            let error = CacheConfig::new(
-                storage.clone(),
-                RuntimeOptions {
-                    read_io_timeout: timeout,
-                    ..RuntimeOptions::default()
-                },
-            )
-            .unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::InvalidInput);
-        }
-        CacheConfig::new(
-            storage,
-            RuntimeOptions {
-                read_io_timeout: Duration::from_millis(50),
-                ..RuntimeOptions::default()
-            },
-        )
-        .unwrap();
     }
 
     #[test]

@@ -6,7 +6,7 @@ This guide explains the interactions between `StorageLayout` and `RuntimeOptions
 
 For a first integration, start with [Getting started](README.md). For shutdown, recovery, and metric export, see [Operating a cache](OPERATIONS.md).
 
-- [Construct a configuration](#configuration-lifecycle), [use the scale-sizing planner](#scale-sizing-planner), and [measure the workload](#measure-the-workload-envelope-first).
+- [Construct a configuration](#configuration-lifecycle) and [measure the workload](#measure-the-workload-envelope-first).
 - Size [memory](#resource-model), [persistent storage](#persistent-layout), and [runtime concurrency](#runtime-topology).
 - Choose a [starting profile](#goal-oriented-profiles), interpret [diagnostics](#diagnostic-map), and follow the [tuning sequence](#tuning-sequence).
 - Check [hard bounds](#hard-configuration-bounds), [background recovery](#background-io-recovery), and [adaptive fill admission](#adaptive-fill-admission).
@@ -47,26 +47,6 @@ let adjusted = CacheConfig::new(config.storage().clone(), runtime)?;
 | Build storage                | `BuildStorage`  | Invalid or unrepresentable geometry/index, disk-accounting overflow, bounded layout allocation           |
 | Build complete configuration | `BuildConfig`   | Runtime limits, Region/shard compatibility, build/platform support, insufficient managed memory          |
 | Open cache                   | `Open`          | File locks, filesystem/device capabilities, recovery, actual allocation, runtime binding, worker startup |
-
-## Scale-sizing planner
-
-For most deployments, start with `CacheConfig::plan(CachePlanSpec::new(capacity_bytes, workload, media))` instead of hand-tuning every knob from defaults. The planner detects host and Linux cgroup v2/v1 CPU and memory limits via `HostResources::detect()`, explicitly sizes the L2 index from a `WorkloadProfile` (`SmallObjects16KiB`, `Columnar64KiB`, `LargeBlobs256KiB`, or `Custom { avg_entry_bytes }`), selects media-safe I/O defaults from `StorageMedia` (`LocalNvme`, `CloudBlockVolume`, or `BufferedFs`), fits L1 and dynamic read headroom inside the memory budget, and returns both a validated `CacheConfig` and an exact `CacheResourceBreakdown` with a printable sizing table.
-
-```rust
-use cache2::{Cache, CacheConfig, CachePlanSpec, StorageMedia, WorkloadProfile};
-
-let mut spec = CachePlanSpec::new(
-    10 * 1024 * 1024 * 1024 * 1024, // 10 TiB
-    WorkloadProfile::Columnar64KiB,
-    StorageMedia::LocalNvme,
-);
-spec.memory_budget_bytes = Some(32 * 1024 * 1024 * 1024); // optional hard ceiling
-let plan = CacheConfig::plan(spec)?;
-println!("{plan}");
-let cache = Cache::open("cache.data", plan.config).await?;
-```
-
-Passing `WorkloadProfile::Columnar64KiB` eliminates the silent 16 KiB index-oversizing footgun: at 10 TiB, `expected_entries` is sized to `167,772,160` (`~2.54 GiB` index image) rather than `671,088,640` (`~10.16 GiB`). On Linux, `StorageMedia::LocalNvme` selects `IoMode::Direct`, scales POSIX read workers up to 32 (instead of the static 4-worker default), sets a 500 ms foreground `read_io_timeout`, enables `FillControlOptions::Adaptive`, and keeps background checkpoints active. When `memory_budget_bytes` is tight, L1 shrinks gracefully down to `0` before rejecting infeasible budgets with `ErrorKind::InvalidInput`. For deterministic planning or tests, set `spec.host_resources = Some(HostResources::new(cpu_cores, total_memory_bytes))`.
 
 ## Measure the workload envelope first
 
@@ -157,7 +137,7 @@ The byte estimates use about 8.13 bytes per persisted slot plus two volatile hea
 
 The default index estimate is `capacity_bytes / 16 KiB`, followed by two slots per estimated entry. Override it when actual live values are materially smaller, key cardinality is known directly, or hit rate is more valuable than fixed memory. An aggressively oversized index consumes managed memory that could otherwise hold L1 entries or transient read buffers. Very large indexes must still fit the platform's addressable page and mapping layout, the checked recovery-image layout, and the configured managed-memory requirements.
 
-Use `StorageLayout::peak_disk_bytes()` when planning the data file, state file, two possible recovery images, and their bounded Region lifecycle journals. Larger indexes increase both the mapping extent and recovery-image space.
+Use `StorageLayout::peak_disk_bytes()` when planning the data file, state file, and two possible clean recovery images. Larger indexes increase both the mapping extent and recovery-image space.
 
 ## Runtime topology
 
@@ -469,37 +449,14 @@ Change one resource family at a time and alternate baseline and candidate runs o
 | Fill bytes per second    | 640 through 1 TiB/s when fill control is enabled; instance-wide                                                                                       |
 | Fill records per second  | 10 through 4,294,967,295 when fill control is enabled; instance-wide                                                                                  |
 | Managed-memory limit     | Nonzero, at least L1 capacity, and large enough for the validated fixed footprint                                                                     |
-| Checkpoint interval      | Nonzero duration when `CheckpointOptions::enabled` is true                                                                                            |
-| Checkpoint rotations     | Nonzero Region rotation count when `CheckpointOptions::enabled` is true                                                                               |
-| Checkpoint bandwidth     | At least 4 KiB/s when `CheckpointOptions::enabled` is true                                                                                            |
 
 Storage and configuration construction enforce these bounds before file access. Open checks the selected filesystem, device, and runtime environment.
 
 ## Background I/O and fill control
 
-### Periodic background checkpointing
-
-`RuntimeOptions::checkpoint` defaults to enabled (`interval = 300 s`, `rotation_threshold = 1,024` rotated Regions, `max_bytes_per_second = 256 MiB/s`). While running, a background worker periodically writes a rate-limited fuzzy checkpoint to the inactive A/B recovery image (`.image.0` / `.image.1`) and pairs it with an A/B Region lifecycle journal (`.journal.0` / `.journal.1`) before advancing `.state`. After an unclean shutdown, reopening recovers all untouched Sealed Regions near-O(1) without scanning the data file, tainting only Regions active, reclaiming, or mutated after the checkpoint. Warm opens load index pages lazily into anonymous virtual memory via `pread` (never file-backed `mmap`), eliminating `SIGBUS` crashes on disk errors or truncated images, and an optional background warmer sequentially prefetches untouched pages within `max_bytes_per_second`. Set `options.checkpoint = CheckpointOptions::disabled()` to disable periodic checkpoints and background warming when warm restart is only needed after `close_warm`.
-
-```rust
-use std::time::Duration;
-use cache2::{CheckpointOptions, RuntimeOptions};
-
-let mut options = RuntimeOptions::default();
-options.checkpoint.interval = Duration::from_secs(600);
-options.checkpoint.rotation_threshold = 2_048;
-options.checkpoint.max_bytes_per_second = 128 * 1024 * 1024;
-// Or disable periodic background checkpoints completely:
-options.checkpoint = CheckpointOptions::disabled();
-```
-
-### Foreground read timeout and circuit breaker
-
-Set `options.read_io_timeout = Duration::from_millis(50)` after constructing `RuntimeOptions::default()` to bound each admitted foreground L2 read I/O operation. The default remains five seconds; positive durations must fit an absolute deadline. Repeated consecutive foreground read timeouts open a lock-free circuit breaker (`CacheHealth::Recovering`) that short-circuits subsequent L2 reads as fail-open misses (`l2_read_circuit_misses`) and pauses fill control when enabled. After backoff (`5 s` doubling up to `30 s`), a single canary read probes L2 recovery; finite `io_recovery_timeout` exhaustion latches `CacheHealth::MissOnly`.
-
 ### Reclaim read timeout
 
-Set `options.reclaim_io_timeout = Duration::from_secs(30)` after constructing `RuntimeOptions::default()` to allow longer background reclaim reads. The default remains five seconds; positive durations must fit an absolute deadline. Foreground read deadlines are configured separately via `read_io_timeout`; background expiry enters recovery as described below. Longer normal deadlines can delay shutdown and cause fill overload when free Regions run out.
+Set `options.reclaim_io_timeout = Duration::from_secs(30)` after constructing `RuntimeOptions::default()` to allow longer background reclaim reads. The default remains five seconds; positive durations must fit an absolute deadline. Foreground read deadlines are unchanged; background expiry enters recovery as described below. Longer normal deadlines can delay shutdown and cause fill overload when free Regions run out.
 
 ### Background I/O recovery
 

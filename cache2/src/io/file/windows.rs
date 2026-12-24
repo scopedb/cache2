@@ -433,8 +433,6 @@ pub fn read_file_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<u
     }
 }
 
-pub fn advise_file_dontneed(_file: &File, _offset: u64, _len: usize) {}
-
 pub fn write_file_at(file: &File, buffer: &[u8], offset: u64) -> io::Result<usize> {
     if buffer.is_empty() {
         return Ok(0);

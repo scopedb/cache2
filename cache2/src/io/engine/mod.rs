@@ -799,19 +799,15 @@ pub fn submit_cache_read(
     engine: &IoEngine,
     slot: ReadSlot,
     operation: IoOperation,
-    timeout: Duration,
 ) -> Result<BoundedIoRequest, SubmitError> {
     let deadline = Instant::now()
-        .checked_add(timeout)
+        .checked_add(CACHE_IO_COMPLETION_TIMEOUT)
         .unwrap_or_else(Instant::now);
-    let cancel_grace = CACHE_IO_CANCEL_GRACE
-        .min(timeout / 4)
-        .max(Duration::from_millis(5));
     let request = engine.submit_reserved_read(slot, operation)?;
     Ok(BoundedIoRequest {
         request,
         deadline,
-        cancel_grace,
+        cancel_grace: CACHE_IO_CANCEL_GRACE,
         stop_engine_on_deadline: false,
     })
 }

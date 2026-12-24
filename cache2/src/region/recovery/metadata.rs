@@ -54,7 +54,7 @@ const REGION_METADATA_PARTITIONS_PER_PAGE: usize =
     (REGION_METADATA_PAGE_SIZE - REGION_METADATA_PAGE_HEADER_SIZE) / REGION_METADATA_PARTITION_SIZE;
 
 const PAGE_MAGIC: [u8; 8] = *b"CRRMD\0\0\0";
-const FORMAT_VERSION: u16 = 2;
+const FORMAT_VERSION: u16 = 1;
 const MIN_ENCODED_RECORD_SIZE: u64 = 64;
 const MAX_SHARDS: usize = 256;
 
@@ -98,7 +98,7 @@ const ROOT_PARTITION_PAGE_COUNT_OFFSET: usize = 236;
 const ROOT_FREE_REGION_COUNT_OFFSET: usize = 240;
 const ROOT_ACTIVE_REGION_COUNT_OFFSET: usize = 244;
 const ROOT_SEALED_REGION_COUNT_OFFSET: usize = 248;
-const ROOT_RECLAIMING_REGION_COUNT_OFFSET: usize = 252;
+const ROOT_RESERVED_OFFSET: usize = 252;
 
 const REGION_CREATED_SEQNO_OFFSET: usize = 0;
 const REGION_DURABLE_USED_OFFSET: usize = 8;
@@ -134,18 +134,13 @@ impl PageKind {
     }
 }
 
-/// Persistent Region states encoded in a CLEAN or fuzzy checkpoint image.
-///
-/// A `CLEAN` image contains only `Free`, `Active`, and `Sealed` Regions. A
-/// fuzzy periodic checkpoint may also record `Reclaiming` Regions, which crash
-/// recovery always includes in the tainted set `T` and resets to `Free`.
+/// Only stable, quiescent Region states can appear in a CLEAN image.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RegionState {
     Free = 0,
     Active = 1,
     Sealed = 2,
-    Reclaiming = 3,
 }
 
 impl RegionState {
@@ -154,7 +149,6 @@ impl RegionState {
             0 => Some(Self::Free),
             1 => Some(Self::Active),
             2 => Some(Self::Sealed),
-            3 => Some(Self::Reclaiming),
             _ => None,
         }
     }
@@ -179,7 +173,6 @@ pub struct RegionMetadataRoot {
     pub free_region_count: u32,
     pub active_region_count: u32,
     pub sealed_region_count: u32,
-    pub reclaiming_region_count: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -467,9 +460,6 @@ impl RegionMetadata {
     /// Growing activates Regions from the back of the free FIFO so its existing
     /// rotation order remains stable. No index or Region data needs rewriting.
     pub fn rebind_append_shards(&mut self, shard_count: u32) -> Result<(), RegionMetadataError> {
-        if self.root.reclaiming_region_count != 0 {
-            return Err(RegionMetadataError::InvalidField("reclaiming_regions"));
-        }
         let old_shard_count = self.root.shard_count;
         if shard_count == old_shard_count {
             return Ok(());
@@ -533,145 +523,6 @@ impl RegionMetadata {
             self.root.max_seqno = max_seqno;
         }
         self.validate()
-    }
-
-    /// Applies the crash-recovery taint set `T` in O(region_count):
-    ///
-    /// - Every Region marked `Active`, `Reclaiming`, or set in `tainted` is reset to `Free`
-    ///   (`created_seqno = 0`, `durable_used_offset = 0`, `physical_record_count = 0`).
-    /// - Every untouched `Sealed` and `Free` Region is preserved in its exact original FIFO order.
-    /// - Fresh `Free` Regions are activated for `append_shards` with strictly monotonic
-    ///   `created_seqno` values above `max(self.root.max_seqno, min_seqno_floor)`.
-    ///
-    /// Returns the newly activated Region ids and the full sorted taint set `T`
-    /// for double-crash journal carryover.
-    pub fn apply_crash_taint(
-        &mut self,
-        journal_tainted: &[u32],
-        min_seqno_floor: u64,
-        append_shards: u32,
-    ) -> Result<(Vec<u32>, Vec<u32>), RegionMetadataError> {
-        self.validate()?;
-        if append_shards == 0
-            || append_shards as usize > MAX_SHARDS
-            || append_shards >= self.root.region_count
-        {
-            return Err(RegionMetadataError::InvalidField("append_shards"));
-        }
-
-        let region_count = self.regions.len();
-        let mut tainted = vec![false; region_count];
-        for (region_id, region) in self.regions.iter().enumerate() {
-            if matches!(region.state, RegionState::Active | RegionState::Reclaiming) {
-                tainted[region_id] = true;
-            }
-        }
-        for &region_id in journal_tainted {
-            let index = usize::try_from(region_id)
-                .map_err(|_| RegionMetadataError::InvalidField("tainted_region_id"))?;
-            let slot = tainted
-                .get_mut(index)
-                .ok_or(RegionMetadataError::InvalidField("tainted_region_id"))?;
-            *slot = true;
-        }
-
-        // Preserve existing FIFO order for untouched Free and Sealed Regions.
-        let mut untouched_free: Vec<(u32, u32)> = Vec::new();
-        let mut untouched_sealed: Vec<(u32, u32)> = Vec::new();
-        let mut full_taint_set: Vec<u32> = Vec::new();
-        for (region_id, region) in self.regions.iter().enumerate() {
-            let region_id_u32 =
-                u32::try_from(region_id).map_err(|_| RegionMetadataError::ArithmeticOverflow)?;
-            if tainted[region_id] {
-                full_taint_set.push(region_id_u32);
-                continue;
-            }
-            match region.state {
-                RegionState::Free => untouched_free.push((region.queue_ordinal, region_id_u32)),
-                RegionState::Sealed => untouched_sealed.push((region.queue_ordinal, region_id_u32)),
-                RegionState::Active | RegionState::Reclaiming => unreachable!("always tainted"),
-            }
-        }
-        untouched_free.sort_unstable_by_key(|&(ordinal, _)| ordinal);
-        untouched_sealed.sort_unstable_by_key(|&(ordinal, _)| ordinal);
-
-        let mut free_pool: Vec<u32> = Vec::new();
-        free_pool
-            .try_reserve_exact(untouched_free.len() + full_taint_set.len())
-            .map_err(|_| RegionMetadataError::Allocation)?;
-        free_pool.extend(untouched_free.into_iter().map(|(_, id)| id));
-        free_pool.extend(full_taint_set.iter().copied());
-
-        let shards_usize = append_shards as usize;
-        if free_pool.len() < shards_usize {
-            return Err(RegionMetadataError::InvalidField(
-                "append_shards_free_capacity",
-            ));
-        }
-
-        let base_max_seqno = self.root.max_seqno.max(min_seqno_floor);
-        let new_max_seqno = base_max_seqno
-            .checked_add(u64::from(append_shards))
-            .filter(|&seqno| seqno != u64::MAX)
-            .ok_or(RegionMetadataError::ArithmeticOverflow)?;
-
-        // Reset every tainted Region to Free before assigning new queues.
-        for &region_id in &full_taint_set {
-            self.regions[region_id as usize] = RegionMetadataRecord {
-                state: RegionState::Free,
-                queue_ordinal: 0,
-                created_seqno: 0,
-                durable_used_offset: 0,
-                physical_record_count: 0,
-            };
-        }
-
-        // Activate fresh Free Regions for the requested append shard topology.
-        let mut activated = Vec::new();
-        activated
-            .try_reserve_exact(shards_usize)
-            .map_err(|_| RegionMetadataError::Allocation)?;
-        for (shard_idx, &region_id) in free_pool[..shards_usize].iter().enumerate() {
-            let created_seqno = base_max_seqno
-                .checked_add(shard_idx as u64 + 1)
-                .ok_or(RegionMetadataError::ArithmeticOverflow)?;
-            self.regions[region_id as usize] = RegionMetadataRecord {
-                state: RegionState::Active,
-                queue_ordinal: u32::try_from(shard_idx)
-                    .map_err(|_| RegionMetadataError::ArithmeticOverflow)?,
-                created_seqno,
-                durable_used_offset: 0,
-                physical_record_count: 0,
-            };
-            activated.push(region_id);
-        }
-
-        let remaining_free = &free_pool[shards_usize..];
-        for (ordinal, &region_id) in remaining_free.iter().enumerate() {
-            let record = &mut self.regions[region_id as usize];
-            record.state = RegionState::Free;
-            record.queue_ordinal =
-                u32::try_from(ordinal).map_err(|_| RegionMetadataError::ArithmeticOverflow)?;
-            record.created_seqno = 0;
-            record.durable_used_offset = 0;
-            record.physical_record_count = 0;
-        }
-
-        for (ordinal, &(_, region_id)) in untouched_sealed.iter().enumerate() {
-            self.regions[region_id as usize].queue_ordinal =
-                u32::try_from(ordinal).map_err(|_| RegionMetadataError::ArithmeticOverflow)?;
-        }
-
-        self.root.shard_count = append_shards;
-        self.root.active_region_count = append_shards;
-        self.root.free_region_count = u32::try_from(remaining_free.len())
-            .map_err(|_| RegionMetadataError::ArithmeticOverflow)?;
-        self.root.sealed_region_count = u32::try_from(untouched_sealed.len())
-            .map_err(|_| RegionMetadataError::ArithmeticOverflow)?;
-        self.root.reclaiming_region_count = 0;
-        self.root.max_seqno = new_max_seqno;
-        self.validate()?;
-        Ok((activated, full_taint_set))
     }
 }
 
@@ -760,7 +611,6 @@ fn validate_root_directory(root: RegionMetadataRoot) -> Result<(), RegionMetadat
             .free_region_count
             .checked_add(root.active_region_count)
             .and_then(|count| count.checked_add(root.sealed_region_count))
-            .and_then(|count| count.checked_add(root.reclaiming_region_count))
             != Some(root.region_count)
     {
         return Err(RegionMetadataError::InvalidField("root"));
@@ -796,7 +646,6 @@ fn validate_regions(
     let mut free_seen = zeroed_bytes(root.free_region_count as usize)?;
     let mut active_seen = zeroed_bytes(root.active_region_count as usize)?;
     let mut sealed_seen = zeroed_bytes(root.sealed_region_count as usize)?;
-    let mut reclaiming_seen = zeroed_bytes(root.reclaiming_region_count as usize)?;
     for region in regions.iter().copied() {
         if region.durable_used_offset > root.region_size || region.durable_used_offset % 32 != 0 {
             return Err(RegionMetadataError::InvalidField("region_geometry"));
@@ -805,7 +654,6 @@ fn validate_regions(
             RegionState::Free => (&mut free_seen, root.free_region_count),
             RegionState::Active => (&mut active_seen, root.active_region_count),
             RegionState::Sealed => (&mut sealed_seen, root.sealed_region_count),
-            RegionState::Reclaiming => (&mut reclaiming_seen, root.reclaiming_region_count),
         };
         if region.queue_ordinal >= state_count
             || mem::replace(&mut seen[region.queue_ordinal as usize], 1) != 0
@@ -836,7 +684,6 @@ fn validate_regions(
         .iter()
         .chain(&active_seen)
         .chain(&sealed_seen)
-        .chain(&reclaiming_seen)
         .any(|seen| *seen == 0)
     {
         return Err(RegionMetadataError::InvalidField(
@@ -1193,11 +1040,7 @@ fn encode_root(root: &RegionMetadataRoot, layout: MetadataLayout, output: &mut [
         ROOT_SEALED_REGION_COUNT_OFFSET,
         root.sealed_region_count,
     );
-    put_u32(
-        output,
-        ROOT_RECLAIMING_REGION_COUNT_OFFSET,
-        root.reclaiming_region_count,
-    );
+    put_u32(output, ROOT_RESERVED_OFFSET, 0);
 }
 
 fn decode_root(input: &[u8]) -> Result<RegionMetadataRoot, RegionMetadataError> {
@@ -1214,6 +1057,7 @@ fn decode_root(input: &[u8]) -> Result<RegionMetadataRoot, RegionMetadataError> 
         || input[ROOT_RESERVED_TAIL_START..ROOT_RESERVED_TAIL_END]
             .iter()
             .any(|byte| *byte != 0)
+        || get_u32(input, ROOT_RESERVED_OFFSET).ok_or(RegionMetadataError::InvalidLength)? != 0
     {
         return Err(RegionMetadataError::InvalidField("root_encoding"));
     }
@@ -1246,8 +1090,6 @@ fn decode_root(input: &[u8]) -> Result<RegionMetadataRoot, RegionMetadataError> 
         active_region_count: get_u32(input, ROOT_ACTIVE_REGION_COUNT_OFFSET)
             .ok_or(RegionMetadataError::InvalidLength)?,
         sealed_region_count: get_u32(input, ROOT_SEALED_REGION_COUNT_OFFSET)
-            .ok_or(RegionMetadataError::InvalidLength)?,
-        reclaiming_region_count: get_u32(input, ROOT_RECLAIMING_REGION_COUNT_OFFSET)
             .ok_or(RegionMetadataError::InvalidLength)?,
     })
 }
@@ -1392,7 +1234,6 @@ mod tests {
                 free_region_count: 1,
                 active_region_count: 1,
                 sealed_region_count: 2,
-                reclaiming_region_count: 0,
             },
             regions: vec![
                 RegionMetadataRecord {
@@ -1515,14 +1356,8 @@ mod tests {
     fn complete_metadata_matches_committed_golden_bytes() {
         let expected = sample();
         let encoded = expected.encode().unwrap();
-        let golden = assert_golden(&encoded, include_str!("format_v2/region_metadata.golden"));
+        let golden = assert_golden(&encoded, include_str!("format_v1/region_metadata.golden"));
         assert_eq!(RegionMetadata::decode(&golden).unwrap(), expected);
-        let v1_bytes =
-            crate::fixtures::sparse_golden_bytes(include_str!("format_v1/region_metadata.golden"));
-        assert_eq!(
-            RegionMetadata::decode(&v1_bytes),
-            Err(RegionMetadataError::UnsupportedVersion(1))
-        );
     }
 
     #[test]

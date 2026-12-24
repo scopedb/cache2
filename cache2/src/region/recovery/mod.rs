@@ -34,13 +34,11 @@ use crate::region::index::storage::page_format::INDEX_IMAGE_SLOTS_PER_PAGE;
 use crate::region::record::RECORD_ALIGNMENT;
 use crate::region::record::RECORD_FORMAT_VERSION;
 
-pub mod journal;
 pub mod metadata;
 
-const RECOVERY_FORMAT_VERSION: u16 = 2;
+const RECOVERY_FORMAT_VERSION: u16 = 1;
 pub const RECOVERY_PAGE_SIZE: usize = 4 * 1024;
 pub const STATE_SLOT_COUNT: usize = 2;
-pub const IMAGE_SLOT_COUNT: usize = 2;
 pub const STATE_FILE_SIZE: usize = STATE_SLOT_COUNT * RECOVERY_PAGE_SIZE;
 pub const DATA_REGION_AREA_OFFSET: u64 = RECOVERY_PAGE_SIZE as u64;
 pub const RECOVERY_IMAGE_INDEX_OFFSET: u64 = INDEX_IMAGE_PAGE_SIZE as u64;
@@ -75,8 +73,6 @@ const STATE_VERSION_OFFSET: usize = 8;
 const STATE_HEADER_SIZE_OFFSET: usize = 10;
 const STATE_KIND_OFFSET: usize = 12;
 const STATE_FLAGS_OFFSET: usize = 13;
-const STATE_IMAGE_SLOT_OFFSET: usize = 14;
-const STATE_RESERVED_OFFSET: usize = 15;
 const STATE_GENERATION_OFFSET: usize = 16;
 const STATE_CACHE_UUID_OFFSET: usize = 24;
 const STATE_DATA_IDENTITY_OFFSET: usize = 40;
@@ -90,12 +86,11 @@ const STATE_IMAGE_FILE_LEN_OFFSET: usize = 112;
 
 const STATE_FLAG_HAS_IMAGE: u8 = 1;
 
-const IMAGE_FORMAT_VERSION: u16 = 2;
+const IMAGE_FORMAT_VERSION: u16 = 1;
 const IMAGE_HEADER_SIZE: u16 = 144;
 const IMAGE_VERSION_OFFSET: usize = 8;
 const IMAGE_HEADER_SIZE_OFFSET: usize = 10;
-const IMAGE_SLOT_OFFSET: usize = 12;
-const IMAGE_RESERVED_OFFSET: usize = 13;
+const IMAGE_FLAGS_OFFSET: usize = 12;
 const IMAGE_CACHE_UUID_OFFSET: usize = 16;
 const IMAGE_DATA_IDENTITY_OFFSET: usize = 32;
 const IMAGE_DATA_GENERATION_OFFSET: usize = 48;
@@ -334,23 +329,20 @@ pub struct ImageBinding {
     pub identity: PersistentId,
     pub generation: u64,
     pub file_len: u64,
-    pub slot: u8,
 }
 
 impl ImageBinding {
     fn is_valid(self) -> bool {
-        self.generation != 0
-            && self.file_len >= RECOVERY_PAGE_SIZE as u64
-            && usize::from(self.slot) < IMAGE_SLOT_COUNT
+        self.generation != 0 && self.file_len >= RECOVERY_PAGE_SIZE as u64
     }
 }
 
-/// Header of an immutable A/B checkpoint or clean recovery image.
+/// Header of the immutable clean-recovery image.
 ///
 /// The index mapping starts at exactly 4 KiB. A mandatory page-aligned Region
 /// metadata section follows it; that format can evolve independently of this header.
 /// The state file must bind the exact `image_binding()` before this image is
-/// eligible for a clean or crash-recovery open.
+/// eligible for a clean open.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RecoveryImageHeader {
     pub cache_uuid: PersistentId,
@@ -361,7 +353,6 @@ pub struct RecoveryImageHeader {
     pub image_identity: PersistentId,
     pub image_generation: u64,
     pub image_file_len: u64,
-    pub image_slot: u8,
     pub index_slots: u64,
     pub index_offset: u64,
     pub index_len: u64,
@@ -381,7 +372,7 @@ impl RecoveryImageHeader {
         page[..IMAGE_MAGIC.len()].copy_from_slice(&IMAGE_MAGIC);
         put_u16(&mut page, IMAGE_VERSION_OFFSET, IMAGE_FORMAT_VERSION);
         put_u16(&mut page, IMAGE_HEADER_SIZE_OFFSET, IMAGE_HEADER_SIZE);
-        page[IMAGE_SLOT_OFFSET] = self.image_slot;
+        put_u32(&mut page, IMAGE_FLAGS_OFFSET, 0);
         put_id(&mut page, IMAGE_CACHE_UUID_OFFSET, self.cache_uuid);
         put_id(&mut page, IMAGE_DATA_IDENTITY_OFFSET, self.data_identity);
         put_u64(
@@ -435,9 +426,7 @@ impl RecoveryImageHeader {
             return RecoveryImageHeaderProbe::Unsupported(version);
         }
         if get_u16(page, IMAGE_HEADER_SIZE_OFFSET) != Some(IMAGE_HEADER_SIZE)
-            || page[IMAGE_RESERVED_OFFSET..IMAGE_CACHE_UUID_OFFSET]
-                .iter()
-                .any(|byte| *byte != 0)
+            || get_u32(page, IMAGE_FLAGS_OFFSET) != Some(0)
             || page[usize::from(IMAGE_HEADER_SIZE)..PAGE_CRC_OFFSET]
                 .iter()
                 .any(|byte| *byte != 0)
@@ -464,7 +453,6 @@ impl RecoveryImageHeader {
                 image_identity,
                 image_generation: get_u64(page, IMAGE_GENERATION_OFFSET)?,
                 image_file_len: get_u64(page, IMAGE_FILE_LEN_OFFSET)?,
-                image_slot: page[IMAGE_SLOT_OFFSET],
                 index_slots: get_u64(page, IMAGE_INDEX_SLOTS_OFFSET)?,
                 index_offset: get_u64(page, IMAGE_INDEX_OFFSET_OFFSET)?,
                 index_len: get_u64(page, IMAGE_INDEX_LEN_OFFSET)?,
@@ -485,7 +473,6 @@ impl RecoveryImageHeader {
             identity: self.image_identity,
             generation: self.image_generation,
             file_len: self.image_file_len,
-            slot: self.image_slot,
         }
     }
 
@@ -514,7 +501,6 @@ impl RecoveryImageHeader {
 
         self.data_superblock_generation != 0
             && self.image_generation != 0
-            && usize::from(self.image_slot) < IMAGE_SLOT_COUNT
             && self.index_slots != 0
             && self.index_offset == RECOVERY_IMAGE_INDEX_OFFSET
             && self.index_len == expected_index_len
@@ -597,8 +583,6 @@ impl StateRecord {
         put_u16(&mut page, STATE_HEADER_SIZE_OFFSET, STATE_HEADER_SIZE);
         page[STATE_KIND_OFFSET] = self.state as u8;
         page[STATE_FLAGS_OFFSET] = u8::from(self.binding.image.is_some()) * STATE_FLAG_HAS_IMAGE;
-        page[STATE_IMAGE_SLOT_OFFSET] = self.binding.image.map_or(0, |image| image.slot);
-        page[STATE_RESERVED_OFFSET] = 0;
         put_u64(&mut page, STATE_GENERATION_OFFSET, self.generation);
         put_id(&mut page, STATE_CACHE_UUID_OFFSET, self.binding.cache_uuid);
         put_id(
@@ -658,10 +642,9 @@ impl StateRecord {
             return StateSlotProbe::Unsupported(version);
         }
         let flags = page[STATE_FLAGS_OFFSET];
-        let image_slot = page[STATE_IMAGE_SLOT_OFFSET];
         if get_u16(page, STATE_HEADER_SIZE_OFFSET) != Some(STATE_HEADER_SIZE)
             || flags & !STATE_FLAG_HAS_IMAGE != 0
-            || page[STATE_RESERVED_OFFSET] != 0
+            || page[14..16].iter().any(|byte| *byte != 0)
             || page[usize::from(STATE_HEADER_SIZE)..PAGE_CRC_OFFSET]
                 .iter()
                 .any(|byte| *byte != 0)
@@ -687,13 +670,11 @@ impl StateRecord {
                 identity,
                 generation: get_u64(page, STATE_IMAGE_GENERATION_OFFSET).unwrap_or(0),
                 file_len: get_u64(page, STATE_IMAGE_FILE_LEN_OFFSET).unwrap_or(0),
-                slot: image_slot,
             })
         } else {
-            if image_slot != 0
-                || page[STATE_IMAGE_IDENTITY_OFFSET..STATE_HEADER_SIZE as usize]
-                    .iter()
-                    .any(|byte| *byte != 0)
+            if page[STATE_IMAGE_IDENTITY_OFFSET..STATE_HEADER_SIZE as usize]
+                .iter()
+                .any(|byte| *byte != 0)
             {
                 return StateSlotProbe::Corrupt;
             }
@@ -730,20 +711,10 @@ impl StateRecord {
             && self.binding.image == Some(image)
     }
 
-    fn matches_running_checkpoint(self, data: DataSuperblock, image: ImageBinding) -> bool {
-        self.state == SessionState::Running
-            && self.binding.matches_data(data)
-            && self.binding.image == Some(image)
-    }
-
     fn is_valid(self) -> bool {
         self.generation != 0
             && self.binding.is_valid()
-            && match self.state {
-                SessionState::Empty => self.binding.image.is_none(),
-                SessionState::Running => true,
-                SessionState::Clean => self.binding.image.is_some(),
-            }
+            && (self.state != SessionState::Clean || self.binding.image.is_some())
     }
 }
 
@@ -761,22 +732,6 @@ pub fn clean_image_matches(
 ) -> bool {
     header.is_valid()
         && state.matches_clean(data, header.image_binding())
-        && header.matches_data(data)
-        && header.image_file_len == actual_file_len
-        && header.index_slots == expected_slots
-}
-
-/// Validates the state/data/image identity triad for a `RUNNING` crash-recovery
-/// checkpoint image bound in `.state`.
-pub fn running_image_matches(
-    state: StateRecord,
-    data: DataSuperblock,
-    header: RecoveryImageHeader,
-    actual_file_len: u64,
-    expected_slots: u64,
-) -> bool {
-    header.is_valid()
-        && state.matches_running_checkpoint(data, header.image_binding())
         && header.matches_data(data)
         && header.image_file_len == actual_file_len
         && header.index_slots == expected_slots
@@ -990,7 +945,6 @@ mod tests {
             identity: id(3),
             generation: 11,
             file_len: TEST_IMAGE_FILE_LEN,
-            slot: 0,
         }
     }
 
@@ -1006,7 +960,6 @@ mod tests {
             image_identity: image.identity,
             image_generation: image.generation,
             image_file_len: image.file_len,
-            image_slot: image.slot,
             index_slots: TEST_INDEX_SLOTS,
             index_offset: RECOVERY_IMAGE_INDEX_OFFSET,
             index_len: TEST_INDEX_LEN,
@@ -1031,18 +984,11 @@ mod tests {
         let data = data_superblock();
         let data_golden = assert_golden(
             &data.encode().unwrap(),
-            include_str!("format_v2/data_superblock.golden"),
+            include_str!("format_v1/data_superblock.golden"),
         );
         assert_eq!(
             DataSuperblock::probe(&data_golden),
             DataSuperblockProbe::Valid(data)
-        );
-        // Format v1 fixture is cleanly rejected as Unsupported(1).
-        let v1_bytes =
-            crate::fixtures::sparse_golden_bytes(include_str!("format_v1/data_superblock.golden"));
-        assert_eq!(
-            DataSuperblock::probe(&v1_bytes),
-            DataSuperblockProbe::Unsupported(1)
         );
     }
 
@@ -1051,32 +997,9 @@ mod tests {
         let clean = record(19, SessionState::Clean);
         let clean_golden = assert_golden(
             &clean.encode().unwrap(),
-            include_str!("format_v2/clean_state.golden"),
+            include_str!("format_v1/clean_state.golden"),
         );
         assert_eq!(StateRecord::decode(&clean_golden), Some(clean));
-        let v1_bytes =
-            crate::fixtures::sparse_golden_bytes(include_str!("format_v1/clean_state.golden"));
-        assert_eq!(
-            StateRecord::probe(&v1_bytes),
-            StateSlotProbe::Unsupported(1)
-        );
-    }
-
-    #[test]
-    fn running_state_with_image_matches_committed_golden_bytes() {
-        let running = StateRecord {
-            generation: 20,
-            state: SessionState::Running,
-            binding: StateBinding::from_data(
-                data_superblock(),
-                Some(ImageBinding { slot: 1, ..image() }),
-            ),
-        };
-        let running_golden = assert_golden(
-            &running.encode().unwrap(),
-            include_str!("format_v2/running_state_with_image.golden"),
-        );
-        assert_eq!(StateRecord::decode(&running_golden), Some(running));
     }
 
     #[test]
@@ -1085,7 +1008,7 @@ mod tests {
         let header = image_header();
         let image_golden = assert_golden(
             &header.encode().unwrap(),
-            include_str!("format_v2/recovery_image_header.golden"),
+            include_str!("format_v1/recovery_image_header.golden"),
         );
         assert_eq!(
             RecoveryImageHeader::probe(&image_golden),
@@ -1093,13 +1016,6 @@ mod tests {
         );
         assert!(header.matches_data(data));
         assert_eq!(header.image_binding(), image());
-        let v1_bytes = crate::fixtures::sparse_golden_bytes(include_str!(
-            "format_v1/recovery_image_header.golden"
-        ));
-        assert_eq!(
-            RecoveryImageHeader::probe(&v1_bytes),
-            RecoveryImageHeaderProbe::Unsupported(1)
-        );
 
         let mut wrong_data = data;
         wrong_data.generation += 1;

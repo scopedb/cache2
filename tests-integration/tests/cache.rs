@@ -38,13 +38,11 @@ use cache2::Cache;
 use cache2::CacheConfig;
 use cache2::CacheHealth;
 use cache2::CacheIoSnapshot;
-use cache2::CachePlanSpec;
 use cache2::CachePolicy;
 use cache2::CacheTier;
 use cache2::Error;
 use cache2::ErrorKind;
 use cache2::ErrorOperation;
-use cache2::HostResources;
 use cache2::IoEngineOptions;
 use cache2::IoOutcome;
 use cache2::IoRole;
@@ -57,10 +55,8 @@ use cache2::RequestOperation;
 use cache2::RequestOutcome;
 use cache2::RuntimeOptions;
 use cache2::StartupMode;
-use cache2::StorageMedia;
 use cache2::StorageOptions;
 use cache2::Value;
-use cache2::WorkloadProfile;
 use crc_fast::crc32_iscsi;
 use tests_integration::test_config;
 use tests_integration::test_config_with_storage;
@@ -97,18 +93,8 @@ impl TestCache {
         for path in [
             self.data.clone(),
             self.sidecar(".state"),
-            self.sidecar(".journal"),
-            self.sidecar(".journal.next"),
-            self.sidecar(".journal.0"),
-            self.sidecar(".journal.1"),
-            self.sidecar(".journal.0.next"),
-            self.sidecar(".journal.1.next"),
             self.sidecar(".image"),
             self.sidecar(".image.next"),
-            self.sidecar(".image.0"),
-            self.sidecar(".image.1"),
-            self.sidecar(".image.0.next"),
-            self.sidecar(".image.1.next"),
         ] {
             assert!(!path.exists(), "unexpected cache file: {}", path.display());
         }
@@ -120,18 +106,8 @@ impl Drop for TestCache {
         for path in [
             self.data.clone(),
             self.sidecar(".state"),
-            self.sidecar(".journal"),
-            self.sidecar(".journal.next"),
-            self.sidecar(".journal.0"),
-            self.sidecar(".journal.1"),
-            self.sidecar(".journal.0.next"),
-            self.sidecar(".journal.1.next"),
             self.sidecar(".image"),
             self.sidecar(".image.next"),
-            self.sidecar(".image.0"),
-            self.sidecar(".image.1"),
-            self.sidecar(".image.0.next"),
-            self.sidecar(".image.1.next"),
         ] {
             let _ = fs::remove_file(path);
         }
@@ -1000,13 +976,12 @@ async fn reported_peak_disk_bytes_covers_atomic_warm_publication() {
     assert_eq!(peak_disk_bytes, static_peak);
     files.assert_absent();
 
-    let region_count = config.storage().region_count();
     let cache = Cache::open(&files.data, config).await.unwrap();
     cache.put("key", vec![7_u8; 16 * 1024]).unwrap();
     cache.close_warm().await.unwrap();
 
-    let image = files.sidecar(".image.0");
-    let temporary = files.sidecar(".image.1");
+    let image = files.sidecar(".image");
+    let temporary = files.sidecar(".image.next");
     fs::copy(&image, &temporary).unwrap();
     let logical_bytes = [
         files.data.clone(),
@@ -1017,9 +992,8 @@ async fn reported_peak_disk_bytes_covers_atomic_warm_publication() {
     .into_iter()
     .map(|path| fs::metadata(path).unwrap().len())
     .sum::<u64>();
-    let journal_headroom = (u64::from(region_count) + 64) * 32 * 2;
 
-    assert_eq!(logical_bytes + journal_headroom, peak_disk_bytes);
+    assert_eq!(logical_bytes, peak_disk_bytes);
 }
 
 #[tokio::test]
@@ -1318,7 +1292,7 @@ async fn unsupported_cache_format_versions_cold_start_empty() {
                 rewrite_page_version(&files.sidecar(".state"), 0, 99);
                 rewrite_page_version(&files.sidecar(".state"), 4096, 99);
             }
-            "image" => rewrite_page_version(&files.sidecar(".image.0"), 0, 99),
+            "image" => rewrite_page_version(&files.sidecar(".image"), 0, 99),
             _ => unreachable!(),
         }
 
@@ -1512,100 +1486,4 @@ async fn tier_latency_modes_are_independent_and_describe_their_scope() {
         );
         cache.close_fast().await.unwrap();
     }
-}
-
-#[tokio::test]
-async fn l1_hits_survive_l2_miss_only_and_delete_evicts_l1() {
-    let files = TestCache::new("l1-survives-miss-only");
-    let mut runtime = test_runtime_options(1, 2);
-    runtime.l1_capacity_bytes = 256 * 1024;
-    runtime.write_flush_threshold_bytes = 128 * 1024;
-    let cache = Cache::open(
-        &files.data,
-        CacheConfig::new(test_storage(), runtime).unwrap(),
-    )
-    .await
-    .unwrap();
-
-    cache.put("l1-key", b"in-ram-value").unwrap();
-    cache.put_l2("l2-only", vec![9_u8; 16 * 1024]).unwrap();
-    cache.drain().await.unwrap();
-
-    // Truncate the data file so reading the L2-only key fails and latches MissOnly.
-    OpenOptions::new()
-        .write(true)
-        .open(&files.data)
-        .unwrap()
-        .set_len(4096)
-        .unwrap();
-
-    assert!(cache.get("l2-only").await.unwrap().is_none());
-    let snapshot = cache.snapshot().unwrap();
-    assert_eq!(snapshot.health, CacheHealth::MissOnly);
-    assert_eq!(snapshot.io_failures, 1);
-
-    // L1-resident values remain readable despite L2 being MissOnly.
-    let hit = cache
-        .get("l1-key")
-        .await
-        .unwrap()
-        .expect("L1 value must survive L2 MissOnly");
-    assert_eq!(hit.tier(), CacheTier::L1);
-    assert_eq!(hit.as_ref(), b"in-ram-value");
-    drop(hit);
-
-    // Mutations report the terminal failure, and delete still evicts L1 so a
-    // deleted key never stays alive in RAM.
-    assert!(cache.put("new-key", b"rejected").is_err());
-    assert!(cache.delete("l1-key").is_err());
-    assert!(cache.get("l1-key").await.unwrap().is_none());
-
-    cache.close_fast().await.unwrap();
-}
-
-#[tokio::test]
-async fn planned_config_opens_serves_puts_gets_and_warm_recovers() {
-    let files = TestCache::new("planned-config-e2e");
-    // Tiny container profile: 2 vCPU, 512 MiB RAM, 64 MiB disk, 16 KiB avg.
-    let mut spec = CachePlanSpec::new(
-        64 * 1024 * 1024,
-        WorkloadProfile::SmallObjects16KiB,
-        StorageMedia::BufferedFs,
-    );
-    spec.host_resources = Some(HostResources::new(2, Some(512 * 1024 * 1024)));
-
-    let plan = CacheConfig::plan(spec).unwrap();
-    assert!(plan.breakdown.managed_memory_limit_bytes <= 128 * 1024 * 1024);
-    assert!(plan.breakdown.l1_capacity_bytes > 0);
-    assert!(plan.breakdown.read_headroom_bytes > 0);
-
-    let cache = Cache::open(&files.data, plan.config.clone()).await.unwrap();
-    assert_eq!(cache.startup_mode(), StartupMode::Cold);
-
-    let payload_64k = vec![0xab_u8; 64 * 1024];
-    cache.put(b"chunk:0", b"small-value").unwrap();
-    cache.put_l2(b"chunk:64k", &payload_64k).unwrap();
-    cache.drain().await.unwrap();
-
-    let hit_small = cache.get(b"chunk:0").await.unwrap().unwrap();
-    assert_eq!(hit_small.as_ref(), b"small-value");
-    drop(hit_small);
-
-    let hit_64k = cache.get(b"chunk:64k").await.unwrap().unwrap();
-    assert_eq!(hit_64k.as_ref(), payload_64k.as_slice());
-    drop(hit_64k);
-
-    cache.close_warm().await.unwrap();
-
-    let reopened = Cache::open(&files.data, plan.config).await.unwrap();
-    assert_eq!(reopened.startup_mode(), StartupMode::Warm);
-    assert_eq!(
-        reopened.get(b"chunk:0").await.unwrap().unwrap().as_ref(),
-        b"small-value"
-    );
-    assert_eq!(
-        reopened.get(b"chunk:64k").await.unwrap().unwrap().as_ref(),
-        payload_64k.as_slice()
-    );
-    reopened.close_fast().await.unwrap();
 }

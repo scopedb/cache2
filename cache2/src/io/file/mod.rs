@@ -274,7 +274,6 @@ pub enum WritePoint {
     Record,
     DataSuperblock,
     State,
-    Journal,
     RecoveryImageHeader,
     RecoveryImageIndex,
     RecoveryImageMetadata,
@@ -286,7 +285,6 @@ pub enum SyncPoint {
     FormatData,
     StateReset,
     RunningState,
-    Journal,
     WarmData,
     RecoveryImage,
     CleanState,
@@ -622,6 +620,7 @@ pub fn read_exact_at_uninit_with_progress(
     )
 }
 
+#[cfg(any(not(any(target_os = "linux", target_os = "macos")), test))]
 pub fn read_exact_file_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> {
     transfer_exact(
         buffer.len(),
@@ -632,10 +631,6 @@ pub fn read_exact_file_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Re
         |transferred, _, cursor| platform::read_file_at(file, &mut buffer[transferred..], cursor),
     )
     .0
-}
-
-pub fn advise_file_dontneed(file: &File, offset: u64, len: usize) {
-    platform::advise_file_dontneed(file, offset, len);
 }
 
 #[cfg(test)]
@@ -928,10 +923,6 @@ pub mod testing {
 
         fn set_len(&self, len: u64) -> io::Result<()> {
             self.inner.set_len(len)
-        }
-
-        fn preallocate(&self, len: u64) -> io::Result<()> {
-            self.inner.preallocate(len)
         }
 
         fn verify_supported_attributes(&self) -> io::Result<()> {
