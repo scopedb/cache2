@@ -23,7 +23,6 @@
 use std::io;
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Duration;
 
 use tokio::runtime::Handle;
 
@@ -128,16 +127,10 @@ pub fn submit_read(
     slot: ReadSlot,
     desc: ReadDesc,
     buffer: BufferLease,
-    timeout: Duration,
 ) -> io::Result<PendingRead> {
     let buffer = IoBuffer::for_read(buffer, desc.read_len).map_err(|error| error.error)?;
-    let request = submit_cache_read(
-        engine,
-        slot,
-        IoOperation::read(buffer, desc.absolute),
-        timeout,
-    )
-    .map_err(|error| error.into_lease().0)?;
+    let request = submit_cache_read(engine, slot, IoOperation::read(buffer, desc.absolute))
+        .map_err(|error| error.into_lease().0)?;
     Ok(PendingRead { desc, request })
 }
 
@@ -227,7 +220,6 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::io::engine::CACHE_IO_COMPLETION_TIMEOUT;
     use crate::io::engine::IoEngine;
     use crate::io::file::PositionedIo;
     use crate::io::file::WritePoint;
@@ -300,7 +292,6 @@ mod tests {
             slot,
             desc,
             managed_memory.try_read_buffer(DIRECT_IO_ALIGNMENT).unwrap(),
-            CACHE_IO_COMPLETION_TIMEOUT,
         )
         .unwrap()
         .wait(&engine);
@@ -344,7 +335,6 @@ mod tests {
             engine.try_reserve_read().unwrap(),
             desc,
             managed_memory.try_read_buffer(1120).unwrap(),
-            CACHE_IO_COMPLETION_TIMEOUT,
         )
         .unwrap()
         .wait(&engine);

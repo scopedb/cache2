@@ -33,7 +33,6 @@ use crate::region::recovery::DataGeometry;
 use crate::region::recovery::KEY_HASH_ALGORITHM_XXH3_64;
 use crate::region::recovery::RECOVERY_IMAGE_INDEX_OFFSET;
 use crate::region::recovery::STATE_FILE_SIZE;
-use crate::region::recovery::journal::max_journal_bytes;
 use crate::region::recovery::metadata::region_metadata_encoded_len;
 use crate::region::recovery::recovery_image_index_len;
 
@@ -41,7 +40,7 @@ const DEFAULT_REGION_SIZE: u64 = 32 * 1024 * 1024;
 const DEFAULT_EXPECTED_ENTRY_BYTES: u64 = 16 * 1024;
 pub const KEY_HASH_SEED: u64 = 0x6a09_e667_f3bc_c909;
 const MIN_INDEX_SLOTS: usize = 8;
-const STORAGE_FINGERPRINT_SCHEMA: u64 = 4;
+const STORAGE_FINGERPRINT_SCHEMA: u64 = 3;
 
 /// Inputs for a persistent L2 layout, checked by [`Self::build`].
 ///
@@ -153,13 +152,10 @@ fn disk_peak_bytes(geometry: DataGeometry, index_slots: usize) -> io::Result<u64
         .checked_add(index_len)
         .and_then(|bytes| bytes.checked_add(metadata_len))
         .ok_or_else(|| invalid_config("recovery image length overflow"))?;
-    let journal_len = max_journal_bytes(geometry.region_count)
-        .ok_or_else(|| invalid_config("recovery journal length overflow"))?;
     geometry
         .data_file_len
         .checked_add(STATE_FILE_SIZE as u64)
         .and_then(|bytes| bytes.checked_add(image_len.checked_mul(2)?))
-        .and_then(|bytes| bytes.checked_add(journal_len.checked_mul(2)?))
         .ok_or_else(|| invalid_config("peak disk usage overflow"))
 }
 

@@ -5,22 +5,10 @@
 ### Notable changes
 
 - L1 now defaults to SIEVE, which scans entries in insertion order and skips recently hit entries once. Set `RuntimeOptions::l1_eviction_policy` to `L1EvictionPolicy::Clock` to keep the previous policy.
-- Recovery metadata and state files use format version 2 to support paired A/B checkpoint images (`.image.0`, `.image.1`) and Region lifecycle journals (`.journal.0`, `.journal.1`). Existing format version 1 recovery files safely fall back to a cold start on upgrade.
 
 ### New features
 
-- Add hardware/cgroup-aware scale-sizing configuration planner `CacheConfig::plan` (`CachePlanSpec`, `CachePlan`, `CacheResourceBreakdown`, `HostResources`, `WorkloadProfile`, `StorageMedia`, `IoBackendPreference`) with Linux cgroup v2/v1 CPU and memory detection, explicit average-entry workload presets, production-safe media defaults (`LocalNvme`, `CloudBlockVolume`, `BufferedFs`), automatic L1/read-headroom fitting, and a human-readable sizing table (`Display`).
-- Add `RuntimeOptions::checkpoint` (`CheckpointOptions`) for non-blocking periodic fuzzy background checkpoints and write-ahead Region lifecycle journaling. Unclean restarts recover untouched Sealed Regions in near-O(1) time without scanning the data file, preserving monotonic sequence numbers across repeated crashes.
 - Use `RuntimeOptions::high_hit_rate()` to trade additional cache work and a short L2 admission wait for fewer source reads. Set `RuntimeOptions::cache_policy` to `CachePolicy::HighHitRate` independently to keep immediate admission.
-- Add `RuntimeOptions::read_io_timeout` (defaulting to five seconds) to bound individual admitted foreground L2 reads, along with a lock-free foreground read-stall circuit breaker that fails open under sustained read timeouts, probes recovery with a single canary read under exponential backoff, reports `CacheHealth::Recovering`, and exposes `CacheSnapshot::l2_read_timeouts` and `CacheSnapshot::l2_read_circuit_misses`.
-
-### Improvements
-
-- Align L2 index record size-class upper bounds above 64 KiB down to 4 KiB page boundaries (e.g., class 121 from 69,920 B to 69,632 B = 17 x 4 KiB), cutting `O_DIRECT` read amplification on 64 KiB+ records by up to one 4 KiB page while keeping worst-case over-read strictly below 7% across the full 32 B..=32 MiB range.
-- Replace file-backed warm index `mmap` with demand-paged anonymous virtual memory loaded via `pread`, eliminating `SIGBUS` crashes on I/O errors or truncated images, replacing concurrent cold-page `PageBusy` misses with striped waiters, and adding a rate-limited background sequential page warmer.
-- Perform zero-truncate cold resets in place when an existing data file already holds a valid superblock with verified preallocated extents matching the configured length, avoiding multi-terabyte `ftruncate(0)` and re-preallocation stalls.
-- Keep resident L1 values readable when L2 enters `CacheHealth::MissOnly` (or `CacheHealth::Failed`), and evict exact-key L1 entries on a best-effort basis when `Cache::delete` encounters an unhealthy L2.
-- Skip corrupt sealed Region tails and record-count mismatches during background reclaim instead of failing the reclaim worker, reclaiming the Region cleanly and reporting `CacheReclaimSnapshot::corrupt_regions`; escalate to `CacheHealth::MissOnly` only after eight consecutive corrupt Regions. Also self-heal corrupt or stale non-recycled L2 index slots on foreground read validation failure.
 
 ### Bug fixes
 

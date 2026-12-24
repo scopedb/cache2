@@ -12,18 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Stable, demand-paged anonymous storage for the Region fixed-size index.
+//! Stable, mmap-friendly storage for the Region fixed-size index.
 //!
 //! The runtime index deliberately does not persist a Rust structure. Every
 //! slot is encoded field-by-field in little-endian order, and every 4 KiB page
-//! carries an independently verifiable header and CRC32C. Both Unix and Windows
-//! reserve anonymous virtual memory (`MAP_PRIVATE | MAP_ANON` on Unix, private
-//! heap on Windows) with zero file-backed VMAs, so disk I/O errors or image
-//! truncation never trigger `SIGBUS`. Warm recovery loads and validates 4 KiB
-//! pages on demand through positioned `pread`, while a striped condvar table
-//! eliminates concurrent `PageBusy` miss storms.
+//! carries an independently verifiable header and CRC32C. On Unix, a recovered
+//! image is mapped writable with `MAP_PRIVATE`: reads initially use the clean
+//! image and runtime mutations become private copy-on-write pages. On Windows,
+//! warm recovery reads the complete index image eagerly into a private heap
+//! buffer in MiB batches during open, incurring O(slot-count) upfront I/O
+//! before the cache begins serving requests while keeping page validation lazy.
 
-use std::array;
 use std::cell::UnsafeCell;
 use std::error;
 use std::fmt;
@@ -35,32 +34,17 @@ use std::panic;
 #[cfg(test)]
 use std::panic::AssertUnwindSafe;
 use std::ptr;
+use std::slice;
 use std::sync::Arc;
-use std::sync::Condvar;
-use std::sync::Mutex;
 use std::sync::RwLock;
 use std::sync::RwLockReadGuard;
 use std::sync::RwLockWriteGuard;
 use std::sync::TryLockError;
 use std::sync::TryLockResult;
-use std::sync::Weak;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU8;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::thread;
-use std::thread::JoinHandle;
-use std::time::Duration;
-use std::time::Instant;
 
 use crate::codec::put_u32;
-#[cfg(test)]
-use crate::io::file::PositionedIo;
-use crate::io::file::advise_file_dontneed;
-#[cfg(test)]
-use crate::io::file::read_exact_at;
-use crate::io::file::read_exact_file_at;
-use crate::managed_memory::CACHE_THREAD_STACK_BYTES;
 use crate::region::index::packed::INDEX_CANDIDATES;
 use crate::region::index::packed::IndexEntry;
 use crate::region::index::packed::MAX_INDEX_PARTITIONS;
@@ -109,129 +93,8 @@ const PAGE_STATE_VALID: u8 = 2;
 const PAGE_STATE_REJECTED: u8 = 3;
 const IMAGE_STATE_USABLE: u8 = 0;
 const IMAGE_STATE_REJECTED: u8 = 1;
-const PAGE_WAIT_BUCKETS: usize = 64;
-const PAGE_LOAD_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
-const WARM_BATCH_PAGES: usize = WARM_IMAGE_WRITE_BATCH_BYTES / INDEX_IMAGE_PAGE_SIZE;
 
 const _: () = assert!(WARM_IMAGE_WRITE_BATCH_BYTES.is_multiple_of(INDEX_IMAGE_PAGE_SIZE));
-const _: () = assert!(PAGE_WAIT_BUCKETS.is_power_of_two());
-
-struct PageWaitBucket {
-    lock: Mutex<()>,
-    condvar: Condvar,
-}
-
-impl PageWaitBucket {
-    const fn new() -> Self {
-        Self {
-            lock: Mutex::new(()),
-            condvar: Condvar::new(),
-        }
-    }
-}
-
-trait IndexPageSource: Send + Sync {
-    fn read_exact_at(&self, buffer: &mut [u8], file_offset: u64) -> io::Result<()>;
-
-    fn advise_dontneed(&self, _file_offset: u64, _len: usize) {}
-}
-
-impl IndexPageSource for File {
-    fn read_exact_at(&self, buffer: &mut [u8], file_offset: u64) -> io::Result<()> {
-        read_exact_file_at(self, buffer, file_offset)
-    }
-
-    fn advise_dontneed(&self, file_offset: u64, len: usize) {
-        advise_file_dontneed(self, file_offset, len);
-    }
-}
-
-#[cfg(test)]
-struct PositionedIoPageSource(Arc<dyn PositionedIo>);
-
-#[cfg(test)]
-impl IndexPageSource for PositionedIoPageSource {
-    fn read_exact_at(&self, buffer: &mut [u8], file_offset: u64) -> io::Result<()> {
-        read_exact_at(self.0.as_ref(), buffer, file_offset)
-    }
-}
-
-struct WarmerStop {
-    stopped: AtomicBool,
-    lock: Mutex<bool>,
-    condvar: Condvar,
-}
-
-impl WarmerStop {
-    fn new() -> Self {
-        Self {
-            stopped: AtomicBool::new(false),
-            lock: Mutex::new(false),
-            condvar: Condvar::new(),
-        }
-    }
-
-    fn is_stopped(&self) -> bool {
-        self.stopped.load(Ordering::Acquire)
-    }
-
-    fn signal(&self) {
-        self.stopped.store(true, Ordering::Release);
-        let mut stopped = self
-            .lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *stopped = true;
-        self.condvar.notify_all();
-    }
-
-    fn wait_interruptible(&self, duration: Duration) -> bool {
-        if duration.is_zero() {
-            return self.is_stopped();
-        }
-        let Some(deadline) = Instant::now().checked_add(duration) else {
-            return self.is_stopped();
-        };
-        let mut stopped = self
-            .lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while !*stopped {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return false;
-            };
-            let (next, timeout) = self
-                .condvar
-                .wait_timeout(stopped, remaining)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            stopped = next;
-            if timeout.timed_out() {
-                return *stopped;
-            }
-        }
-        true
-    }
-}
-
-struct IndexWarmerHandle {
-    stop: Arc<WarmerStop>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl IndexWarmerHandle {
-    fn stop_and_join(&mut self) {
-        self.stop.signal();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-impl Drop for IndexWarmerHandle {
-    fn drop(&mut self) {
-        self.stop_and_join();
-    }
-}
 
 /// Returns the canonical directory after checking v1 recovery counter bounds.
 /// Does not allocate the index mapping or slot storage.
@@ -838,46 +701,15 @@ impl IndexStorage {
     }
 }
 
-struct PageValidatingGuard<'a> {
-    core: &'a IndexStorageCore,
-    page: usize,
-    disarmed: bool,
-}
-
-impl<'a> PageValidatingGuard<'a> {
-    const fn new(core: &'a IndexStorageCore, page: usize) -> Self {
-        Self {
-            core,
-            page,
-            disarmed: false,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.disarmed = true;
-    }
-}
-
-impl Drop for PageValidatingGuard<'_> {
-    fn drop(&mut self) {
-        if !self.disarmed {
-            self.core.mark_page_rejected(self.page);
-        }
-    }
-}
-
 struct IndexStorageCore {
     backing: UnsafeCell<Backing>,
     data_pointer: *mut u8,
+    data_offset: usize,
     slot_count: usize,
     page_count: usize,
     expected_binding: Option<IndexImageBinding>,
-    source_offset: u64,
-    source: RwLock<Option<Arc<dyn IndexPageSource>>>,
     image_state: AtomicU8,
     page_states: Box<[AtomicU8]>,
-    validated_pages: AtomicUsize,
-    waiters: Box<[PageWaitBucket; PAGE_WAIT_BUCKETS]>,
 }
 
 impl IndexStorageCore {
@@ -886,25 +718,15 @@ impl IndexStorageCore {
         let layout = ImageLayout::new(slot_count)?;
         let backing = Backing::anonymous(layout.image_len)?;
         let page_states = allocate_page_states(layout.page_count, PAGE_STATE_VALID)?;
-        Self::with_backing(
-            backing,
-            slot_count,
-            layout.page_count,
-            None,
-            0,
-            None,
-            page_states,
-            layout.page_count,
-        )
+        Self::with_backing(backing, 0, slot_count, layout.page_count, None, page_states)
     }
 
-    /// Reserves anonymous virtual memory for a recovered index image and loads
-    /// pages on demand through positioned `pread`.
+    /// Maps an index image range writable and private.
     ///
-    /// Opening checks only range bounds and clones a read-only handle to the
-    /// image file. It never maps the file directly, eliminating kernel `SIGBUS`
-    /// on disk I/O errors or external truncation, and performs no O(slot-count)
-    /// startup scan.
+    /// Opening checks only range bounds and establishes the mapping. It does
+    /// not scan page headers, slots, or CRCs. `file_offset` must be 4 KiB image
+    /// aligned, but need not match the host's mmap page size because the
+    /// mapping starts at file offset zero and addresses the requested subrange.
     fn map_private(
         file: &File,
         file_offset: u64,
@@ -922,9 +744,16 @@ impl IndexStorageCore {
             ));
         }
         let layout = ImageLayout::new(slot_count)?;
-        let required_len = file_offset
-            .checked_add(layout.image_len as u64)
+        let data_offset =
+            usize::try_from(file_offset).map_err(|_| IndexStorageError::SizeOverflow)?;
+        let mapping_len = data_offset
+            .checked_add(layout.image_len)
             .ok_or(IndexStorageError::SizeOverflow)?;
+        if mapping_len > isize::MAX as usize {
+            return Err(IndexStorageError::SizeOverflow);
+        }
+        let required_len =
+            u64::try_from(mapping_len).map_err(|_| IndexStorageError::SizeOverflow)?;
         if file.metadata()?.len() < required_len {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -932,126 +761,43 @@ impl IndexStorageCore {
             )
             .into());
         }
-        let cloned = file.try_clone()?;
-        Self::from_source(Arc::new(cloned), file_offset, slot_count, expected_binding)
-    }
 
-    fn from_source(
-        source: Arc<dyn IndexPageSource>,
-        file_offset: u64,
-        slot_count: usize,
-        expected_binding: IndexImageBinding,
-    ) -> Result<Arc<Self>, IndexStorageError> {
-        if !expected_binding.is_valid() {
-            return Err(IndexStorageError::InvalidArgument(
-                "mapped index image binding must be non-zero",
-            ));
-        }
-        if !file_offset.is_multiple_of(INDEX_IMAGE_PAGE_SIZE as u64) {
-            return Err(IndexStorageError::InvalidArgument(
-                "index image file offset must be 4 KiB aligned",
-            ));
-        }
-        let layout = ImageLayout::new(slot_count)?;
-        let _required_len = file_offset
-            .checked_add(layout.image_len as u64)
-            .ok_or(IndexStorageError::SizeOverflow)?;
-
-        let backing = Backing::anonymous(layout.image_len)?;
+        let (backing, runtime_offset) =
+            Backing::map_file_private(file, data_offset, layout.image_len)?;
         let page_states = allocate_page_states(layout.page_count, PAGE_STATE_UNCHECKED)?;
         Self::with_backing(
             backing,
+            runtime_offset,
             slot_count,
             layout.page_count,
             Some(expected_binding),
-            file_offset,
-            Some(source),
             page_states,
-            0,
         )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal single-call constructor for stationary Arc initialization"
-    )]
     fn with_backing(
         backing: Backing,
+        data_offset: usize,
         slot_count: usize,
         page_count: usize,
         expected_binding: Option<IndexImageBinding>,
-        source_offset: u64,
-        source: Option<Arc<dyn IndexPageSource>>,
         page_states: Box<[AtomicU8]>,
-        initial_validated: usize,
     ) -> Result<Arc<Self>, IndexStorageError> {
-        let waiters = Box::new(array::from_fn(|_| PageWaitBucket::new()));
         let mut core = Arc::new(Self {
             backing: UnsafeCell::new(backing),
             data_pointer: ptr::null_mut(),
+            data_offset,
             slot_count,
             page_count,
             expected_binding,
-            source_offset,
-            source: RwLock::new(source),
             image_state: AtomicU8::new(IMAGE_STATE_USABLE),
             page_states,
-            validated_pages: AtomicUsize::new(initial_validated),
-            waiters,
         });
         let storage = Arc::get_mut(&mut core).expect("fresh index storage is uniquely owned");
         // Derive `data_pointer` only after `backing` is stationary inside its
         // final `Arc` allocation.
         storage.data_pointer = storage.backing.get_mut().as_mut_ptr();
         Ok(core)
-    }
-
-    #[cfg(test)]
-    fn has_open_source(&self) -> bool {
-        self.source
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_some()
-    }
-
-    fn clone_source(&self) -> Option<Arc<dyn IndexPageSource>> {
-        self.source
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .map(Arc::clone)
-    }
-
-    fn close_source(&self) {
-        let mut guard = self
-            .source
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = None;
-    }
-
-    fn notify_page_waiters(&self, page: usize) {
-        let bucket = &self.waiters[page & (PAGE_WAIT_BUCKETS - 1)];
-        let _guard = bucket
-            .lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        bucket.condvar.notify_all();
-    }
-
-    fn mark_page_validated(&self, page: usize) {
-        let state = &self.page_states[page];
-        state.store(PAGE_STATE_VALID, Ordering::Release);
-        self.notify_page_waiters(page);
-        if self.validated_pages.fetch_add(1, Ordering::AcqRel) + 1 == self.page_count {
-            self.close_source();
-        }
-    }
-
-    fn mark_page_rejected(&self, page: usize) {
-        self.reject_image();
-        self.page_states[page].store(PAGE_STATE_REJECTED, Ordering::Release);
-        self.notify_page_waiters(page);
     }
 
     #[cfg(test)]
@@ -1091,10 +837,8 @@ impl IndexStorageCore {
         value.encode(&mut encoded);
         // SAFETY: callers can reach this method only through one non-Clone
         // `IndexStorage` range while holding its exclusive partition lock or `&mut`
-        // owner. Canonical ranges never overlap, `ensure_page_valid` guarantees
-        // the page is `PAGE_STATE_VALID` (so demand/warmer page installs never
-        // touch it again), and `offset` addresses one complete slot inside that
-        // range.
+        // owner. Canonical ranges never overlap, and `offset` addresses one
+        // complete slot inside that range.
         unsafe {
             ptr::copy_nonoverlapping(
                 encoded.as_ptr(),
@@ -1124,19 +868,14 @@ impl IndexStorageCore {
                 page_count: self.page_count,
             });
         };
-        if state.load(Ordering::Acquire) == PAGE_STATE_VALID {
-            return self.ensure_image_usable(page);
-        }
         loop {
             self.ensure_image_usable(page)?;
-            match state.load(Ordering::Acquire) {
-                PAGE_STATE_VALID => return Ok(()),
-                PAGE_STATE_REJECTED => {
-                    return Err(IndexStorageError::CorruptPage {
-                        page_index: page,
-                        reason: CorruptPageReason::PreviouslyRejected,
-                    });
-                }
+            return match state.load(Ordering::Acquire) {
+                PAGE_STATE_VALID => Ok(()),
+                PAGE_STATE_REJECTED => Err(IndexStorageError::CorruptPage {
+                    page_index: page,
+                    reason: CorruptPageReason::PreviouslyRejected,
+                }),
                 PAGE_STATE_UNCHECKED => {
                     if state
                         .compare_exchange(
@@ -1149,100 +888,47 @@ impl IndexStorageCore {
                     {
                         continue;
                     }
-                    let mut guard = PageValidatingGuard::new(self, page);
-                    let result = self.load_and_validate_page(page);
+                    let result = self.validate_mapped_page(page);
                     match result {
                         Ok(()) => {
-                            self.mark_page_validated(page);
-                            guard.disarm();
+                            state.store(PAGE_STATE_VALID, Ordering::Release);
                             self.ensure_image_usable(page)?;
-                            return Ok(());
+                            Ok(())
                         }
                         Err(error) => {
-                            self.mark_page_rejected(page);
-                            guard.disarm();
-                            return Err(error);
+                            self.reject_image();
+                            state.store(PAGE_STATE_REJECTED, Ordering::Release);
+                            Err(error)
                         }
                     }
                 }
-                PAGE_STATE_VALIDATING => {
-                    self.wait_for_page_validation(page, state)?;
-                }
+                PAGE_STATE_VALIDATING => Err(IndexStorageError::PageBusy { page_index: page }),
                 _ => {
-                    self.mark_page_rejected(page);
-                    return Err(IndexStorageError::CorruptPage {
+                    self.reject_image();
+                    state.store(PAGE_STATE_REJECTED, Ordering::Release);
+                    Err(IndexStorageError::CorruptPage {
                         page_index: page,
                         reason: CorruptPageReason::PreviouslyRejected,
-                    });
+                    })
                 }
-            }
-        }
-    }
-
-    fn wait_for_page_validation(
-        &self,
-        page: usize,
-        state: &AtomicU8,
-    ) -> Result<(), IndexStorageError> {
-        let bucket = &self.waiters[page & (PAGE_WAIT_BUCKETS - 1)];
-        let Some(deadline) = Instant::now().checked_add(PAGE_LOAD_WAIT_TIMEOUT) else {
-            return Err(IndexStorageError::PageBusy { page_index: page });
-        };
-        let mut guard = bucket
-            .lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while state.load(Ordering::Acquire) == PAGE_STATE_VALIDATING && !self.image_is_rejected() {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return Err(IndexStorageError::PageBusy { page_index: page });
             };
-            let (next, timeout) = bucket
-                .condvar
-                .wait_timeout(guard, remaining)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard = next;
-            if timeout.timed_out()
-                && state.load(Ordering::Acquire) == PAGE_STATE_VALIDATING
-                && !self.image_is_rejected()
-            {
-                return Err(IndexStorageError::PageBusy { page_index: page });
-            }
         }
-        Ok(())
     }
 
-    fn load_and_validate_page(&self, page_index: usize) -> Result<(), IndexStorageError> {
-        let source = self.clone_source().ok_or_else(|| {
-            IndexStorageError::Io(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "index image source is closed before page validation",
-            ))
-        })?;
-        let file_offset = self
-            .source_offset
-            .checked_add(
-                u64::try_from(page_index)
-                    .ok()
-                    .and_then(|page| page.checked_mul(INDEX_IMAGE_PAGE_SIZE as u64))
-                    .ok_or(IndexStorageError::SizeOverflow)?,
-            )
-            .ok_or(IndexStorageError::SizeOverflow)?;
-        let mut scratch = [0_u8; INDEX_IMAGE_PAGE_SIZE];
-        source.read_exact_at(&mut scratch, file_offset)?;
-        source.advise_dontneed(file_offset, INDEX_IMAGE_PAGE_SIZE);
-        self.validate_and_install_page(page_index, &scratch)
-    }
-
-    fn validate_and_install_page(
-        &self,
-        page_index: usize,
-        page: &[u8; INDEX_IMAGE_PAGE_SIZE],
-    ) -> Result<(), IndexStorageError> {
+    fn validate_mapped_page(&self, page_index: usize) -> Result<(), IndexStorageError> {
         let expected_binding = self
             .expected_binding
             .ok_or(IndexStorageError::InvalidArgument(
                 "anonymous index page unexpectedly requires validation",
             ))?;
+        let offset = page_index * INDEX_IMAGE_PAGE_SIZE;
+        // SAFETY: `offset` and the fixed page length are inside `image_len` by
+        // construction, and the mapping remains alive for this borrow.
+        let page =
+            unsafe { slice::from_raw_parts(self.data_ptr().add(offset), INDEX_IMAGE_PAGE_SIZE) };
+        let page: &[u8; INDEX_IMAGE_PAGE_SIZE] = page
+            .try_into()
+            .expect("fixed mapped page has the index image page size");
         let expected_first_slot = page_index * INDEX_IMAGE_SLOTS_PER_PAGE;
         let expected_valid_slots = self.valid_slots_in_page(page_index);
         validate_page_header(
@@ -1265,57 +951,7 @@ impl IndexStorageCore {
                 .runtime_state()
                 .map_err(|reason| IndexStorageError::CorruptSlot { slot_index, reason })?;
         }
-
-        let offset = page_index * INDEX_IMAGE_PAGE_SIZE;
-        // SAFETY: only the single thread that won `CAS(UNCHECKED -> VALIDATING)`
-        // reaches here, and no reader or writer touches bytes of `page_index`
-        // until `PAGE_STATE_VALID` is published with `Release` ordering.
-        // `offset + INDEX_IMAGE_PAGE_SIZE <= image_len` by construction.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                page.as_ptr(),
-                self.data_mut_ptr().add(offset),
-                INDEX_IMAGE_PAGE_SIZE,
-            );
-        }
         Ok(())
-    }
-
-    /// Installs one page prefetched by the background warmer without acquiring
-    /// any partition lock. Returns `false` if the image became rejected.
-    fn install_prefetched_page(
-        &self,
-        page_index: usize,
-        page: &[u8; INDEX_IMAGE_PAGE_SIZE],
-    ) -> bool {
-        if self.image_is_rejected() {
-            return false;
-        }
-        let state = &self.page_states[page_index];
-        if state
-            .compare_exchange(
-                PAGE_STATE_UNCHECKED,
-                PAGE_STATE_VALIDATING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            return !self.image_is_rejected();
-        }
-        let mut guard = PageValidatingGuard::new(self, page_index);
-        match self.validate_and_install_page(page_index, page) {
-            Ok(()) => {
-                self.mark_page_validated(page_index);
-                guard.disarm();
-                !self.image_is_rejected()
-            }
-            Err(_) => {
-                self.mark_page_rejected(page_index);
-                guard.disarm();
-                false
-            }
-        }
     }
 
     fn image_is_rejected(&self) -> bool {
@@ -1359,11 +995,17 @@ impl IndexStorageCore {
     }
 
     fn data_ptr(&self) -> *const u8 {
-        self.data_pointer.cast_const()
+        // SAFETY: `data_pointer` addresses the stable allocation owned by
+        // `backing`, and `data_offset + image_len` was checked against that
+        // allocation during construction.
+        unsafe { self.data_pointer.cast_const().add(self.data_offset) }
     }
 
     fn data_mut_ptr(&self) -> *mut u8 {
-        self.data_pointer
+        // SAFETY: callers provide exclusive access to a non-overlapping partition
+        // range. Using the cached raw allocation pointer avoids manufacturing
+        // overlapping `&mut Backing` references for concurrent ranges.
+        unsafe { self.data_pointer.add(self.data_offset) }
     }
 }
 
@@ -1379,18 +1021,20 @@ const fn slot_offset(page: usize, slot_in_page: usize) -> usize {
         + slot_in_page * INDEX_IMAGE_SLOT_SIZE
 }
 
-/// Canonically sharded views over one anonymous or demand-paged index image.
+/// Canonically sharded views over one anonymous or recovered index image.
 ///
 /// Every view owns its physical counters and is protected by one range lock;
-/// all views share a single anonymous backing allocation, page-validation
-/// table, striped page-load waiters, and sticky image-health state. Both warm
-/// open and cold open perform O(partitions) startup work without file-backed
-/// VMAs.
+/// all views share a single backing buffer or mapping, page-validation table,
+/// and sticky image-health state. On Unix (`MAP_PRIVATE`), mapping and
+/// warm-image startup work are O(partitions) until a slot page is actually
+/// touched. On Windows, warm recovery reads the complete index image eagerly
+/// into a private heap buffer during open (O(slot-count) upfront I/O, which can
+/// be material for multi-GiB indexes) while page checksum validation remains
+/// lazy on first access.
 pub struct PartitionedIndexStorage {
     slot_count: usize,
     ranges: Box<[IndexPartitionRange]>,
     partitions: Box<[RwLock<IndexStorage>]>,
-    warmer: Mutex<Option<IndexWarmerHandle>>,
 }
 
 pub struct IndexPartitionReadGuard<'a> {
@@ -1480,32 +1124,6 @@ impl PartitionedIndexStorage {
         Self::from_core(ranges, core, Some(partition_stats))
     }
 
-    #[cfg(test)]
-    pub fn map_private_io(
-        source: Arc<dyn PositionedIo>,
-        file_offset: u64,
-        slot_count: usize,
-        expected_binding: IndexImageBinding,
-        partition_stats: &[IndexPhysicalStats],
-    ) -> Result<Self, IndexStorageError> {
-        let ranges = canonical_index_partition_ranges(slot_count)?;
-        if partition_stats.len() != ranges.len()
-            || ranges
-                .iter()
-                .zip(partition_stats)
-                .any(|(range, stats)| !stats.is_valid_for(range.slot_count))
-        {
-            return Err(IndexStorageError::InvalidPhysicalStats);
-        }
-        let core = IndexStorageCore::from_source(
-            Arc::new(PositionedIoPageSource(source)),
-            file_offset,
-            slot_count,
-            expected_binding,
-        )?;
-        Self::from_core(ranges, core, Some(partition_stats))
-    }
-
     pub const fn slot_count(&self) -> usize {
         self.slot_count
     }
@@ -1518,210 +1136,14 @@ impl PartitionedIndexStorage {
         &self.ranges
     }
 
-    /// Starts one low-priority background thread that sequentially prefetches
-    /// untouched pages from the recovered image in 1 MiB batches without
-    /// acquiring partition locks, then closes the source file descriptor once
-    /// all pages are valid.
-    pub fn start_background_warmer(&self, max_bytes_per_second: u64) -> io::Result<()> {
-        let core = {
-            let first = self.partitions[0]
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            first.core.as_ref().map(Arc::downgrade)
-        };
-        let Some(core_weak) = core else {
-            return Ok(());
-        };
-        let should_run = core_weak
-            .upgrade()
-            .is_some_and(|core| core.expected_binding.is_some() && core.clone_source().is_some());
-        if !should_run {
-            return Ok(());
-        }
-        let mut slot = self
-            .warmer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if slot.is_some() {
-            return Ok(());
-        }
-        let stop = Arc::new(WarmerStop::new());
-        let worker_stop = Arc::clone(&stop);
-        let thread = thread::Builder::new()
-            .name("cache2-index-warmer".to_owned())
-            .stack_size(CACHE_THREAD_STACK_BYTES)
-            .spawn(move || run_index_warmer(core_weak, worker_stop, max_bytes_per_second))?;
-        *slot = Some(IndexWarmerHandle {
-            stop,
-            thread: Some(thread),
-        });
-        Ok(())
-    }
-
-    /// Stops and joins any active background index warmer.
-    pub fn stop_background_warmer(&self) {
-        let handle = self
-            .warmer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(mut handle) = handle {
-            handle.stop_and_join();
-        }
-    }
-
     /// Releases the shared image after worker shutdown and any snapshot write.
     /// Each lock covers only index access. Queued and submitted reads already
     /// own their descriptors and do not hold a partition guard across I/O.
     pub fn release_backing(&self) {
-        self.stop_background_warmer();
         for partition in &self.partitions {
             let mut storage = partition.write().unwrap_or_else(|error| error.into_inner());
             storage.core = None;
         }
-    }
-
-    /// Ensures a contiguous range of pages is loaded and validated without
-    /// holding any partition lock.
-    pub fn ensure_page_range_valid(
-        &self,
-        first_page: usize,
-        page_count: usize,
-    ) -> Result<(), IndexStorageError> {
-        let core = {
-            let partition = read_partition(&self.partitions[0], 0)?;
-            Arc::clone(partition.core.as_ref().ok_or(IndexStorageError::Closed)?)
-        };
-        for page in first_page..first_page + page_count {
-            core.ensure_page_valid(page)?;
-        }
-        Ok(())
-    }
-
-    /// Returns `true` if lazy validation or background prefetching has marked
-    /// the recovered index image unusable.
-    pub fn is_image_rejected(&self) -> bool {
-        self.partitions[0]
-            .read()
-            .ok()
-            .and_then(|partition| partition.core.as_ref().map(|core| core.image_is_rejected()))
-            .unwrap_or(false)
-    }
-
-    /// Copies every raw page of one canonical partition atomically under a
-    /// single shared partition read guard.
-    ///
-    /// Taking one read guard per partition guarantees an intra-partition
-    /// cuckoo relocation can never be torn across chunks, eliminating
-    /// duplicate or dropped slots even on multi-GiB indexes with >256 pages
-    /// per partition.
-    pub fn copy_full_partition_raw(
-        &self,
-        partition_id: usize,
-        output: &mut [u8],
-    ) -> Result<(), IndexStorageError> {
-        let range = *self
-            .ranges
-            .get(partition_id)
-            .ok_or(IndexStorageError::InvalidArgument(
-                "partition id is out of bounds",
-            ))?;
-        let byte_len = range
-            .page_count
-            .checked_mul(INDEX_IMAGE_PAGE_SIZE)
-            .ok_or(IndexStorageError::SizeOverflow)?;
-        if output.len() != byte_len {
-            return Err(IndexStorageError::InvalidArgument(
-                "invalid partition snapshot buffer length",
-            ));
-        }
-        let partition = read_partition(&self.partitions[partition_id], partition_id)?;
-        let core = partition.core()?;
-        let first_global_page = range.first_page;
-        core.ensure_image_usable(first_global_page)?;
-        for page in first_global_page..first_global_page + range.page_count {
-            core.ensure_page_valid(page)?;
-        }
-        let byte_offset = first_global_page
-            .checked_mul(INDEX_IMAGE_PAGE_SIZE)
-            .ok_or(IndexStorageError::SizeOverflow)?;
-        // SAFETY: `partition` holds a shared read guard covering the complete
-        // canonical partition `first_global_page..first_global_page + range.page_count`,
-        // every page in that range is `PAGE_STATE_VALID`, and
-        // `byte_offset + byte_len` is inside the owned backing allocation.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                core.data_ptr().add(byte_offset),
-                output.as_mut_ptr(),
-                byte_len,
-            );
-        }
-        core.ensure_image_usable(first_global_page)
-    }
-
-    /// Encodes a batch of raw copied index pages in place with fresh headers
-    /// and CRC32C checksums outside any partition lock, returning the exact
-    /// number of populated value slots emitted.
-    pub fn encode_raw_pages_for_image(
-        &self,
-        first_global_page: usize,
-        raw_pages: &mut [u8],
-        binding: IndexImageBinding,
-    ) -> Result<u64, IndexStorageError> {
-        if !binding.is_valid() {
-            return Err(IndexStorageError::InvalidArgument(
-                "warm index image binding must be non-zero",
-            ));
-        }
-        if !raw_pages.len().is_multiple_of(INDEX_IMAGE_PAGE_SIZE) {
-            return Err(IndexStorageError::InvalidArgument(
-                "raw index page batch must be page aligned",
-            ));
-        }
-        let mut emitted_values = 0_u64;
-        for (offset_pages, page) in raw_pages
-            .as_chunks_mut::<INDEX_IMAGE_PAGE_SIZE>()
-            .0
-            .iter_mut()
-            .enumerate()
-        {
-            let page_index = first_global_page + offset_pages;
-            let first_slot = page_index * INDEX_IMAGE_SLOTS_PER_PAGE;
-            let valid_slots = self
-                .slot_count
-                .saturating_sub(first_slot)
-                .min(INDEX_IMAGE_SLOTS_PER_PAGE);
-            page[..INDEX_IMAGE_PAGE_HEADER_SIZE].fill(0);
-            encode_page_header(page, page_index, first_slot, valid_slots, binding);
-            for slot_in_page in 0..valid_slots {
-                let slot_off = slot_offset(0, slot_in_page);
-                let encoded: &[u8; INDEX_IMAGE_SLOT_SIZE] = page
-                    [slot_off..slot_off + INDEX_IMAGE_SLOT_SIZE]
-                    .try_into()
-                    .expect("fixed slot slice");
-                let value = IndexSlot::decode(encoded);
-                value
-                    .runtime_state()
-                    .map_err(IndexStorageError::InvalidSlot)?;
-                if value.is_value() {
-                    emitted_values += 1;
-                }
-            }
-            let trailing_start = slot_offset(0, valid_slots);
-            page[trailing_start..].fill(0);
-            let checksum = page_checksum(page);
-            put_u32(page, PAGE_CHECKSUM_OFFSET, checksum);
-        }
-        Ok(emitted_values)
-    }
-
-    #[cfg(test)]
-    pub fn source_fd_open(&self) -> bool {
-        self.partitions[0]
-            .read()
-            .ok()
-            .and_then(|p| p.core.as_ref().map(|c| c.has_open_source()))
-            .unwrap_or(false)
     }
 
     pub fn try_read_hash_partition(
@@ -1864,7 +1286,6 @@ impl PartitionedIndexStorage {
             slot_count,
             ranges,
             partitions: partitions.into_boxed_slice(),
-            warmer: Mutex::new(None),
         })
     }
 
@@ -1900,103 +1321,6 @@ impl PartitionedIndexStorage {
             panic!("poison index partition for test");
         }));
         assert!(result.is_err());
-    }
-}
-
-impl Drop for PartitionedIndexStorage {
-    fn drop(&mut self) {
-        self.stop_background_warmer();
-    }
-}
-
-fn run_index_warmer(
-    core_weak: Weak<IndexStorageCore>,
-    stop: Arc<WarmerStop>,
-    max_bytes_per_second: u64,
-) {
-    let Ok(mut batch) = try_vec::<u8>(WARM_IMAGE_WRITE_BATCH_BYTES, "index warmer batch") else {
-        return;
-    };
-    batch.resize(WARM_IMAGE_WRITE_BATCH_BYTES, 0);
-
-    let mut page = 0_usize;
-    loop {
-        if stop.is_stopped() {
-            return;
-        }
-        let Some(core) = core_weak.upgrade() else {
-            return;
-        };
-        if core.image_is_rejected() || page >= core.page_count {
-            return;
-        }
-        while page < core.page_count
-            && core.page_states[page].load(Ordering::Acquire) != PAGE_STATE_UNCHECKED
-        {
-            page += 1;
-        }
-        if page >= core.page_count {
-            return;
-        }
-        let run_start = page;
-        let max_end = (run_start + WARM_BATCH_PAGES).min(core.page_count);
-        let mut run_end = run_start + 1;
-        while run_end < max_end
-            && core.page_states[run_end].load(Ordering::Acquire) == PAGE_STATE_UNCHECKED
-        {
-            run_end += 1;
-        }
-        page = run_end;
-
-        let Some(source) = core.clone_source() else {
-            return;
-        };
-        let batch_pages = run_end - run_start;
-        let batch_bytes = batch_pages * INDEX_IMAGE_PAGE_SIZE;
-        let Some(file_offset) = core
-            .source_offset
-            .checked_add((run_start as u64).saturating_mul(INDEX_IMAGE_PAGE_SIZE as u64))
-        else {
-            return;
-        };
-        let started = Instant::now();
-        if source
-            .read_exact_at(&mut batch[..batch_bytes], file_offset)
-            .is_err()
-        {
-            // Exit cleanly without hiding the I/O error: the next foreground
-            // touch on an untouched page will hit `pread` directly and enter
-            // miss-only with full error context.
-            return;
-        }
-        source.advise_dontneed(file_offset, batch_bytes);
-
-        for (offset_pages, page_array) in batch[..batch_bytes]
-            .as_chunks::<INDEX_IMAGE_PAGE_SIZE>()
-            .0
-            .iter()
-            .enumerate()
-        {
-            if stop.is_stopped() {
-                return;
-            }
-            if !core.install_prefetched_page(run_start + offset_pages, page_array) {
-                return;
-            }
-        }
-        drop(core);
-
-        if max_bytes_per_second > 0 {
-            let target_ns = (batch_bytes as u128)
-                .saturating_mul(1_000_000_000)
-                .div_ceil(u128::from(max_bytes_per_second));
-            let target = Duration::from_nanos(u64::try_from(target_ns).unwrap_or(u64::MAX));
-            if let Some(remaining) = target.checked_sub(started.elapsed())
-                && stop.wait_interruptible(remaining)
-            {
-                return;
-            }
-        }
     }
 }
 
@@ -2794,394 +2118,5 @@ mod tests {
                 reason: CorruptPageReason::WrongImageTag { .. }
             })
         ));
-    }
-
-    #[test]
-    fn demand_paged_index_handles_eio_and_truncation_without_sigbus() {
-        use crate::io::file::WritePoint;
-
-        struct FailingPageIo {
-            bytes: Vec<u8>,
-            fail_offset: u64,
-        }
-
-        impl PositionedIo for FailingPageIo {
-            fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
-                if offset == self.fail_offset {
-                    #[cfg(unix)]
-                    return Err(io::Error::from_raw_os_error(libc::EIO));
-                    #[cfg(not(unix))]
-                    return Err(io::Error::other("injected read EIO"));
-                }
-                let start = usize::try_from(offset).unwrap_or(self.bytes.len());
-                if start >= self.bytes.len() {
-                    return Ok(0);
-                }
-                let count = buffer.len().min(self.bytes.len() - start);
-                buffer[..count].copy_from_slice(&self.bytes[start..start + count]);
-                Ok(count)
-            }
-
-            fn write_at(
-                &self,
-                _point: WritePoint,
-                _buffer: &[u8],
-                _offset: u64,
-            ) -> io::Result<usize> {
-                Err(io::Error::other("read-only"))
-            }
-        }
-
-        const SLOT_COUNT: usize = INDEX_IMAGE_SLOTS_PER_PAGE * 2;
-        let source = PartitionedIndexStorage::anonymous(SLOT_COUNT).unwrap();
-        source.write_slot(0, sample_slot(11)).unwrap();
-        source
-            .write_slot(INDEX_IMAGE_SLOTS_PER_PAGE, sample_slot(22))
-            .unwrap();
-        let stats = source.partition_stats().unwrap();
-        let mut image = Vec::new();
-        source.write_warm_image(&mut image, binding(31)).unwrap();
-
-        // Case 1: Truncating the backing file to 0 bytes after warm open never
-        // causes SIGBUS; touching an untouched page returns UnexpectedEof cleanly.
-        let test_file = TestFile::new("zero-sigbus-truncate");
-        let mut file = test_file.create_new();
-        file.write_all(&image).unwrap();
-        file.sync_all().unwrap();
-        let recovered =
-            PartitionedIndexStorage::map_private(&file, 0, SLOT_COUNT, binding(31), &stats)
-                .unwrap();
-        file.set_len(0).unwrap();
-        file.sync_all().unwrap();
-        assert!(matches!(
-            recovered.read_slot(0),
-            Err(IndexStorageError::Io(ref error)) if error.kind() == io::ErrorKind::UnexpectedEof
-        ));
-        assert!(matches!(
-            recovered.read_slot(INDEX_IMAGE_SLOTS_PER_PAGE),
-            Err(IndexStorageError::CorruptPage {
-                reason: CorruptPageReason::PreviouslyRejected,
-                ..
-            })
-        ));
-
-        // Case 2: Injected disk EIO on pread returns IndexStorageError::Io cleanly.
-        let io_source: Arc<dyn PositionedIo> = Arc::new(FailingPageIo {
-            bytes: image,
-            fail_offset: INDEX_IMAGE_PAGE_SIZE as u64,
-        });
-        let recovered =
-            PartitionedIndexStorage::map_private_io(io_source, 0, SLOT_COUNT, binding(31), &stats)
-                .unwrap();
-        assert_eq!(recovered.read_slot(0).unwrap(), sample_slot(11));
-        assert!(matches!(
-            recovered.read_slot(INDEX_IMAGE_SLOTS_PER_PAGE),
-            Err(IndexStorageError::Io(_))
-        ));
-        assert!(matches!(
-            recovered.read_slot(0),
-            Err(IndexStorageError::CorruptPage {
-                reason: CorruptPageReason::PreviouslyRejected,
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn concurrent_readers_and_writers_wait_cleanly_without_page_busy_storm() {
-        use std::sync::Barrier;
-
-        use crate::io::file::WritePoint;
-
-        struct DelayedPageIo {
-            bytes: Vec<u8>,
-            delay: Duration,
-        }
-
-        impl PositionedIo for DelayedPageIo {
-            fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
-                thread::sleep(self.delay);
-                let start = usize::try_from(offset).unwrap_or(self.bytes.len());
-                if start >= self.bytes.len() {
-                    return Ok(0);
-                }
-                let count = buffer.len().min(self.bytes.len() - start);
-                buffer[..count].copy_from_slice(&self.bytes[start..start + count]);
-                Ok(count)
-            }
-
-            fn write_at(
-                &self,
-                _point: WritePoint,
-                _buffer: &[u8],
-                _offset: u64,
-            ) -> io::Result<usize> {
-                Err(io::Error::other("read-only"))
-            }
-        }
-
-        const SLOT_COUNT: usize = INDEX_IMAGE_SLOTS_PER_PAGE * 4;
-        let source = PartitionedIndexStorage::anonymous(SLOT_COUNT).unwrap();
-        for page in 0..4 {
-            source
-                .write_slot(
-                    page * INDEX_IMAGE_SLOTS_PER_PAGE,
-                    sample_slot(page as u64 + 1),
-                )
-                .unwrap();
-        }
-        let stats = source.partition_stats().unwrap();
-        let mut image = Vec::new();
-        source.write_warm_image(&mut image, binding(41)).unwrap();
-
-        let delayed: Arc<dyn PositionedIo> = Arc::new(DelayedPageIo {
-            bytes: image,
-            delay: Duration::from_millis(15),
-        });
-        let recovered = Arc::new(
-            PartitionedIndexStorage::map_private_io(delayed, 0, SLOT_COUNT, binding(41), &stats)
-                .unwrap(),
-        );
-
-        let thread_count = 12;
-        let barrier = Arc::new(Barrier::new(thread_count));
-        let mut handles = Vec::new();
-        for tid in 0..thread_count {
-            let storage = Arc::clone(&recovered);
-            let barrier = Arc::clone(&barrier);
-            handles.push(thread::spawn(move || {
-                barrier.wait();
-                for page in 0..4 {
-                    let base = page * INDEX_IMAGE_SLOTS_PER_PAGE;
-                    if tid % 4 == 0 {
-                        // Writer touches an untouched page while readers race on it.
-                        let write_slot = base + 1 + tid;
-                        storage
-                            .write_slot(write_slot, sample_slot(100 + tid as u64))
-                            .expect("concurrent writer must wait cleanly without PageBusy");
-                    } else {
-                        let observed = storage
-                            .read_slot(base)
-                            .expect("concurrent reader must wait cleanly without PageBusy");
-                        assert_eq!(observed, sample_slot(page as u64 + 1));
-                    }
-                }
-            }));
-        }
-        for handle in handles {
-            handle.join().unwrap();
-        }
-        assert!(!recovered.source_fd_open());
-    }
-
-    #[test]
-    fn background_index_warmer_validates_pages_and_closes_source_fd() {
-        const SLOT_COUNT: usize = INDEX_IMAGE_SLOTS_PER_PAGE * 6;
-        let source = PartitionedIndexStorage::anonymous(SLOT_COUNT).unwrap();
-        for page in 0..6 {
-            source
-                .write_slot(
-                    page * INDEX_IMAGE_SLOTS_PER_PAGE + 3,
-                    sample_slot(page as u64 + 10),
-                )
-                .unwrap();
-        }
-        let stats = source.partition_stats().unwrap();
-        let test_file = TestFile::new("index-warmer");
-        let mut file = test_file.create_new();
-        source.write_warm_image(&mut file, binding(53)).unwrap();
-        file.sync_all().unwrap();
-
-        let recovered =
-            PartitionedIndexStorage::map_private(&file, 0, SLOT_COUNT, binding(53), &stats)
-                .unwrap();
-        assert!(recovered.source_fd_open());
-        for page in 0..6 {
-            assert_eq!(
-                recovered.page_validation_state(page).unwrap(),
-                PageValidationState::Unchecked
-            );
-        }
-
-        recovered.start_background_warmer(256 << 20).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while recovered.source_fd_open() {
-            assert!(
-                Instant::now() < deadline,
-                "background warmer did not finish validating all pages and closing fd"
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
-
-        for page in 0..6 {
-            assert_eq!(
-                recovered.page_validation_state(page).unwrap(),
-                PageValidationState::Valid
-            );
-            assert_eq!(
-                recovered
-                    .read_slot(page * INDEX_IMAGE_SLOTS_PER_PAGE + 3)
-                    .unwrap(),
-                sample_slot(page as u64 + 10)
-            );
-        }
-        recovered.release_backing();
-    }
-
-    #[test]
-    fn copy_full_partition_raw_is_atomic_across_multi_chunk_partition() {
-        use std::sync::atomic::AtomicBool;
-
-        const PAGES: usize = 300;
-        const SLOT_COUNT: usize = PAGES * INDEX_IMAGE_SLOTS_PER_PAGE;
-        let range = IndexPartitionRange {
-            partition_id: 0,
-            first_page: 0,
-            page_count: PAGES,
-            first_slot: 0,
-            slot_count: SLOT_COUNT,
-        };
-        let core = IndexStorageCore::anonymous(SLOT_COUNT).unwrap();
-        let storage = Arc::new(
-            PartitionedIndexStorage::from_core(vec![range].into_boxed_slice(), core, None).unwrap(),
-        );
-        let slot_a = 0;
-        let slot_b = (PAGES - 1) * INDEX_IMAGE_SLOTS_PER_PAGE;
-        let entry = sample_slot(777);
-        let entry_state = entry.runtime_state().unwrap();
-        storage.write_slot(slot_a, entry).unwrap();
-
-        let done = Arc::new(AtomicBool::new(false));
-        let writer_storage = Arc::clone(&storage);
-        let writer_done = Arc::clone(&done);
-        let writer = thread::spawn(move || {
-            let mut at_a = true;
-            while !writer_done.load(Ordering::Acquire) {
-                let mut guard = writer_storage.write_hash_partition(0).unwrap();
-                if at_a {
-                    guard
-                        .replace_observed(slot_a, entry_state, IndexSlotState::Empty)
-                        .unwrap();
-                    guard
-                        .replace_observed(slot_b, IndexSlotState::Empty, entry_state)
-                        .unwrap();
-                } else {
-                    guard
-                        .replace_observed(slot_b, entry_state, IndexSlotState::Empty)
-                        .unwrap();
-                    guard
-                        .replace_observed(slot_a, IndexSlotState::Empty, entry_state)
-                        .unwrap();
-                }
-                at_a = !at_a;
-            }
-        });
-
-        let mut raw_buf = vec![0_u8; PAGES * INDEX_IMAGE_PAGE_SIZE];
-        for _ in 0..200 {
-            storage.copy_full_partition_raw(0, &mut raw_buf).unwrap();
-            let mut found = 0_usize;
-            for page in 0..PAGES {
-                let page_slice =
-                    &raw_buf[page * INDEX_IMAGE_PAGE_SIZE..(page + 1) * INDEX_IMAGE_PAGE_SIZE];
-                for slot_in_page in 0..INDEX_IMAGE_SLOTS_PER_PAGE {
-                    let offset =
-                        INDEX_IMAGE_PAGE_HEADER_SIZE + slot_in_page * INDEX_IMAGE_SLOT_SIZE;
-                    let slot = IndexSlot::decode(
-                        page_slice[offset..offset + INDEX_IMAGE_SLOT_SIZE]
-                            .try_into()
-                            .unwrap(),
-                    );
-                    if slot != IndexSlot::EMPTY {
-                        assert_eq!(slot, entry);
-                        found += 1;
-                    }
-                }
-            }
-            assert_eq!(
-                found, 1,
-                "atomic partition snapshot must never duplicate or drop a relocated cuckoo slot"
-            );
-        }
-
-        done.store(true, Ordering::Release);
-        writer.join().unwrap();
-    }
-
-    #[test]
-    fn panic_during_page_validation_marks_page_rejected_and_wakes_waiters_immediately() {
-        use std::panic;
-        use std::sync::mpsc;
-
-        use crate::io::file::WritePoint;
-
-        struct PanickingPageIo {
-            entered: Mutex<Option<mpsc::Sender<()>>>,
-        }
-
-        impl PositionedIo for PanickingPageIo {
-            fn read_at(&self, _buffer: &mut [u8], _offset: u64) -> io::Result<usize> {
-                if let Some(tx) = self.entered.lock().unwrap().take() {
-                    let _ = tx.send(());
-                }
-                // Give the concurrent waiter thread time to park on the striped condvar.
-                thread::sleep(Duration::from_millis(25));
-                panic!("simulated panic during page validation");
-            }
-
-            fn write_at(
-                &self,
-                _point: WritePoint,
-                _buffer: &[u8],
-                _offset: u64,
-            ) -> io::Result<usize> {
-                Err(io::Error::other("read-only"))
-            }
-        }
-
-        const SLOT_COUNT: usize = INDEX_IMAGE_SLOTS_PER_PAGE;
-        let source = PartitionedIndexStorage::anonymous(SLOT_COUNT).unwrap();
-        source.write_slot(0, sample_slot(1)).unwrap();
-        let stats = source.partition_stats().unwrap();
-
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let panicking: Arc<dyn PositionedIo> = Arc::new(PanickingPageIo {
-            entered: Mutex::new(Some(entered_tx)),
-        });
-        let recovered = Arc::new(
-            PartitionedIndexStorage::map_private_io(panicking, 0, SLOT_COUNT, binding(81), &stats)
-                .unwrap(),
-        );
-
-        let panicker_storage = Arc::clone(&recovered);
-        let panicker = thread::spawn(move || {
-            let outcome = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-                let _ = panicker_storage.read_slot(0);
-            }));
-            assert!(outcome.is_err());
-        });
-
-        entered_rx.recv().unwrap();
-        let started = Instant::now();
-        let waiter_result = recovered.read_slot(1);
-        let elapsed = started.elapsed();
-        panicker.join().unwrap();
-
-        assert!(
-            elapsed < Duration::from_secs(1),
-            "waiter must wake immediately when PageValidatingGuard drops on panic, took {elapsed:?}"
-        );
-        assert!(matches!(
-            waiter_result,
-            Err(IndexStorageError::CorruptPage {
-                reason: CorruptPageReason::PreviouslyRejected,
-                ..
-            })
-        ));
-        assert!(recovered.is_image_rejected());
-        assert_eq!(
-            recovered.page_validation_state(0).unwrap(),
-            PageValidationState::Rejected
-        );
     }
 }
