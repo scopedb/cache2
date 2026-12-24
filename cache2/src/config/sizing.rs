@@ -46,7 +46,7 @@ const MIB: usize = 1024 * 1024;
 const TIB: u64 = 1024 * 1024 * 1024 * 1024;
 const DEFAULT_CONCURRENCY: usize = 16;
 const TIGHT_MEMORY_THRESHOLD_BYTES: usize = 128 * MIB;
-const MULTI_RECLAIM_DISK_THRESHOLD_BYTES: u64 = 4 * TIB;
+const MULTI_RECLAIM_CAPACITY_THRESHOLD_BYTES: u64 = 3 * TIB;
 const MAX_L1_MEMORY_PERCENT: u8 = 80;
 const DEFAULT_L1_MEMORY_PERCENT: u8 = 25;
 const MAX_PLANNED_L1_SHARDS: usize = 64;
@@ -303,36 +303,25 @@ fn search_candidates(
     tight_topology: bool,
     extra_spare_bytes: usize,
 ) -> Option<CacheConfig> {
-    let (target_read, target_write, reclaim_ladder, shard_ladder, read_admission) =
-        if tight_topology {
-            (
-                2_usize,
-                1_usize,
-                [1_usize, 0],
-                shard_candidates(4),
-                ReadAdmission::Immediate,
-            )
-        } else {
-            let read_workers = sizing.concurrency.clamp(4, 32);
-            let write_workers = (sizing.concurrency / 4).clamp(2, 8);
-            let reclaim_workers = if sizing.disk_budget_bytes >= MULTI_RECLAIM_DISK_THRESHOLD_BYTES
-            {
-                [2_usize, 1]
-            } else {
-                [1_usize, 0]
-            };
-            let target_shards = (sizing.concurrency / 4).clamp(1, 8).max(reclaim_workers[0]) as u32;
-            (
-                read_workers,
-                write_workers,
-                reclaim_workers,
-                shard_candidates(target_shards),
-                ReadAdmission::Wait {
-                    timeout: PLANNED_READ_WAIT_TIMEOUT,
-                    max_waiters: Some(PLANNED_READ_MAX_WAITERS),
-                },
-            )
-        };
+    let (target_read, target_write, target_shards, read_admission) = if tight_topology {
+        (2_usize, 1_usize, 4_u32, ReadAdmission::Immediate)
+    } else {
+        let read_workers = sizing.concurrency.clamp(4, 32);
+        let write_workers = (sizing.concurrency / 4).clamp(2, 8);
+        let target_shards = (sizing.concurrency / 4).clamp(1, 8) as u32;
+        (
+            read_workers,
+            write_workers,
+            target_shards,
+            ReadAdmission::Wait {
+                timeout: PLANNED_READ_WAIT_TIMEOUT,
+                max_waiters: Some(PLANNED_READ_MAX_WAITERS),
+            },
+        )
+    };
+
+    let shard_ladder = shard_candidates(target_shards);
+    let multi_reclaim_shards = shard_candidates(target_shards.max(2));
 
     for region_size in REGION_SIZE_LADDER {
         if region_size < min_region_size || region_size > max_region_size {
@@ -342,24 +331,15 @@ fn search_candidates(
         if entries_per_region == 0 {
             continue;
         }
-        for &append_shards in &shard_ladder {
-            if append_shards == 0 {
-                continue;
-            }
-            let mut tried_reclaim = 0_usize;
-            for &reclaim_candidate in &reclaim_ladder {
-                if reclaim_candidate == 0 {
+        if !tight_topology {
+            for &append_shards in &multi_reclaim_shards {
+                if append_shards < 2 {
                     continue;
                 }
-                let reclaim_workers = reclaim_candidate.min(append_shards as usize);
-                if reclaim_workers == tried_reclaim {
-                    continue;
-                }
-                tried_reclaim = reclaim_workers;
                 let posix = PosixIoOptions {
                     read_workers: target_read,
                     write_workers: target_write,
-                    reclaim_workers,
+                    reclaim_workers: 2,
                 };
                 if let Some(config) = try_build_candidate(
                     sizing,
@@ -371,16 +351,33 @@ fn search_candidates(
                     read_admission,
                     tight_topology,
                     extra_spare_bytes,
-                ) {
-                    // Only spend extra memory on a second reclaim worker when the
-                    // planned storage actually reaches multi-TB scale; otherwise
-                    // let the next iteration use 1 reclaim worker so disk-budget
-                    // growth never shrinks memory-bound capacity.
-                    if reclaim_workers > 1 && config.storage().capacity_bytes() < 3 * TIB {
-                        continue;
-                    }
+                ) && config.storage().capacity_bytes() >= MULTI_RECLAIM_CAPACITY_THRESHOLD_BYTES
+                {
                     return Some(config);
                 }
+            }
+        }
+        for &append_shards in &shard_ladder {
+            if append_shards == 0 {
+                continue;
+            }
+            let posix = PosixIoOptions {
+                read_workers: target_read,
+                write_workers: target_write,
+                reclaim_workers: 1,
+            };
+            if let Some(config) = try_build_candidate(
+                sizing,
+                region_size,
+                entries_per_region,
+                data_stride,
+                append_shards,
+                posix,
+                read_admission,
+                tight_topology,
+                extra_spare_bytes,
+            ) {
+                return Some(config);
             }
         }
     }
@@ -795,21 +792,28 @@ mod tests {
     #[test]
     fn increasing_disk_budget_never_breaks_planning_or_headroom() {
         let cases = [
-            (32 * MIB, [10 * GIB, 4 * TIB, u64::MAX]),
-            (64 * MIB, [10 * GIB, 4 * TIB, u64::MAX]),
-            (256 * MIB, [500 * GIB, 32 * TIB, u64::MAX]),
-            (GIB_USIZE, [500 * GIB, 4 * TIB, u64::MAX]),
+            (32 * MIB, 16, 16 * 1024, [10 * GIB, 4 * TIB, u64::MAX]),
+            (64 * MIB, 16, 16 * 1024, [10 * GIB, 4 * TIB, u64::MAX]),
+            (256 * MIB, 16, 16 * 1024, [500 * GIB, 32 * TIB, u64::MAX]),
+            (256 * MIB, 4, 16 * 1024, [3 * TIB, 4 * TIB, u64::MAX]),
+            (520 * MIB, 16, 256 * 1024, [3584 * GIB, 4 * TIB, u64::MAX]),
+            (GIB_USIZE, 16, 16 * 1024, [500 * GIB, 4 * TIB, u64::MAX]),
         ];
-        for (mem, disks) in cases {
+        for (mem, concurrency, avg_val, disks) in cases {
             let mut prev_capacity = 0_u64;
             for disk in disks {
-                let sizing = SizingOptions::new(disk, mem).io_mode(IoMode::Buffered);
-                let config = CacheConfig::plan(sizing)
-                    .unwrap_or_else(|error| panic!("({disk}, {mem}) failed: {error}"));
+                let sizing = SizingOptions::new(disk, mem)
+                    .avg_value_bytes(avg_val)
+                    .concurrency(concurrency)
+                    .io_mode(IoMode::Buffered);
+                let config = CacheConfig::plan(sizing).unwrap_or_else(|error| {
+                    panic!("({disk}, {mem}, c={concurrency}, v={avg_val}) failed: {error}")
+                });
                 assert_invariants(sizing, &config);
                 assert!(
                     config.storage().capacity_bytes() >= prev_capacity,
-                    "capacity shrank when disk budget grew for mem={mem}, disk={disk}"
+                    "capacity shrank when disk budget grew for mem={mem}, c={concurrency}, v={avg_val}, disk={disk}: {} < {prev_capacity}",
+                    config.storage().capacity_bytes()
                 );
                 prev_capacity = config.storage().capacity_bytes();
             }
