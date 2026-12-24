@@ -213,4 +213,13 @@ mod tests {
 
         assert_eq!(RecordHeader::aligned_len(usize::MAX, 1), None);
     }
+
+    #[test]
+    fn aligned_record_start_enforces_64k_page_threshold_and_overflow() {
+        assert_eq!(aligned_record_start(64, 65_504), Some(64));
+        assert_eq!(aligned_record_start(64, 65_536), Some(4096));
+        assert_eq!(aligned_record_start(0, 32 * 1024 * 1024), Some(0));
+        assert_eq!(aligned_record_start(4096, 65_536), Some(4096));
+        assert_eq!(aligned_record_start(u64::MAX, 65_536), None);
+    }
 }

@@ -3004,6 +3004,21 @@ fn flushed_tombstone_only_active_region_rotates_cleanly_without_stale_receipt() 
         drop(held_1);
         runtime.drain().unwrap();
 
+        let wait_reclaim_idle = || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let region = runtime.detailed_snapshot().unwrap().region;
+                if region.reclaiming_region_count == 0 && region.sealed_region_count == 0 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "reclaim worker did not go idle before single-partition read: {region:?}"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+
         // `FooterlessSingle` put (`record_bytes == region_size - 32 > region_size - 80`)
         // requires `entry_count == 0`, triggering `NeedsRotation` on the
         // flushed tombstone-only Region.
@@ -3011,6 +3026,7 @@ fn flushed_tombstone_only_active_region_rotates_cleanly_without_stale_receipt() 
         let footerless_val = vec![0x5a_u8; (region_size as usize) - 64 - footerless_key.len()];
         eventually_admitted(|| runtime.put_l2(footerless_key, &footerless_val));
         runtime.drain().unwrap();
+        wait_reclaim_idle();
         assert_eq!(runtime.snapshot().health, crate::CacheHealth::Running);
         assert!(runtime.regions().is_healthy());
         assert_eq!(
@@ -3054,6 +3070,7 @@ fn flushed_tombstone_only_active_region_rotates_cleanly_without_stale_receipt() 
         let tail_val = b"tail-normal-value";
         eventually_admitted(|| runtime.put_l2(tail_key, tail_val));
         runtime.drain().unwrap();
+        wait_reclaim_idle();
         assert_eq!(runtime.snapshot().health, crate::CacheHealth::Running);
         assert!(runtime.regions().is_healthy());
         assert_eq!(
@@ -3534,13 +3551,13 @@ fn mixed_small_and_64k_records_reclaim_and_hot_reinsert() {
             .unwrap();
     let runtime = session.runtime().unwrap().clone();
 
-    let shard0_key = |prefix: &str, start: u32| -> String {
+    let key_for_shard = |target_shard: usize, prefix: &str, start: u32| -> String {
         for n in start.. {
             let candidate = format!("{prefix}-{n}");
             if runtime
                 .regions()
                 .append_shard(hash_key(data.hash_seed, candidate.as_bytes()))
-                == 0
+                == target_shard
             {
                 return candidate;
             }
@@ -3548,9 +3565,12 @@ fn mixed_small_and_64k_records_reclaim_and_hot_reinsert() {
         unreachable!()
     };
 
-    // Put `hot-small` and `hot-64k` on shard 0's first Region and heat them up.
-    let hot_small_key = shard0_key("hot-sm", 0);
-    let hot_large_key = shard0_key("hot-64k", 0);
+    // Phase 1: fill shard 0's first Region with `hot-small`, `hot-64k`, and
+    // mixed cold records until `region_rotations == 1` (`free_regions: 3 -> 2 ==
+    // ahead_watermark`, so reclaim does not start yet), then `drain()` so shard 0
+    // is completely idle and heat both hot keys in `RegionIndex`.
+    let hot_small_key = key_for_shard(0, "hot-sm", 0);
+    let hot_large_key = key_for_shard(0, "hot-64k", 0);
     let hot_small_val = vec![0x11_u8; 1024];
     let hot_large_val = vec![0x22_u8; 64 * 1024];
     let cold_small_val = vec![0x33_u8; 1024];
@@ -3558,7 +3578,24 @@ fn mixed_small_and_64k_records_reclaim_and_hot_reinsert() {
 
     eventually_admitted(|| runtime.put_l2(hot_small_key.as_bytes(), &hot_small_val));
     eventually_admitted(|| runtime.put_l2(hot_large_key.as_bytes(), &hot_large_val));
+    let mut seq = 0_u32;
+    while runtime.snapshot().region_rotations < 1 {
+        let sk = key_for_shard(0, "cold-s0-sm", seq);
+        seq += 1;
+        let lk = key_for_shard(0, "cold-s0-64k", seq);
+        seq += 1;
+        if runtime.snapshot().region_rotations >= 1 {
+            break;
+        }
+        eventually_admitted(|| runtime.put_l2(sk.as_bytes(), &cold_small_val));
+        if runtime.snapshot().region_rotations >= 1 {
+            break;
+        }
+        eventually_admitted(|| runtime.put_l2(lk.as_bytes(), &cold_large_val));
+        assert!(seq < 200, "failed to trigger shard 0 Region rotation");
+    }
     runtime.drain().unwrap();
+    assert_eq!(runtime.snapshot().reclaim.regions, 0);
     for _ in 0..3 {
         assert_eq!(
             runtime
@@ -3578,23 +3615,45 @@ fn mixed_small_and_64k_records_reclaim_and_hot_reinsert() {
         );
     }
 
-    // Write cold mixed small + 64 KiB records on shard 0 until 2 rotations have
-    // occurred (`free_regions: 3 -> 1 < ahead_watermark = 2`), so Region 0 is
-    // reclaimed first while `free_regions > 0` and foreground writers are idle.
-    let mut seq = 0_u32;
-    while runtime.snapshot().region_rotations < 2 {
-        let sk = shard0_key("cold-sm", seq);
-        seq += 1;
-        let lk = shard0_key("cold-64k", seq);
-        seq += 1;
-        eventually_admitted(|| runtime.put_l2(sk.as_bytes(), &cold_small_val));
-        if runtime.snapshot().region_rotations >= 2 {
-            break;
+    // Phase 2: fill shard 1's Active Region until the first `Overloaded`
+    // (`NeedsRotation`) triggers the 2nd rotation, then stop submitting
+    // foreground mutations immediately without retrying. That leaves both
+    // `append_gates[0]` and the global `RegionManager` mutex completely idle
+    // when ahead reclaim reinserts `hot-small` and `hot-64k` onto shard 0
+    // (and avoids calling `drain()` before reclaim finishes, which would set
+    // `MUTATION_DRAINING` and downgrade reclaim's `try_enter()` budget).
+    let mut seq_s1 = 0_u32;
+    'fill_shard1: while runtime.snapshot().region_rotations < 2 {
+        let sk = key_for_shard(1, "cold-s1-sm", seq_s1);
+        seq_s1 += 1;
+        let lk = key_for_shard(1, "cold-s1-64k", seq_s1);
+        seq_s1 += 1;
+        for (key, val) in [
+            (sk.as_bytes(), cold_small_val.as_slice()),
+            (lk.as_bytes(), cold_large_val.as_slice()),
+        ] {
+            if runtime.snapshot().region_rotations >= 2 {
+                break 'fill_shard1;
+            }
+            match runtime.put_l2(key, val) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    let rot_deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    while runtime.snapshot().region_rotations < 2
+                        && std::time::Instant::now() < rot_deadline
+                    {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    if runtime.snapshot().region_rotations >= 2 {
+                        break 'fill_shard1;
+                    }
+                    eventually_admitted(|| runtime.put_l2(key, val));
+                }
+                Err(error) => panic!("unexpected shard 1 put_l2 error: {error}"),
+            }
         }
-        eventually_admitted(|| runtime.put_l2(lk.as_bytes(), &cold_large_val));
-        assert!(seq < 400, "failed to trigger 2 Region rotations");
+        assert!(seq_s1 < 200, "failed to trigger shard 1 Region rotation");
     }
-    runtime.drain().unwrap();
 
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while runtime.snapshot().reclaim.regions == 0 {

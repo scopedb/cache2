@@ -663,6 +663,7 @@ impl ProtocolHarness {
             )
             .unwrap() as usize;
             self.active_data_end[shard] = aligned + record_bytes;
+            self.emit_active_packing_check(shard, false);
         }
 
         self.trace.push(format!(
@@ -1787,6 +1788,26 @@ fn trace_28_legacy_format_v1_crdata_silent_cold_reset(out_dir: &Path) {
     trace.write_to_dir(out_dir);
 }
 
+fn trace_29_page_aligned_large_record_packing(out_dir: &Path) {
+    let mut h = ProtocolHarness::new("29_page_aligned_large_record_packing", 256 * 1024, 5, 2, 1);
+    let k_small_1 = h.key_for_shard(0, 291);
+    let k_large_1 = h.key_for_shard(0, 292);
+    let k_small_2 = h.key_for_shard(0, 293);
+    let k_large_2 = h.key_for_shard(0, 294);
+    h.put_l2(&k_small_1, 2901, 64);
+    assert_ne!(h.active_data_end[0] % 4096, 0);
+    h.put_l2(&k_large_1, 2902, 64 * 1024);
+    h.flush_partial(0);
+    h.get(&k_small_1, true, Some(2901));
+    h.get(&k_large_1, true, Some(2902));
+    h.put_l2(&k_small_2, 2903, 96);
+    h.put_l2(&k_large_2, 2904, 64 * 1024);
+    h.flush_full_seal(0);
+    h.get(&k_small_2, true, Some(2903));
+    h.get(&k_large_2, true, Some(2904));
+    h.trace.write_to_dir(out_dir);
+}
+
 #[test]
 fn export_formal_protocol_traces() {
     let fallback_dir = TestDirectory::new("formal-protocol-traces");
@@ -1833,6 +1854,7 @@ fn export_formal_protocol_traces() {
         trace_26_crash_aborted_image_before_clean_state_reopens_cold,
         trace_27_foreign_non_crdata_file_preserved_byte_for_byte,
         trace_28_legacy_format_v1_crdata_silent_cold_reset,
+        trace_29_page_aligned_large_record_packing,
     ];
 
     for generate in generators {
@@ -1845,7 +1867,7 @@ fn export_formal_protocol_traces() {
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "jsonl"))
         .count();
     assert!(
-        exported_count >= 28,
-        "expected >= 28 exported JSONL protocol traces, found {exported_count}"
+        exported_count >= 29,
+        "expected >= 29 exported JSONL protocol traces, found {exported_count}"
     );
 }
