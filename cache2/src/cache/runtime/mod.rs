@@ -42,9 +42,12 @@ use tokio::runtime::Handle;
 
 use crate::IoRole;
 use crate::cache::runtime::metrics::RuntimeMetrics;
+use crate::checksum::Crc32cHasher;
+use crate::checksum::crc32c;
 use crate::config::CacheConfig;
 use crate::config::runtime::IoMode;
 use crate::config::runtime::IoPoolTopology;
+use crate::config::runtime::RECLAIM_BUFFER_MAX_BYTES;
 use crate::config::runtime::RuntimeOptions;
 use crate::config::runtime::read_io_wait_capacity;
 use crate::config::runtime::read_io_wait_timeout;
@@ -59,6 +62,7 @@ use crate::io::engine::ReadSlotWaiter;
 use crate::io::engine::StoredIoError;
 use crate::io::engine::build_file_engine;
 use crate::io::engine::submit_background_io;
+use crate::io::file::DIRECT_IO_ALIGNMENT;
 use crate::io::file::DataFileHandles;
 use crate::io::fill_control::FLUSH_RETRY;
 use crate::io::fill_control::FillController;
@@ -71,11 +75,19 @@ use crate::memory::MemoryLookup;
 use crate::memory::MemoryReadToken;
 use crate::memory::MemoryStore;
 use crate::memory::MemoryValue;
+use crate::region::DeleteOutcome;
+use crate::region::FlushMode;
+use crate::region::HotReclaimCandidate;
+use crate::region::RegionReclaimStats;
 use crate::region::RegionRotation;
 use crate::region::RegionStageValue;
 use crate::region::RegionStore;
 use crate::region::RegionValue;
+use crate::region::footer::FOOTER_ENTRY_SIZE;
+use crate::region::footer::FOOTER_TRAILER_SIZE;
+use crate::region::footer::FooterTrailer;
 use crate::region::is_read_pressure;
+use crate::region::manager::RegionReclaimReceipt;
 use crate::region::manager::ReinsertBudget;
 use crate::region::reader::PendingRead;
 use crate::region::reader::ReadCandidate;
@@ -87,7 +99,9 @@ use crate::region::record::codec::hash_key;
 use crate::region::record::codec::required_record_bytes;
 use crate::region::recovery::DataSuperblock;
 use crate::region::staging::AppendStaging;
+use crate::region::staging::RestoredActiveMemTable;
 use crate::region::staging::StagingError;
+use crate::region::staging::VolatileLookup;
 use crate::snapshot::CacheHealth;
 use crate::snapshot::CacheIoDirectionSnapshot;
 use crate::snapshot::CacheIoSnapshot;
@@ -103,6 +117,12 @@ mod shutdown_tests;
 
 const WRITE_FLUSH_DELAY: Duration = Duration::from_millis(1);
 const STAGING_RETRY_DELAY: Duration = Duration::from_micros(50);
+const HOT_COALESCE_MAX_GAP: u64 = 64 * 1024;
+const AHEAD_PACE_MIN_DELAY: Duration = Duration::from_millis(1);
+const AHEAD_PACE_MAX_DELAY: Duration = Duration::from_millis(25);
+const AHEAD_PACE_IDLE_DELAY: Duration = Duration::from_millis(10);
+const WRITE_RATE_SAMPLE_WINDOW: Duration = Duration::from_millis(50);
+const WRITE_RATE_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 const LIFECYCLE_RUNNING: u8 = 0;
 const LIFECYCLE_DRAINING: u8 = 1;
 const LIFECYCLE_FAILED: u8 = 2;
@@ -290,6 +310,8 @@ pub enum CacheRead {
     /// L2 because that is where this lookup was served, but the transient
     /// aligned read allocation can be released before `get` returns.
     PromotedL2(MemoryValue),
+    /// An unpromoted zero-length L2 hit served directly from the volatile MemTable.
+    VolatileL2(Box<[u8]>),
 }
 
 enum PreparedGet {
@@ -388,6 +410,7 @@ impl CacheRead {
         match self {
             Self::L1(value) | Self::PromotedL2(value) => value.as_ref(),
             Self::L2(value) => value.value(),
+            Self::VolatileL2(value) => value,
         }
     }
 
@@ -426,6 +449,8 @@ struct RuntimeState {
     reclaim_engines: Box<[Arc<IoEngine>]>,
     reclaim_control: ReclaimControl,
     reclaim_io_timeout: Duration,
+    reclaim_buffer_bytes: usize,
+    write_rate: WriteRateTracker,
     io_recovery: IoRecovery,
     fill_control: Option<FillController>,
     managed_memory: Arc<ManagedMemory>,
@@ -497,6 +522,95 @@ impl ReclaimControl {
         }
         *observed_generation = state.generation;
         Ok(true)
+    }
+
+    /// Waits up to `delay` for ahead pacing, waking immediately if shutdown
+    /// begins or a rotation notification advances `generation`.
+    fn wait_paced(&self, delay: Duration, observed_generation: &mut u64) -> io::Result<bool> {
+        let state = self.state.lock().map_err(|_| poisoned_runtime_error())?;
+        if state.stop {
+            return Ok(false);
+        }
+        if state.generation != *observed_generation {
+            *observed_generation = state.generation;
+            return Ok(true);
+        }
+        let (state, _) = self
+            .changed
+            .wait_timeout(state, delay)
+            .map_err(|_| poisoned_runtime_error())?;
+        if state.stop {
+            return Ok(false);
+        }
+        *observed_generation = state.generation;
+        Ok(true)
+    }
+}
+
+struct WriteRateState {
+    window_start: Instant,
+    window_bytes: u64,
+    ewma_bps: u64,
+}
+
+struct WriteRateTracker {
+    state: Mutex<WriteRateState>,
+}
+
+impl WriteRateTracker {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(WriteRateState {
+                window_start: Instant::now(),
+                window_bytes: 0,
+                ewma_bps: 0,
+            }),
+        }
+    }
+
+    fn record_flushed_bytes(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.window_bytes = state.window_bytes.saturating_add(bytes);
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(state.window_start);
+        if elapsed >= WRITE_RATE_SAMPLE_WINDOW {
+            let elapsed_ns = elapsed.as_nanos().max(1);
+            let inst_bps = u64::try_from(
+                u128::from(state.window_bytes).saturating_mul(1_000_000_000) / elapsed_ns,
+            )
+            .unwrap_or(u64::MAX);
+            state.ewma_bps = if state.ewma_bps == 0 {
+                inst_bps
+            } else {
+                state.ewma_bps.saturating_mul(3).saturating_add(inst_bps) / 4
+            };
+            state.window_start = now;
+            state.window_bytes = 0;
+        }
+    }
+
+    fn pace_delay(&self, read_bytes: u64) -> Duration {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let elapsed = Instant::now().saturating_duration_since(state.window_start);
+        if elapsed > WRITE_RATE_IDLE_TIMEOUT || state.ewma_bps == 0 {
+            return AHEAD_PACE_IDLE_DELAY;
+        }
+        // Pace ahead reclaim reads proportionally to foreground write rate,
+        // clamped to 1..=25 ms so cushion stays smooth without I/O bursts.
+        let target_bps = state.ewma_bps.max(1);
+        let delay_ms = u128::from(read_bytes).saturating_mul(1000)
+            / u128::from(target_bps).saturating_mul(4).max(1);
+        let delay = Duration::from_millis(u64::try_from(delay_ms).unwrap_or(u64::MAX));
+        delay.clamp(AHEAD_PACE_MIN_DELAY, AHEAD_PACE_MAX_DELAY)
     }
 }
 
@@ -615,6 +729,7 @@ struct AppendWorkerState {
     drain_requested: u64,
     drain_completed: u64,
     stop: bool,
+    stop_seal: bool,
     failure: Option<StoredIoError>,
 }
 
@@ -677,12 +792,13 @@ impl AppendWorkerControl {
         Ok(generation)
     }
 
-    fn stop(&self) -> io::Result<()> {
+    fn stop(&self, seal_footer: bool) -> io::Result<()> {
         let (mut state, poisoned) = match self.state.lock() {
             Ok(state) => (state, false),
             Err(error) => (error.into_inner(), true),
         };
         state.stop = true;
+        state.stop_seal |= seal_footer;
         self.changed.notify_all();
         if poisoned {
             Err(poisoned_runtime_error())
@@ -756,6 +872,7 @@ impl CacheRuntime {
         data: DataSuperblock,
         handles: DataFileHandles,
         config: CacheConfig,
+        restored_active: Vec<RestoredActiveMemTable>,
     ) -> io::Result<Self> {
         // Recovery supplies independently validated metadata. It must still
         // match the configuration selected for this open.
@@ -788,6 +905,7 @@ impl CacheRuntime {
             metrics,
             operations,
             reclaim_worker_count,
+            restored_active,
         )?;
         let state = Arc::clone(&workers.state);
         Ok(Self {
@@ -852,6 +970,7 @@ impl CacheRuntime {
                 seqno,
                 previous_bytes,
                 current_bytes,
+                footerless_full,
             } => {
                 if ADMIT_L1 {
                     state.memory.publish(hash, key, value, seqno);
@@ -861,11 +980,13 @@ impl CacheRuntime {
                     // valid best-effort stale outcome.
                     state.memory.delete(hash, key, seqno);
                 }
-                if should_wake_write(
-                    previous_bytes,
-                    current_bytes,
-                    state.write_flush_threshold_bytes,
-                ) {
+                if footerless_full
+                    || should_wake_write(
+                        previous_bytes,
+                        current_bytes,
+                        state.write_flush_threshold_bytes,
+                    )
+                {
                     control.notify(WAKE_DATA)?;
                 }
                 if let Some(activity) = activity {
@@ -900,9 +1021,16 @@ impl CacheRuntime {
         let Some(operation) = state.operations.try_enter() else {
             return Err(state.reject_write());
         };
-        let Some(seqno) = state.regions.try_delete_value(hash)? else {
-            drop(operation);
-            return Err(state.reject_write());
+        let seqno = match state.regions.try_delete_value(&state.staging, hash)? {
+            DeleteOutcome::Deleted(seqno) => seqno,
+            DeleteOutcome::Contended => {
+                drop(operation);
+                return Err(state.reject_write());
+            }
+            DeleteOutcome::NeedsRotation { shard_id } => {
+                let control = &state.append_controls[shard_id];
+                return reject_staged_write(state, control, WAKE_ROTATE | WAKE_URGENT, operation);
+            }
         };
         state.memory.delete(hash, key, seqno);
         if let Some(activity) = activity {
@@ -1053,6 +1181,66 @@ impl CacheRuntime {
                 token
             }
         };
+        let shard_id = state.regions.append_shard(hash);
+        match state
+            .staging
+            .lookup_volatile(shard_id, hash, key, |value, seqno| {
+                if let Some(promoted) = state.memory.promote(read_token, hash, key, value, seqno) {
+                    return Ok(Some((CacheRead::PromotedL2(promoted), true)));
+                }
+                if value.is_empty() {
+                    return Ok(Some((CacheRead::VolatileL2(Box::default()), false)));
+                }
+                let Some(mut lease) = state.managed_memory.try_read_buffer(value.len()) else {
+                    if !state.read_wait_timeout.is_zero() {
+                        if state.activity_counters {
+                            state.metrics.record_read_overload();
+                        }
+                        return Err(io::Error::new(
+                            io::ErrorKind::OutOfMemory,
+                            "L2 volatile read could not reserve its bounded buffer",
+                        ));
+                    }
+                    if let Some(activity) = activity {
+                        RuntimeMetrics::increment(&activity.l2_misses);
+                        RuntimeMetrics::increment(&activity.l2_read_memory_misses);
+                    }
+                    return Ok(None);
+                };
+                // SAFETY: `lease` is exclusively owned and its capacity is rounded
+                // up to `BUFFER_ALIGNMENT >= value.len()`.
+                unsafe {
+                    lease
+                        .as_mut_ptr()
+                        .copy_from_nonoverlapping(value.as_ptr(), value.len());
+                }
+                let initialized = lease.mark_initialized(value.len());
+                debug_assert!(initialized);
+                Ok(Some((
+                    CacheRead::L2(RegionValue::from_volatile_buffer(lease, value.len(), seqno)),
+                    false,
+                )))
+            }) {
+            VolatileLookup::Hit(Ok(Some((read, promoted)))) => {
+                if let Some(activity) = activity {
+                    if promoted {
+                        RuntimeMetrics::increment(&activity.l1_promotions);
+                    }
+                    RuntimeMetrics::increment(&activity.l2_hits);
+                    RuntimeMetrics::add(&activity.served_bytes, read.value().len());
+                }
+                return Ok(PreparedGet::Complete(Some(read)));
+            }
+            VolatileLookup::Hit(Ok(None)) => return Ok(PreparedGet::Complete(None)),
+            VolatileLookup::Hit(Err(error)) => return Err(error),
+            VolatileLookup::Deleted => {
+                if let Some(activity) = activity {
+                    RuntimeMetrics::increment(&activity.l2_misses);
+                }
+                return Ok(PreparedGet::Complete(None));
+            }
+            VolatileLookup::Miss => {}
+        }
         self.prepare_l2(hash, read_token, false)
     }
 
@@ -1342,7 +1530,7 @@ impl CacheRuntime {
     /// Returns [`ShutdownDisposition::UnfencedWrite`] when the session must
     /// retain the data lock for process lifetime because an issued write or flush
     /// could not be fenced.
-    pub fn shutdown(&self) -> io::Result<ShutdownDisposition> {
+    pub fn shutdown(&self, seal_active_footers: bool) -> io::Result<ShutdownDisposition> {
         self.start_close();
         self.state.operations.wait_quiescent()?;
         let _ = self.state.metrics.lifecycle.compare_exchange(
@@ -1357,7 +1545,7 @@ impl CacheRuntime {
             .map_err(|_| poisoned_runtime_error())?
             .take()
             .ok_or_else(closed_runtime_error)?;
-        stop_workers(workers)
+        stop_workers(workers, seal_active_footers)
     }
 
     #[cfg(test)]
@@ -1446,7 +1634,7 @@ fn abort_worker_start(
         let _ = worker.join();
     }
     for shard in &state.append_controls {
-        let _ = shard.stop();
+        let _ = shard.stop(false);
     }
     for worker in append_workers {
         let _ = worker.join();
@@ -1457,6 +1645,10 @@ fn abort_worker_start(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "startup bundles validated handles, config, recovery state, and worker topology"
+)]
 fn start_workers(
     regions: Arc<RegionStore>,
     data: DataSuperblock,
@@ -1465,6 +1657,7 @@ fn start_workers(
     metrics: Arc<RuntimeMetrics>,
     operations: Arc<MutationGate>,
     reclaim_worker_count: usize,
+    restored_active: Vec<RestoredActiveMemTable>,
 ) -> io::Result<RuntimeWorkers> {
     let shard_count = regions.shard_count();
     let options = config.runtime();
@@ -1482,7 +1675,18 @@ fn start_workers(
         data.geometry.region_size,
         &managed_memory,
     )?);
+    for restored in restored_active {
+        regions.reopen_active_region(
+            restored.shard_id,
+            restored.region_id,
+            u64::from(restored.data_end),
+        )?;
+        staging
+            .restore_active(restored)
+            .map_err(staging_runtime_error)?;
+    }
     let memory = Arc::new(MemoryStore::for_runtime(options, l1_entry_capacity)?);
+    let reclaim_buffer_bytes = region_bytes.min(RECLAIM_BUFFER_MAX_BYTES);
     let mut reclaim_buffers = Vec::new();
     reclaim_buffers
         .try_reserve_exact(reclaim_worker_count)
@@ -1495,7 +1699,7 @@ fn start_workers(
     for _ in 0..reclaim_worker_count {
         reclaim_buffers.push(
             managed_memory
-                .try_read_buffer(region_bytes)
+                .try_read_buffer(reclaim_buffer_bytes)
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::OutOfMemory,
@@ -1561,6 +1765,8 @@ fn start_workers(
         reclaim_engines,
         reclaim_control: ReclaimControl::new(),
         reclaim_io_timeout: options.reclaim_io_timeout,
+        reclaim_buffer_bytes,
+        write_rate: WriteRateTracker::new(),
         io_recovery: IoRecovery::new(options.io_recovery_timeout),
         fill_control,
         managed_memory,
@@ -1758,6 +1964,107 @@ fn reclaim_worker(
     Err(error)
 }
 
+fn reclaim_read_aligned(
+    state: &RuntimeState,
+    engine: &IoEngine,
+    buffer: BufferLease,
+    absolute: u64,
+    len: usize,
+) -> io::Result<BufferLease> {
+    let mut attempt = state.background_io_attempt();
+    let io_buffer = match IoBuffer::for_read(buffer, len) {
+        Ok(buffer) => buffer,
+        Err(error) => return Err(error.error),
+    };
+    let request = submit_background_io(
+        engine,
+        IoOperation::read(io_buffer, absolute),
+        state.reclaim_io_timeout,
+        &mut attempt,
+    )
+    .map_err(|error| error.into_lease().0)?;
+    let completion = request
+        .wait_background(engine, &mut attempt)
+        .map_err(|error| error.into_lease().0)?;
+    let (result, returned) = completion.into_lease();
+    let transferred = result?;
+    let returned = returned.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "reclaim completion lost its buffer",
+        )
+    })?;
+    if transferred != len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "reclaim Region read was short",
+        ));
+    }
+    attempt.finish();
+    Ok(returned)
+}
+
+/// Paces ahead-reclaim inter-read intervals strictly outside any
+/// `BackgroundIoAttempt`. Returns `Ok(())` immediately (0 ms sleep) when free
+/// capacity is at or below `low_watermark` or shutdown has started.
+fn maybe_pace_reclaim(
+    state: &RuntimeState,
+    read_bytes: u64,
+    observed_generation: &mut u64,
+) -> io::Result<()> {
+    if state.reclaim_control.is_stopped()? || state.regions.is_reclaim_urgent()? {
+        return Ok(());
+    }
+    let delay = state.write_rate.pace_delay(read_bytes);
+    let _ = state
+        .reclaim_control
+        .wait_paced(delay, observed_generation)?;
+    Ok(())
+}
+
+const MAX_RECLAIM_HOT_CANDIDATES: usize = 4096;
+const HOT_CANDIDATE_RETAINED_CAPACITY: usize = 1024;
+
+struct CoalescedHotSpan {
+    aligned_start: u64,
+    aligned_end: u64,
+    first_idx: usize,
+    last_idx: usize,
+}
+
+fn coalesce_hot_candidates(
+    candidates: &[HotReclaimCandidate],
+    data_end_offset: u64,
+    max_span_bytes: usize,
+) -> Vec<CoalescedHotSpan> {
+    let mut spans: Vec<CoalescedHotSpan> = Vec::new();
+    let align = DIRECT_IO_ALIGNMENT as u64;
+    let max_span = max_span_bytes as u64;
+    for (idx, candidate) in candidates.iter().enumerate() {
+        let start = u64::from(candidate.location.offset());
+        let end = start
+            .saturating_add(u64::from(candidate.location.record_len()))
+            .min(data_end_offset);
+        let aligned_start = start & !(align - 1);
+        let aligned_end = end.div_ceil(align) * align;
+        if let Some(last) = spans.last_mut()
+            && aligned_start <= last.aligned_end.saturating_add(HOT_COALESCE_MAX_GAP)
+            && aligned_end.saturating_sub(last.aligned_start) <= max_span
+        {
+            last.aligned_end = last.aligned_end.max(aligned_end);
+            last.last_idx = idx;
+            continue;
+        }
+        spans.push(CoalescedHotSpan {
+            aligned_start,
+            aligned_end,
+            first_idx: idx,
+            last_idx: idx,
+        });
+    }
+    spans
+}
+
 fn reclaim_worker_result(
     state: &RuntimeState,
     mut buffer: BufferLease,
@@ -1768,6 +2075,9 @@ fn reclaim_worker_result(
     let mut observed_generation = 0_u64;
     let mut reinsert_shards =
         ReinsertShardCursor::new(worker_id, worker_count, state.append_controls.len());
+    let buffer_capacity = state.reclaim_buffer_bytes;
+    let align = DIRECT_IO_ALIGNMENT as u64;
+    let mut hot_candidates: Vec<HotReclaimCandidate> = Vec::new();
     while state.reclaim_control.wait(&mut observed_generation)? {
         loop {
             // Finish an already-started victim, but do not begin another once
@@ -1776,60 +2086,9 @@ fn reclaim_worker_result(
             if state.reclaim_control.is_stopped()? {
                 return Ok(());
             }
-            let mut attempt = state.background_io_attempt();
             let Some(receipt) = state.regions.begin_reclaim()? else {
                 break;
             };
-            let used = usize::try_from(receipt.used_offset).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "reclaim length does not fit usize",
-                )
-            })?;
-            if used != 0 {
-                let io_buffer = match IoBuffer::for_read(buffer, used) {
-                    Ok(buffer) => buffer,
-                    Err(error) => return Err(error.error),
-                };
-                let absolute = state.regions.reclaim_absolute(receipt)?;
-                // Reclaim owns a dedicated pool whose depth matches its worker
-                // count. Use the bounded background wait so transient CAS
-                // contention cannot turn a healthy cache miss-only; foreground
-                // reads use their separately configured admission path.
-                let request = submit_background_io(
-                    engine.as_ref(),
-                    IoOperation::read(io_buffer, absolute),
-                    state.reclaim_io_timeout,
-                    &mut attempt,
-                )
-                .map_err(|error| error.into_lease().0)?;
-                let completion = request
-                    .wait_background(engine.as_ref(), &mut attempt)
-                    .map_err(|error| error.into_lease().0)?;
-                let (result, returned) = completion.into_lease();
-                let transferred = result?;
-                let returned = returned.ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "reclaim completion lost its buffer",
-                    )
-                })?;
-                if transferred != used {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "reclaim Region read was short",
-                    ));
-                }
-                buffer = returned;
-            }
-            let bytes = buffer.prepared(used).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "reclaim buffer is not initialized",
-                )
-            })?;
-            // Keep one completion boundary per source Region while each
-            // reclaimer rotates through a disjoint subset of append shards.
             let reinsert_shard = reinsert_shards.take();
             let budget = state.regions.reinsert_budget()?;
             let preserve_hot = budget != ReinsertBudget::Disabled
@@ -1842,29 +2101,63 @@ fn reclaim_worker_result(
             } else {
                 None
             };
-            let stats = state.regions.scan_reclaim(
-                receipt,
-                bytes,
-                if reinsert_operation.is_some() {
-                    budget
-                } else {
-                    ReinsertBudget::Disabled
-                },
-                |record| {
-                    Ok(matches!(
-                        state
-                            .regions
-                            .try_stage_reinsert(&state.staging, reinsert_shard, record,)?,
-                        RegionStageValue::Staged { .. }
-                    ))
-                },
-            )?;
+            let effective_budget = if reinsert_operation.is_some() {
+                budget
+            } else {
+                ReinsertBudget::Disabled
+            };
+
+            let stats = if receipt.used_offset == 0 {
+                if receipt.physical_record_count != 0 || receipt.footer_len != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "empty sealed Region has non-zero records or footer",
+                    ));
+                }
+                RegionReclaimStats::default()
+            } else if receipt.footer_len == 0 {
+                // Single-record footerless full Region: read only 4 KiB header.
+                let region_abs = state.regions.reclaim_absolute(receipt)?;
+                let read_len = DIRECT_IO_ALIGNMENT.min(receipt.used_offset as usize);
+                buffer =
+                    reclaim_read_aligned(state, engine.as_ref(), buffer, region_abs, read_len)?;
+                let header_bytes = buffer.prepared(read_len).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "reclaim footerless header buffer is not initialized",
+                    )
+                })?;
+                state.regions.reclaim_single_footerless_header(
+                    receipt,
+                    header_bytes,
+                    effective_budget,
+                )?
+            } else {
+                let (footer_stats, returned_buffer) = reclaim_footer_region(
+                    state,
+                    engine.as_ref(),
+                    buffer,
+                    buffer_capacity,
+                    align,
+                    receipt,
+                    reinsert_shard,
+                    effective_budget,
+                    &mut hot_candidates,
+                    &mut observed_generation,
+                )?;
+                buffer = returned_buffer;
+                hot_candidates.clear();
+                if hot_candidates.capacity() > HOT_CANDIDATE_RETAINED_CAPACITY {
+                    hot_candidates.shrink_to(HOT_CANDIDATE_RETAINED_CAPACITY);
+                }
+                footer_stats
+            };
+
             if stats.reinsert_records != 0 {
                 let generation = state.append_controls[reinsert_shard].request_drain()?;
                 state.append_controls[reinsert_shard].wait_for_drain(generation)?;
             }
             state.regions.complete_reclaim(receipt)?;
-            attempt.finish();
             drop(reinsert_operation);
             if state.activity_counters {
                 state.metrics.record_reclaim(stats);
@@ -1888,9 +2181,333 @@ fn reclaim_worker_result(
             for shard in &state.append_controls {
                 shard.notify_if_running(WAKE_ROTATE)?;
             }
+            // Pace between consecutive Regions when operating inside the ahead cushion.
+            maybe_pace_reclaim(state, stats.bytes_read, &mut observed_generation)?;
         }
     }
     Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "footer-driven reclaim coordinates buffer, budget, hot candidates, and pacing state"
+)]
+fn reclaim_footer_region(
+    state: &RuntimeState,
+    engine: &IoEngine,
+    mut buffer: BufferLease,
+    buffer_capacity: usize,
+    align: u64,
+    receipt: RegionReclaimReceipt,
+    reinsert_shard: usize,
+    budget: ReinsertBudget,
+    hot_candidates: &mut Vec<HotReclaimCandidate>,
+    observed_generation: &mut u64,
+) -> io::Result<(RegionReclaimStats, BufferLease)> {
+    hot_candidates.clear();
+    let footer_len = u64::from(receipt.footer_len);
+    if !receipt.used_offset.is_multiple_of(align)
+        || footer_len < FOOTER_TRAILER_SIZE as u64
+        || footer_len > receipt.used_offset
+        || !(footer_len - FOOTER_TRAILER_SIZE as u64).is_multiple_of(FOOTER_ENTRY_SIZE as u64)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "reclaim receipt carries invalid footer length or alignment",
+        ));
+    }
+    let max_hot_candidates = if budget == ReinsertBudget::Disabled {
+        0
+    } else {
+        MAX_RECLAIM_HOT_CANDIDATES
+    };
+    let region_abs = state.regions.reclaim_absolute(receipt)?;
+    let footer_start = receipt.used_offset - footer_len;
+    let aligned_footer_start = footer_start & !(align - 1);
+    let aligned_footer_len = usize::try_from(receipt.used_offset - aligned_footer_start)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "footer length overflow"))?;
+    let mut stats = RegionReclaimStats::default();
+
+    let (trailer, total_live) = if aligned_footer_len <= buffer_capacity {
+        // Common path: single aligned read for the complete footer tail.
+        buffer = reclaim_read_aligned(
+            state,
+            engine,
+            buffer,
+            region_abs + aligned_footer_start,
+            aligned_footer_len,
+        )?;
+        stats.bytes_read = stats.bytes_read.saturating_add(aligned_footer_len as u64);
+        let raw = buffer.prepared(aligned_footer_len).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "reclaim footer buffer is not initialized",
+            )
+        })?;
+        let slice_start = (footer_start - aligned_footer_start) as usize;
+        let footer_slice = &raw[slice_start..];
+        let entries_len = (footer_len as usize) - FOOTER_TRAILER_SIZE;
+        let (entries_bytes, trailer_bytes) = footer_slice.split_at(entries_len);
+        let trailer = FooterTrailer::decode(trailer_bytes).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "reclaim footer trailer failed validation",
+            )
+        })?;
+        if trailer.region_generation != receipt.created_seqno
+            || u64::from(trailer.footer_start_offset) != footer_start
+            || trailer.entry_count as usize * FOOTER_ENTRY_SIZE != entries_len
+            || u64::from(trailer.physical_record_count) != receipt.physical_record_count
+            || crc32c(&[entries_bytes]) != trailer.entries_crc32c
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "reclaim footer trailer metadata or entries CRC mismatch",
+            ));
+        }
+        let total_live = state.regions.reclaim_prepare_footer_entries(
+            receipt,
+            entries_bytes,
+            trailer.data_end_offset,
+            max_hot_candidates,
+            &mut stats,
+            hot_candidates,
+        )?;
+        (trailer, total_live)
+    } else {
+        // Streamed huge footer (> 1 MiB): read trailer first, then stream aligned
+        // chunks of footer entries while computing running CRC32C.
+        let trailer_page_start = receipt.used_offset.saturating_sub(align);
+        let trailer_page_len = (receipt.used_offset - trailer_page_start) as usize;
+        buffer = reclaim_read_aligned(
+            state,
+            engine,
+            buffer,
+            region_abs + trailer_page_start,
+            trailer_page_len,
+        )?;
+        stats.bytes_read = stats.bytes_read.saturating_add(trailer_page_len as u64);
+        let trailer_page = buffer.prepared(trailer_page_len).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "reclaim trailer page is not initialized",
+            )
+        })?;
+        let trailer =
+            FooterTrailer::decode(&trailer_page[trailer_page_len - FOOTER_TRAILER_SIZE..])
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "reclaim streamed footer trailer failed validation",
+                    )
+                })?;
+        let entries_total_bytes = footer_len - FOOTER_TRAILER_SIZE as u64;
+        if trailer.region_generation != receipt.created_seqno
+            || u64::from(trailer.footer_start_offset) != footer_start
+            || u64::from(trailer.entry_count) * FOOTER_ENTRY_SIZE as u64 != entries_total_bytes
+            || u64::from(trailer.physical_record_count) != receipt.physical_record_count
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "reclaim streamed footer trailer metadata mismatch",
+            ));
+        }
+
+        let entries_end = receipt.used_offset - FOOTER_TRAILER_SIZE as u64;
+        let mut cursor = footer_start;
+        let mut hasher = Crc32cHasher::new();
+        let mut live_acc = 0_u64;
+        while cursor < entries_end {
+            maybe_pace_reclaim(state, buffer_capacity as u64, observed_generation)?;
+            let chunk_aligned_start = cursor & !(align - 1);
+            let max_end = (chunk_aligned_start + buffer_capacity as u64).min(receipt.used_offset);
+            let chunk_logical_end = if max_end >= entries_end {
+                entries_end
+            } else {
+                // Keep chunk boundary 16-byte aligned relative to `footer_start`.
+                let usable = max_end - cursor;
+                cursor + usable - (usable % FOOTER_ENTRY_SIZE as u64)
+            };
+            let chunk_read_end = chunk_logical_end.div_ceil(align) * align;
+            let chunk_read_len = (chunk_read_end - chunk_aligned_start) as usize;
+            buffer = reclaim_read_aligned(
+                state,
+                engine,
+                buffer,
+                region_abs + chunk_aligned_start,
+                chunk_read_len,
+            )?;
+            stats.bytes_read = stats.bytes_read.saturating_add(chunk_read_len as u64);
+            let raw = buffer.prepared(chunk_read_len).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "reclaim streamed chunk buffer is not initialized",
+                )
+            })?;
+            let slice_start = (cursor - chunk_aligned_start) as usize;
+            let slice_end = (chunk_logical_end - chunk_aligned_start) as usize;
+            let chunk_entries = &raw[slice_start..slice_end];
+            hasher.update(chunk_entries);
+            live_acc = live_acc.saturating_add(state.regions.reclaim_prepare_footer_entries(
+                receipt,
+                chunk_entries,
+                trailer.data_end_offset,
+                max_hot_candidates,
+                &mut stats,
+                hot_candidates,
+            )?);
+            cursor = chunk_logical_end;
+        }
+        if hasher.finalize() != trailer.entries_crc32c {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "reclaim streamed footer entries CRC mismatch",
+            ));
+        }
+        (trailer, live_acc)
+    };
+
+    if total_live != receipt.physical_record_count {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "reclaim footer live record count does not match Region metadata",
+        ));
+    }
+
+    // Phase 2: selective hot point-read reinsert (0 payload reads for cold Regions).
+    if hot_candidates.is_empty() {
+        return Ok((stats, buffer));
+    }
+    if budget == ReinsertBudget::Disabled {
+        for candidate in hot_candidates.iter().copied() {
+            state
+                .regions
+                .reclaim_drop_hot_candidate(candidate, &mut stats)?;
+        }
+        return Ok((stats, buffer));
+    }
+
+    hot_candidates.sort_unstable_by_key(|candidate| candidate.location.offset());
+    let spans = coalesce_hot_candidates(
+        hot_candidates,
+        u64::from(trailer.data_end_offset),
+        buffer_capacity,
+    );
+    let mut reinsert_budget =
+        RegionStore::reclaim_reinsert_budget_bytes(receipt.used_offset, budget);
+    let mut accepting_reinserts = true;
+
+    for span in spans {
+        let span_len = (span.aligned_end - span.aligned_start) as usize;
+        // Once staging rejects further reinserts, only over-budget records
+        // still need validation if we care about budget-skipped counting; if
+        // no candidate in this span can be reinserted or over-budget, skip I/O.
+        if !accepting_reinserts {
+            let any_over_budget = hot_candidates[span.first_idx..=span.last_idx]
+                .iter()
+                .any(|c| u64::from(c.location.record_len()) > reinsert_budget);
+            if !any_over_budget {
+                for &candidate in &hot_candidates[span.first_idx..=span.last_idx] {
+                    state
+                        .regions
+                        .reclaim_drop_hot_candidate(candidate, &mut stats)?;
+                }
+                continue;
+            }
+        }
+        maybe_pace_reclaim(state, span_len as u64, observed_generation)?;
+        if span_len <= buffer_capacity {
+            buffer = reclaim_read_aligned(
+                state,
+                engine,
+                buffer,
+                region_abs + span.aligned_start,
+                span_len,
+            )?;
+            stats.bytes_read = stats.bytes_read.saturating_add(span_len as u64);
+            let raw = buffer.prepared(span_len).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "reclaim hot span buffer is not initialized",
+                )
+            })?;
+            for &candidate in &hot_candidates[span.first_idx..=span.last_idx] {
+                let rel_start =
+                    (u64::from(candidate.location.offset()) - span.aligned_start) as usize;
+                let max_end = (u64::from(trailer.data_end_offset) - span.aligned_start) as usize;
+                let slice = &raw[rel_start..max_end.min(raw.len())];
+                state.regions.reclaim_process_hot_candidate(
+                    receipt,
+                    candidate,
+                    slice,
+                    &mut reinsert_budget,
+                    &mut accepting_reinserts,
+                    &mut stats,
+                    |record| {
+                        Ok(matches!(
+                            state.regions.try_stage_reinsert(
+                                &state.staging,
+                                reinsert_shard,
+                                record,
+                            )?,
+                            RegionStageValue::Staged { .. }
+                        ))
+                    },
+                )?;
+            }
+        } else if let Some(transient) = state.managed_memory.try_read_buffer(span_len) {
+            let transient = reclaim_read_aligned(
+                state,
+                engine,
+                transient,
+                region_abs + span.aligned_start,
+                span_len,
+            )?;
+            stats.bytes_read = stats.bytes_read.saturating_add(span_len as u64);
+            let raw = transient.prepared(span_len).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "reclaim transient hot buffer is not initialized",
+                )
+            })?;
+            for &candidate in &hot_candidates[span.first_idx..=span.last_idx] {
+                let rel_start =
+                    (u64::from(candidate.location.offset()) - span.aligned_start) as usize;
+                let max_end = (u64::from(trailer.data_end_offset) - span.aligned_start) as usize;
+                let slice = &raw[rel_start..max_end.min(raw.len())];
+                state.regions.reclaim_process_hot_candidate(
+                    receipt,
+                    candidate,
+                    slice,
+                    &mut reinsert_budget,
+                    &mut accepting_reinserts,
+                    &mut stats,
+                    |record| {
+                        Ok(matches!(
+                            state.regions.try_stage_reinsert(
+                                &state.staging,
+                                reinsert_shard,
+                                record,
+                            )?,
+                            RegionStageValue::Staged { .. }
+                        ))
+                    },
+                )?;
+            }
+            drop(transient);
+        } else {
+            // Skip only this oversized (> 1 MiB) hot span when transient
+            // managed memory is unavailable; subsequent <= 1 MiB spans can
+            // still reinsert using the fixed reclaim buffer.
+            for &candidate in &hot_candidates[span.first_idx..=span.last_idx] {
+                state
+                    .regions
+                    .reclaim_drop_hot_candidate(candidate, &mut stats)?;
+            }
+            continue;
+        }
+    }
+    Ok((stats, buffer))
 }
 
 fn append_worker_result(
@@ -1901,66 +2518,55 @@ fn append_worker_result(
     let mut deadline = None;
     let mut rotate_pending = false;
     loop {
-        let (flags, drain_generation, stop, timed_out) = wait_for_shard_work(control, deadline)?;
+        let (flags, drain_generation, stop, stop_seal, timed_out) =
+            wait_for_shard_work(control, deadline)?;
         let draining = drain_generation != 0 || stop;
         let force_flush = flags & WAKE_URGENT != 0 || timed_out || draining || rotate_pending;
         let rotate = flags & WAKE_ROTATE != 0;
+        let need_rotation = if stop || (!rotate && !rotate_pending) {
+            false
+        } else {
+            rotate_pending || state.regions.rotation_requested(shard_id)?
+        };
 
-        match state.staging.shard_fill_snapshot(shard_id) {
-            Ok(Some(fill)) => {
-                if deadline.is_none() {
-                    deadline = Some(Instant::now() + WRITE_FLUSH_DELAY);
-                }
-                if force_flush || fill.bytes >= state.write_flush_threshold_bytes {
-                    let essential =
-                        flags & (WAKE_URGENT | WAKE_ROTATE) != 0 || draining || rotate_pending;
-                    let bytes = fill.bytes as u64;
-                    let records = u32::try_from(fill.records).unwrap_or(u32::MAX);
-                    let charge = match &state.fill_control {
-                        None => Some(FlushCharge {
-                            records: 0,
-                            byte_units: 0,
-                        }),
-                        Some(control) => {
-                            control.try_acquire_flush_budget(bytes, records, essential)
+        if need_rotation {
+            match state.staging.shard_fill_snapshot(shard_id) {
+                Ok(Some(fill)) if fill.has_unsealed_footer || fill.records > 0 => {
+                    let engine = state.write_engine_for(shard_id as u64);
+                    if let Some(outcome) = state.regions.flush_staging_shard(
+                        &state.staging,
+                        engine.as_ref(),
+                        shard_id,
+                        FlushMode::FullSeal,
+                        state.background_io_attempt(),
+                    )? {
+                        deadline = None;
+                        state.write_rate.record_flushed_bytes(outcome.bytes_written);
+                        if outcome.rotated && state.activity_counters {
+                            RuntimeMetrics::increment(&state.metrics.region_rotations);
                         }
-                    };
-                    if let Some(charge) = charge {
-                        let engine = state.write_engine_for(shard_id as u64);
-                        match state.regions.flush_staging_shard(
-                            &state.staging,
-                            engine.as_ref(),
-                            shard_id,
-                            state.background_io_attempt(),
-                        )? {
-                            Some(_) => deadline = None,
-                            None => {
-                                if let Some(control) = &state.fill_control {
-                                    control.refund_flush_budget(charge);
-                                }
-                                deadline = Some(Instant::now() + STAGING_RETRY_DELAY);
-                            }
+                        if outcome.sealed_completed || outcome.rotated {
+                            state.reclaim_control.notify()?;
                         }
                     } else {
-                        deadline = Some(Instant::now() + FLUSH_RETRY);
+                        deadline = Some(Instant::now() + STAGING_RETRY_DELAY);
                     }
                 }
+                Ok(_) => {}
+                Err(StagingError::WouldBlock) => {
+                    deadline = Some(Instant::now() + STAGING_RETRY_DELAY);
+                }
+                Err(error) => return Err(staging_runtime_error(error)),
             }
-            Ok(None) => {
-                deadline = None;
-            }
-            Err(StagingError::WouldBlock) => {
-                deadline = Some(Instant::now() + STAGING_RETRY_DELAY);
-            }
-            Err(error) => return Err(staging_runtime_error(error)),
-        }
 
-        if rotate || rotate_pending {
-            // Manager authority distinguishes a pending capacity request from a
-            // duplicate wake for an already rotated, empty Region.
+            // If free_regions was empty during FullSeal (or staging was already
+            // empty on a warm-reopened finalized Active Region), try rotating now.
             match state.regions.rotate_shard(shard_id)? {
                 RegionRotation::Idle => rotate_pending = false,
-                RegionRotation::Pending => rotate_pending = true,
+                RegionRotation::Pending => {
+                    rotate_pending = true;
+                    state.reclaim_control.notify()?;
+                }
                 RegionRotation::Rotated => {
                     rotate_pending = false;
                     if state.activity_counters {
@@ -1969,24 +2575,94 @@ fn append_worker_result(
                     state.reclaim_control.notify()?;
                 }
             }
+        } else if !stop {
+            match state.staging.shard_fill_snapshot(shard_id) {
+                Ok(Some(fill)) if fill.records > 0 => {
+                    if deadline.is_none() {
+                        deadline = Some(Instant::now() + WRITE_FLUSH_DELAY);
+                    }
+                    if force_flush
+                        || fill.footerless_full
+                        || fill.bytes >= state.write_flush_threshold_bytes
+                    {
+                        let essential = flags & (WAKE_URGENT | WAKE_ROTATE) != 0
+                            || draining
+                            || rotate_pending
+                            || fill.footerless_full;
+                        let bytes = fill.bytes as u64;
+                        let records = u32::try_from(fill.records).unwrap_or(u32::MAX);
+                        let charge = match &state.fill_control {
+                            None => Some(FlushCharge {
+                                records: 0,
+                                byte_units: 0,
+                            }),
+                            Some(control) => {
+                                control.try_acquire_flush_budget(bytes, records, essential)
+                            }
+                        };
+                        if let Some(charge) = charge {
+                            let engine = state.write_engine_for(shard_id as u64);
+                            match state.regions.flush_staging_shard(
+                                &state.staging,
+                                engine.as_ref(),
+                                shard_id,
+                                FlushMode::Partial,
+                                state.background_io_attempt(),
+                            )? {
+                                Some(outcome) => {
+                                    deadline = None;
+                                    state.write_rate.record_flushed_bytes(outcome.bytes_written);
+                                }
+                                None => {
+                                    if let Some(control) = &state.fill_control {
+                                        control.refund_flush_budget(charge);
+                                    }
+                                    deadline = Some(Instant::now() + STAGING_RETRY_DELAY);
+                                }
+                            }
+                        } else {
+                            deadline = Some(Instant::now() + FLUSH_RETRY);
+                        }
+                    }
+                }
+                Ok(_) => {
+                    deadline = None;
+                }
+                Err(StagingError::WouldBlock) => {
+                    deadline = Some(Instant::now() + STAGING_RETRY_DELAY);
+                }
+                Err(error) => return Err(staging_runtime_error(error)),
+            }
         }
 
         if draining {
-            // Owner drains fence producers. A reclaimer requests the same
-            // completion boundary without fencing foreground mutations, so a
-            // short in-progress encode must be retried rather than treated as
-            // structural staging failure.
+            if stop && !stop_seal && !state.regions.is_healthy() {
+                complete_shard_drain(control, drain_generation)?;
+                return Ok(());
+            }
+            let flush_mode = if stop && stop_seal {
+                FlushMode::WarmCloseSeal
+            } else {
+                FlushMode::Partial
+            };
             match state.staging.shard_fill_snapshot(shard_id) {
-                Ok(Some(_)) => {
+                Ok(Some(fill))
+                    if (flush_mode == FlushMode::WarmCloseSeal
+                        && (fill.has_unsealed_footer || fill.records > 0))
+                        || fill.records > 0 =>
+                {
                     let engine = state.write_engine_for(shard_id as u64);
-                    state.regions.flush_staging_shard(
+                    if let Some(outcome) = state.regions.flush_staging_shard(
                         &state.staging,
                         engine.as_ref(),
                         shard_id,
+                        flush_mode,
                         state.background_io_attempt(),
-                    )?;
+                    )? {
+                        state.write_rate.record_flushed_bytes(outcome.bytes_written);
+                    }
                 }
-                Ok(None) => {}
+                Ok(_) => {}
                 Err(StagingError::WouldBlock) => {
                     deadline = Some(Instant::now() + STAGING_RETRY_DELAY);
                     continue;
@@ -2004,7 +2680,7 @@ fn append_worker_result(
 fn wait_for_shard_work(
     control: &AppendWorkerControl,
     deadline: Option<Instant>,
-) -> io::Result<(u8, u64, bool, bool)> {
+) -> io::Result<(u8, u64, bool, bool, bool)> {
     let mut state = control.lock()?;
     let mut timed_out = false;
     while state.wake_flags == 0
@@ -2045,7 +2721,13 @@ fn wait_for_shard_work(
     } else {
         0
     };
-    Ok((flags, drain_generation, state.stop, timed_out))
+    Ok((
+        flags,
+        drain_generation,
+        state.stop,
+        state.stop_seal,
+        timed_out,
+    ))
 }
 
 fn reject_staged_write(
@@ -2114,13 +2796,18 @@ async fn drain_shards_async(state: &RuntimeState) -> io::Result<()> {
     first_error.map_or(Ok(()), Err)
 }
 
-fn stop_workers(mut workers: RuntimeWorkers) -> io::Result<ShutdownDisposition> {
+fn stop_workers(
+    mut workers: RuntimeWorkers,
+    seal_active_footers: bool,
+) -> io::Result<ShutdownDisposition> {
     workers.state.stop_fill_and_recovery();
-    // Joining is the terminal fence. Signal every shard before waiting, without
-    // allocating drain receipts or advancing generations on the close path.
+    // Signal reclaim workers first so any ahead-pacing wait wakes immediately.
     let mut worker_error = None;
+    if let Err(error) = workers.state.reclaim_control.stop() {
+        worker_error.get_or_insert(error);
+    }
     for shard in &workers.state.append_controls {
-        if let Err(error) = shard.stop() {
+        if let Err(error) = shard.stop(seal_active_footers) {
             worker_error.get_or_insert(error);
         }
     }
@@ -2131,9 +2818,6 @@ fn stop_workers(mut workers: RuntimeWorkers) -> io::Result<ShutdownDisposition> 
         if let Err(error) = result {
             worker_error.get_or_insert(error);
         }
-    }
-    if let Err(error) = workers.state.reclaim_control.stop() {
-        worker_error.get_or_insert(error);
     }
     for worker in workers.reclaim_workers.drain(..) {
         let result = worker
@@ -2287,10 +2971,8 @@ mod tests {
     use crate::fixtures::eventually_admitted;
     use crate::fixtures::test_data_superblock;
     use crate::io::engine::IoEngine;
-    use crate::io::file::DIRECT_IO_ALIGNMENT;
     use crate::region::index::packed::IndexEntry;
     use crate::region::index::packed::PackedLocation;
-    use crate::region::record::RECORD_ALIGNMENT;
     use crate::region::record::RECORD_HEADER_SIZE;
     use crate::region::recovery::DATA_REGION_AREA_OFFSET;
 
@@ -2765,193 +3447,164 @@ mod tests {
     }
 
     #[test]
-    fn staging_record_limit_accounts_for_flush_padding_before_rotation() {
+    fn two_ended_memtable_admits_over_ten_thousand_tiny_records_without_record_cap() {
         const REGION_BYTES: usize = 1024 * 1024;
-        for needs_rotation in [false, true] {
-            let (mut store, _directory) = write_pressure_store(REGION_BYTES as u64, 1);
-            let plane = store.runtime().unwrap().clone();
-            let key = b"key";
-            let hash = hash_key(plane.data.hash_seed, key);
-            // Start with a 96-byte record so filling the record vector leaves
-            // an unaligned tail that must be padded before the next append.
-            let first = vec![1; 96 - RECORD_HEADER_SIZE - key.len()];
+        let directory = TestDirectory::new("ten-thousand-tiny-records");
+        let data = test_data_superblock(REGION_BYTES as u64, 4);
+        let options = RuntimeOptions {
+            append_shards: 1,
+            l1_capacity_bytes: 0,
+            fill_control: FillControlOptions::Disabled,
+            stats: StatsOptions {
+                activity_counters: true,
+                ..Default::default()
+            },
+            ..RuntimeOptions::default()
+        };
+        let mut store =
+            CacheSession::for_test_with_options(directory.paths.clone(), data, 32_768, options)
+                .unwrap();
+        let plane = store.runtime().unwrap().clone();
+        // Each 64B record + 16B FooterEntry = 80B, so a 1 MiB Region holds
+        // (1048576 - 64) / 80 = 13106 records in one Region without any 4096 cap.
+        let mut staged = 0_usize;
+        for i in 0_usize..10_500 {
+            let key = format!("k{i:05}");
+            let hash = hash_key(plane.data.hash_seed, key.as_bytes());
+            let len = required_record_bytes(key.len(), 1).unwrap();
+            assert_eq!(len, 64);
             assert!(matches!(
                 plane
                     .regions()
-                    .try_stage_value(&plane.state.staging, 0, hash, 96, key, &first)
+                    .try_stage_value(
+                        &plane.state.staging,
+                        0,
+                        hash,
+                        len,
+                        key.as_bytes(),
+                        &[i as u8]
+                    )
                     .unwrap(),
                 RegionStageValue::Staged { .. }
             ));
-            let mut used = 96;
-            loop {
-                match plane
-                    .regions()
-                    .try_stage_value(&plane.state.staging, 0, hash, 64, key, b"value")
-                    .unwrap()
-                {
-                    RegionStageValue::Staged { .. } => used += 64,
-                    RegionStageValue::NeedsFlush => break,
-                    outcome => panic!("unexpected staging outcome: {outcome:?}"),
-                }
-                assert!(
-                    used < REGION_BYTES,
-                    "the record limit must leave Region capacity"
-                );
-            }
-            assert_eq!(used % 4096, 32);
-            // A small next record still fits after flush. A record that fills
-            // the unpadded remainder needs rotation once padding is included.
-            let next_record_bytes = if needs_rotation {
-                REGION_BYTES - used
-            } else {
-                64
-            };
-            let next = vec![2; next_record_bytes - RECORD_HEADER_SIZE - key.len()];
-            assert_eq!(
-                plane.put(key, &next).unwrap_err().kind(),
-                io::ErrorKind::WouldBlock
-            );
-            let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                let fill = plane.state.staging.shard_fill_snapshot(0);
-                assert!(matches!(fill, Ok(_) | Err(StagingError::WouldBlock)));
-                let rotations = plane.snapshot().region_rotations;
-                if matches!(fill, Ok(None)) && rotations == u64::from(needs_rotation) {
-                    break;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "record capacity must complete publication and the requested rotation"
-                );
-                thread::sleep(Duration::from_millis(1));
-            }
-            // Empty staging means every index entry has been published. An
-            // earlier lookup can succeed between publications, then a second
-            // lookup can miss on the publisher's next partition lock.
-            // Capture progress before drain, which must not supply a missing
-            // wake or rotation request on behalf of the rejected producer.
-            let published = plane.regions().begin_point_read(hash).is_some();
-            let rotations = plane.snapshot().region_rotations;
-            plane.drain().unwrap();
-            let final_rotations = plane.snapshot().region_rotations;
-            assert_eq!(plane.get(key).unwrap().unwrap().value(), b"value");
-            store.close_warm().unwrap();
-            assert!(published, "record capacity must wake the worker");
-            assert_eq!(rotations, u64::from(needs_rotation));
-            assert_eq!(final_rotations, rotations);
+            staged += 1;
         }
+        assert_eq!(staged, 10_500);
+        // Spot-check lock-free volatile lookup across chained 8192 buckets before drain.
+        for probe in [0_usize, 4096, 8192, 10_499] {
+            let key = format!("k{probe:05}");
+            assert_eq!(
+                plane.get(key.as_bytes()).unwrap().unwrap().value(),
+                &[probe as u8]
+            );
+        }
+        plane.drain().unwrap();
+        // After drain, all 10,500 entries are published in RegionIndex and read from disk.
+        for probe in [0_usize, 5000, 10_499] {
+            let key = format!("k{probe:05}");
+            assert_eq!(
+                plane.get(key.as_bytes()).unwrap().unwrap().value(),
+                &[probe as u8]
+            );
+        }
+        store.close_warm().unwrap();
     }
 
     #[test]
-    fn staging_record_limit_distinguishes_exact_fit_from_one_unit_overflow() {
-        const REGION_BYTES: usize = 1024 * 1024;
-        const ALIGNMENT: usize = DIRECT_IO_ALIGNMENT;
-        let unit = RECORD_ALIGNMENT as usize;
-        for prefix in [0, ALIGNMENT] {
-            for extra in [0, unit, ALIGNMENT - unit] {
-                for overflow in [0, unit] {
-                    let (mut store, _directory) = write_pressure_store(REGION_BYTES as u64, 1);
-                    let plane = store.runtime().unwrap().clone();
-                    if prefix != 0 {
-                        let value = vec![8; prefix - RECORD_HEADER_SIZE - b"prefix".len()];
-                        plane.put_l2(b"prefix", &value).unwrap();
-                        plane.drain().unwrap();
-                    }
-                    let key = b"key";
-                    let hash = hash_key(plane.data.hash_seed, key);
-                    // Vary the first record so the full metadata vector
-                    // requires zero, maximal, or minimal flush padding.
-                    let first_bytes = 64 + extra;
-                    let first = vec![1; first_bytes - RECORD_HEADER_SIZE - key.len()];
-                    assert!(matches!(
-                        plane
-                            .regions()
-                            .try_stage_value(
-                                &plane.state.staging,
-                                0,
-                                hash,
-                                first_bytes as u32,
-                                key,
-                                &first
-                            )
-                            .unwrap(),
-                        RegionStageValue::Staged { .. }
-                    ));
-                    let mut used = prefix + first_bytes;
-                    loop {
-                        match plane
-                            .regions()
-                            .try_stage_value(&plane.state.staging, 0, hash, 64, key, b"value")
-                            .unwrap()
-                        {
-                            RegionStageValue::Staged { .. } => used += 64,
-                            RegionStageValue::NeedsFlush => break,
-                            outcome => panic!("unexpected staging outcome: {outcome:?}"),
-                        }
-                        assert!(
-                            used < REGION_BYTES,
-                            "the record limit must leave Region capacity"
-                        );
-                    }
-                    let aligned = used.div_ceil(ALIGNMENT) * ALIGNMENT;
-                    let record_bytes = REGION_BYTES - aligned + overflow;
-                    let value = vec![2; record_bytes - RECORD_HEADER_SIZE - key.len()];
-                    assert_eq!(
-                        plane.put_l2(key, &value).unwrap_err().kind(),
-                        io::ErrorKind::WouldBlock
-                    );
-                    let expected_rotations = u64::from(overflow != 0);
-                    let deadline = Instant::now() + Duration::from_secs(3);
-                    // Observe autonomous progress before a retry or drain
-                    // could supply the original missing rotation request.
-                    loop {
-                        let rotations = plane.snapshot().region_rotations;
-                        let fill = plane.state.staging.shard_fill_snapshot(0);
-                        assert!(matches!(fill, Ok(_) | Err(StagingError::WouldBlock)));
-                        if matches!(fill, Ok(None)) && rotations == expected_rotations {
-                            break;
-                        }
-                        assert!(
-                            Instant::now() < deadline,
-                            "no progress: prefix={prefix}, extra={extra}, overflow={overflow}, rotations={rotations}"
-                        );
-                        thread::sleep(Duration::from_millis(1));
-                    }
+    fn concurrent_volatile_memtable_stress_across_active_flushing_and_reclaim() {
+        const WRITERS: usize = 3;
+        const READERS: usize = 3;
+        const KEY_COUNT: usize = 48;
+        const WRITES_PER_WRITER: u32 = 240;
+
+        let directory = TestDirectory::new("volatile-tsan-stress");
+        let data = test_data_superblock(64 * 1024, 6);
+        let options = RuntimeOptions {
+            append_shards: 2,
+            l1_capacity_bytes: 0,
+            write_flush_threshold_bytes: 16 * 1024,
+            fill_control: FillControlOptions::Disabled,
+            stats: StatsOptions {
+                activity_counters: true,
+                ..Default::default()
+            },
+            ..RuntimeOptions::default()
+        };
+        let mut store =
+            CacheSession::for_test_with_options(directory.paths.clone(), data, 2048, options)
+                .unwrap();
+        let plane = store.runtime().unwrap().clone();
+        let writers_left = AtomicUsize::new(WRITERS);
+        let ready = Barrier::new(WRITERS + READERS);
+        let hits = AtomicUsize::new(0);
+
+        thread::scope(|scope| {
+            for writer_id in 0..WRITERS {
+                let plane = &plane;
+                let writers_left = &writers_left;
+                let ready = &ready;
+                let hits = &hits;
+                scope.spawn(move || {
+                    ready.wait();
+                    let mut val = vec![0_u8; 512 + 2048];
+                    let mut iter = 0_u32;
+                    let reader_overlap_deadline = Instant::now() + Duration::from_secs(5);
+                    while iter < WRITES_PER_WRITER
+                        || (hits.load(Ordering::Acquire) == 0
+                            && Instant::now() < reader_overlap_deadline)
                     {
-                        let manager = plane.regions().lock_manager_for_test();
-                        let active = manager.active_regions()[0] as usize;
-                        assert_eq!(
-                            manager.regions()[active].completed_used,
-                            if expected_rotations == 0 {
-                                aligned as u64
-                            } else {
-                                0
-                            }
-                        );
-                    }
-                    // Admission may briefly collide with the reclaimer after
-                    // rotation; only retry after asserting the above progress.
-                    let deadline = Instant::now() + Duration::from_secs(3);
-                    loop {
-                        match plane.put_l2(key, &value) {
-                            Ok(_) => break,
-                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                                assert!(
-                                    Instant::now() < deadline,
-                                    "write admission did not resume"
-                                );
-                                thread::sleep(Duration::from_millis(1));
-                            }
-                            Err(error) => panic!("unexpected write failure: {error}"),
+                        let key_id = (writer_id * 37 + iter as usize) % KEY_COUNT;
+                        let key = format!("tsan-k-{key_id:03}");
+                        let val_len = 512 + (iter as usize % 2048);
+                        val[..key.len()].copy_from_slice(key.as_bytes());
+                        val[key.len()..val_len].fill((iter & 0xff) as u8);
+                        if iter % 5 == 4 && key_id.is_multiple_of(3) {
+                            eventually_admitted(|| plane.delete(key.as_bytes()));
+                        } else if iter.is_multiple_of(2) {
+                            eventually_admitted(|| plane.put_l2(key.as_bytes(), &val[..val_len]));
+                        } else {
+                            eventually_admitted(|| plane.put(key.as_bytes(), &val[..val_len]));
                         }
+                        if iter >= WRITES_PER_WRITER {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        iter += 1;
                     }
-                    plane.drain().unwrap();
-                    assert_eq!(plane.get(key).unwrap().unwrap().value(), value);
-                    assert_eq!(plane.snapshot().region_rotations, expected_rotations);
-                    store.close_warm().unwrap();
-                }
+                    writers_left.fetch_sub(1, Ordering::Release);
+                });
             }
-        }
+            for reader_id in 0..READERS {
+                let plane = &plane;
+                let writers_left = &writers_left;
+                let ready = &ready;
+                let hits = &hits;
+                scope.spawn(move || {
+                    ready.wait();
+                    let mut iter = 0_usize;
+                    while writers_left.load(Ordering::Acquire) != 0 {
+                        let key_id = (reader_id * 19 + iter) % KEY_COUNT;
+                        let key = format!("tsan-k-{key_id:03}");
+                        if let Some(read) = plane.get(key.as_bytes()).unwrap() {
+                            let bytes = read.value();
+                            assert!(bytes.len() >= key.len());
+                            assert_eq!(&bytes[..key.len()], key.as_bytes());
+                            let fill = bytes[key.len()];
+                            assert!(bytes[key.len()..].iter().all(|b| *b == fill));
+                            hits.fetch_add(1, Ordering::Release);
+                        }
+                        iter += 1;
+                    }
+                });
+            }
+        });
+        assert!(hits.load(Ordering::Acquire) > 0);
+        plane.drain().unwrap();
+        let snapshot = plane.snapshot();
+        assert_eq!(snapshot.health, CacheHealth::Running);
+        assert_eq!(snapshot.io_failures, 0);
+        assert!(snapshot.region_rotations > 0);
+        assert!(snapshot.reclaim.regions > 0);
+        store.close_warm().unwrap();
     }
 
     #[test]
@@ -2962,9 +3615,9 @@ mod tests {
         plane.put(b"first", &first).unwrap();
         plane.drain().unwrap();
 
-        // Leave one aligned record unit at the end of the Region. This fill
-        // fits the staging buffer, but the next record needs a new Region.
-        let tail = vec![2; 4064 - RECORD_HEADER_SIZE - b"tail".len()];
+        // Fill up to the two-ended footer boundary (64B trailer + 2 * 16B entries = 96B):
+        // 8192 - 4096 - 96 = 4000 bytes fits, and any next record triggers rotation.
+        let tail = vec![2; 4000 - RECORD_HEADER_SIZE - b"tail".len()];
         assert!(matches!(
             plane
                 .regions()
@@ -2972,7 +3625,7 @@ mod tests {
                     &plane.state.staging,
                     0,
                     hash_key(plane.data.hash_seed, b"tail"),
-                    4064,
+                    4000,
                     b"tail",
                     &tail,
                 )
@@ -3337,18 +3990,20 @@ mod tests {
         let control = AppendWorkerControl::new();
         control.notify(WAKE_URGENT).unwrap();
 
-        let (flags, drain_generation, stop, timed_out) =
+        let (flags, drain_generation, stop, stop_seal, timed_out) =
             wait_for_shard_work(&control, None).unwrap();
         assert_eq!(flags, WAKE_URGENT);
         assert_eq!(drain_generation, 0);
         assert!(!stop);
+        assert!(!stop_seal);
         assert!(!timed_out);
 
-        let (flags, drain_generation, stop, timed_out) =
+        let (flags, drain_generation, stop, stop_seal, timed_out) =
             wait_for_shard_work(&control, Some(Instant::now())).unwrap();
         assert_eq!(flags, 0);
         assert_eq!(drain_generation, 0);
         assert!(!stop);
+        assert!(!stop_seal);
         assert!(timed_out);
     }
 
@@ -3417,7 +4072,7 @@ mod tests {
     #[test]
     fn reclaim_progress_does_not_fail_after_a_shard_stops() {
         let control = AppendWorkerControl::new();
-        control.stop().unwrap();
+        control.stop(false).unwrap();
 
         control.notify_if_running(WAKE_ROTATE).unwrap();
         assert_eq!(
@@ -3432,7 +4087,7 @@ mod tests {
         let old = control.request_drain().unwrap();
         complete_shard_drain(&control, old).unwrap();
         let first = control.request_drain().unwrap();
-        control.stop().unwrap();
+        control.stop(false).unwrap();
 
         assert_eq!(
             control.request_drain().unwrap_err().kind(),

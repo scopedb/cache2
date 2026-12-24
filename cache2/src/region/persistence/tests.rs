@@ -44,7 +44,6 @@ use crate::StatsOptions;
 use crate::cache::runtime::CacheRead;
 use crate::cache::session::CacheSession;
 use crate::config::runtime::CachePolicy;
-use crate::config::runtime::MAX_WRITE_FLUSH_THRESHOLD_BYTES;
 use crate::config::runtime::PosixIoOptions;
 use crate::config::runtime::ReadAdmission;
 use crate::config::runtime::RuntimeOptions;
@@ -69,6 +68,7 @@ use crate::io::file::testing::kill_process;
 use crate::io::file::write_all_file_at;
 use crate::managed_memory::ManagedMemory;
 use crate::managed_memory::ManagedMemoryLimits;
+use crate::region::FlushMode;
 use crate::region::RegionRotation;
 use crate::region::RegionStageValue;
 use crate::region::index::packed::IndexEntry;
@@ -92,7 +92,8 @@ use crate::region::recovery::DATA_REGION_AREA_OFFSET;
 use crate::region::recovery::DataGeometry;
 use crate::region::recovery::PersistentId;
 use crate::region::staging::AppendStaging;
-use crate::region::staging::StagedRecord;
+use crate::region::staging::FooterlessSinglePublish;
+use crate::region::staging::MemTableBuffer;
 use crate::simulation::Simulation;
 use crate::simulation::for_each_seed;
 use crate::snapshot::CacheSnapshot;
@@ -792,7 +793,7 @@ fn foreground_stage_fixture() -> (DataSuperblock, Arc<RegionStore>, AppendStagin
     let managed_memory = data_path_memory();
     let staging = AppendStaging::try_new(
         1,
-        MAX_WRITE_FLUSH_THRESHOLD_BYTES,
+        data.geometry.region_size as usize,
         data.geometry.region_size,
         &managed_memory,
     )
@@ -883,18 +884,27 @@ fn completed_record_publication_does_not_enter_region_manager() {
     .unwrap();
     let regions = Arc::new(regions);
     let manager = regions.manager.state.lock().unwrap();
-    let record = StagedRecord::new(
-        7,
-        IndexEntry {
-            location: PackedLocation::new(0, 0, 64).unwrap(),
-        },
-        1,
-    );
+    let location = PackedLocation::new(0, 0, 64).unwrap();
+    let entry = IndexEntry { location };
+    let buffer = Arc::new(MemTableBuffer::try_new_for_test(4096));
+    let single = FooterlessSinglePublish {
+        key_hash: 7,
+        location,
+        previous_location: None,
+    };
     let (sender, receiver) = mpsc::sync_channel(1);
     let publisher_regions = Arc::clone(&regions);
     let publisher = thread::spawn(move || {
         sender
-            .send(publisher_regions.publish_completed_records(&[record]))
+            .send(publisher_regions.publish_memtable_entries(
+                0,
+                &buffer,
+                4096,
+                0,
+                1,
+                &[],
+                Some(single),
+            ))
             .unwrap();
     });
 
@@ -902,7 +912,7 @@ fn completed_record_publication_does_not_enter_region_manager() {
     drop(manager);
     publisher.join().unwrap();
     published.unwrap().unwrap();
-    assert_eq!(regions.lookup_snapshot(7), Some(record.entry()));
+    assert_eq!(regions.lookup_snapshot(7), Some(entry));
 }
 
 #[test]
@@ -917,7 +927,7 @@ fn completed_owned_span_publishes_index_without_a_steady_state_sync() {
     let managed_memory = data_path_memory();
     let staging = AppendStaging::try_new(
         1,
-        MAX_WRITE_FLUSH_THRESHOLD_BYTES,
+        data.geometry.region_size as usize,
         data.geometry.region_size,
         &managed_memory,
     )
@@ -945,13 +955,13 @@ fn completed_owned_span_publishes_index_without_a_steady_state_sync() {
                 last = Some((key, hash, seqno));
                 staged_records += 1;
             }
-            RegionStageValue::NeedsFlush => break,
+            RegionStageValue::NeedsRotation | RegionStageValue::NeedsFlush => break,
             outcome => panic!("unexpected staging outcome: {outcome:?}"),
         }
     }
     let (first_key, first_hash, _first_seqno) =
-        first.expect("4 MiB span must contain target-size records");
-    let (last_key, last_hash, last_seqno) = last.expect("4 MiB span must retain its final record");
+        first.expect("Region span must contain target-size records");
+    let (last_key, last_hash, last_seqno) = last.expect("Region span must retain its final record");
     assert!(staged_records > 240);
     assert_eq!(regions.lookup_snapshot(first_hash), None);
 
@@ -960,14 +970,13 @@ fn completed_owned_span_publishes_index_without_a_steady_state_sync() {
             &staging,
             &engine,
             0,
+            FlushMode::FullSeal,
             BackgroundIoAttempt::new(&IoRecovery::new(Some(Duration::ZERO)), None),
         )
         .unwrap()
         .unwrap();
-    assert_eq!(
-        (published.end_offset - published.start_offset) % RECOVERY_PAGE_SIZE as u64,
-        0
-    );
+    assert_eq!(published.span.end_offset, data.geometry.region_size);
+    assert!(published.span.footer_len >= 64);
     let Some(entry) = regions.lookup_snapshot(first_hash) else {
         panic!("completed first record must be published");
     };
@@ -982,16 +991,10 @@ fn completed_owned_span_publishes_index_without_a_steady_state_sync() {
     let Some(last_entry) = regions.lookup_snapshot(last_hash) else {
         panic!("completed final record must be published");
     };
-    assert!(
-        last_entry.location.record_len()
-            > required_record_bytes(last_key.len(), value.len()).unwrap()
-    );
-    let last_exact_len =
-        u32::try_from(published.end_offset - u64::from(last_entry.location.offset())).unwrap();
     let last_exact = PackedLocation::new(
         last_entry.location.region_id(),
         last_entry.location.offset(),
-        last_exact_len,
+        required_record_bytes(last_key.len(), value.len()).unwrap(),
     )
     .unwrap();
     assert!(last_entry.location.index_equivalent(last_exact));
@@ -1068,6 +1071,7 @@ fn reclaim_validates_payload_before_staging_and_counts_rewrites() {
                 created_seqno: 2,
                 used_offset: used as u64,
                 physical_record_count: 2,
+                footer_len: 0,
             };
             for (offset, length, key, value, seqno) in [
                 (0, cold_len, &cold_key[..], &cold_value[..], 2),
@@ -1162,6 +1166,7 @@ fn reclaim_validates_payload_before_staging_and_counts_rewrites() {
                     &staging,
                     &engine,
                     0,
+                    FlushMode::Partial,
                     BackgroundIoAttempt::new(&IoRecovery::new(Some(Duration::ZERO)), None),
                 )
                 .unwrap()
@@ -1236,7 +1241,7 @@ fn same_hash_candidate_requires_full_key() {
     let managed_memory = data_path_memory();
     let staging = AppendStaging::try_new(
         1,
-        MAX_WRITE_FLUSH_THRESHOLD_BYTES,
+        data.geometry.region_size as usize,
         data.geometry.region_size,
         &managed_memory,
     )
@@ -1268,6 +1273,7 @@ fn same_hash_candidate_requires_full_key() {
             &staging,
             &engine,
             0,
+            FlushMode::Partial,
             BackgroundIoAttempt::new(&IoRecovery::new(Some(Duration::ZERO)), None),
         )
         .unwrap()
@@ -1423,6 +1429,7 @@ fn seeded_overwrites_validate_reordered_and_damaged_read_completions() {
                         &staging,
                         &engine,
                         0,
+                        FlushMode::Partial,
                         BackgroundIoAttempt::new(&IoRecovery::new(Some(Duration::ZERO)), None),
                     )
                     .unwrap()
@@ -1517,7 +1524,7 @@ fn failed_span_write_never_publishes_and_latches_miss_only() {
     let managed_memory = data_path_memory();
     let staging = AppendStaging::try_new(
         1,
-        MAX_WRITE_FLUSH_THRESHOLD_BYTES,
+        data.geometry.region_size as usize,
         data.geometry.region_size,
         &managed_memory,
     )
@@ -1546,6 +1553,7 @@ fn failed_span_write_never_publishes_and_latches_miss_only() {
                 &staging,
                 &engine,
                 0,
+                FlushMode::Partial,
                 BackgroundIoAttempt::new(&IoRecovery::new(Some(Duration::ZERO)), None,)
             )
             .unwrap_err()
@@ -2227,5 +2235,264 @@ fn format_empty_data_checks_supported_attributes_before_truncating() {
             .set_len_calls
             .load(std::sync::atomic::Ordering::SeqCst),
         0
+    );
+}
+
+#[test]
+fn legacy_v1_golden_fixtures_trigger_silent_cold_drop() {
+    use crate::fixtures::sparse_golden;
+
+    let v1_data = sparse_golden(include_str!("../recovery/format_v1/data_superblock.golden"));
+    let v1_state = sparse_golden(include_str!("../recovery/format_v1/clean_state.golden"));
+    let v1_image_header = sparse_golden(include_str!(
+        "../recovery/format_v1/recovery_image_header.golden"
+    ));
+
+    // Verify v1 golden fixtures are recognized as legacy version 1, not corrupt or unrecognized.
+    assert_eq!(
+        DataSuperblock::probe(&v1_data),
+        DataSuperblockProbe::Unsupported(1)
+    );
+    assert_eq!(
+        StateRecord::probe(&v1_state),
+        crate::region::recovery::StateSlotProbe::Unsupported(1)
+    );
+    assert_eq!(
+        RecoveryImageHeader::probe(&v1_image_header),
+        RecoveryImageHeaderProbe::Unsupported(1)
+    );
+
+    // Place actual v1 golden data/state/image files on disk and verify silent cold drop to v2.
+    let directory = TestDirectory::new("legacy-v1-golden");
+    let data = test_data_superblock();
+    fs::write(&directory.paths.data, &v1_data).unwrap();
+    let mut state_bytes = Vec::with_capacity(STATE_FILE_SIZE);
+    state_bytes.extend_from_slice(&v1_state);
+    state_bytes.extend_from_slice(&v1_state);
+    fs::write(&directory.paths.state, &state_bytes).unwrap();
+    fs::write(&directory.paths.image, &v1_image_header).unwrap();
+
+    let mut session = CacheSession::for_test(directory.paths.clone(), data, 64).unwrap();
+    assert_eq!(session.startup(), StartupMode::Cold);
+    assert!(!directory.paths.image.exists());
+    session.put_value(b"k", b"v").unwrap();
+    session.close_warm().unwrap();
+
+    let mut reopened = CacheSession::for_test(directory.paths.clone(), data, 64).unwrap();
+    assert_eq!(reopened.startup(), StartupMode::Warm);
+    assert_eq!(reopened.get_value(b"k").unwrap().unwrap().value(), b"v");
+    reopened.close_fast().unwrap();
+}
+
+#[test]
+fn cold_region_reclaim_performs_single_footer_read_and_zero_payload_reads() {
+    let directory = TestDirectory::new("cold-reclaim-io-count");
+    let region_size = 512 * 1024;
+    let data = DataSuperblock {
+        geometry: DataGeometry {
+            data_file_len: DataGeometry::expected_file_len(region_size, 3).unwrap(),
+            region_size,
+            region_count: 3,
+        },
+        ..test_data_superblock()
+    };
+    let (file_system, faults) = FaultFileSystem::new();
+    let options = RuntimeOptions {
+        append_shards: 1,
+        l1_capacity_bytes: 0,
+        io_engine: IoEngineOptions::Posix(PosixIoOptions {
+            read_workers: 1,
+            write_workers: 1,
+            reclaim_workers: 1,
+        }),
+        stats: StatsOptions {
+            activity_counters: true,
+            ..Default::default()
+        },
+        ..RuntimeOptions::default()
+    };
+    let mut session = CacheSession::for_test_with_file_system_and_options(
+        directory.paths.clone(),
+        data,
+        4096,
+        options,
+        file_system,
+    )
+    .unwrap();
+    let runtime = session.runtime().unwrap().clone();
+
+    // Fill Region 0 completely with cold 16 KiB records (never read, so heat stays cold).
+    let value = vec![0x44_u8; 16 * 1024];
+    for idx in 0_u32..30 {
+        let key = format!("cold-{idx:03}");
+        eventually_admitted(|| runtime.put_l2(key.as_bytes(), &value));
+    }
+    // Push into Region 1 so Region 0 rotates and gets reclaimed.
+    for idx in 30_u32..65 {
+        let key = format!("cold-{idx:03}");
+        eventually_admitted(|| runtime.put_l2(key.as_bytes(), &value));
+    }
+    runtime.drain().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while runtime.snapshot().reclaim.regions == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cold Region reclaim did not complete"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let snap = runtime.snapshot();
+    assert!(snap.reclaim.regions >= 1);
+    assert_eq!(snap.reclaim.reinsert_records, 0);
+    // Cold reclaim must read ONLY the 4 KiB footer per reclaimed Region, NOT the
+    // full 512 KiB Region payload!
+    assert!(
+        snap.reclaim.bytes_read <= snap.reclaim.regions * 8192,
+        "expected footer-only reclaim bytes, got {} across {} regions",
+        snap.reclaim.bytes_read,
+        snap.reclaim.regions
+    );
+    let read_count = faults
+        .events()
+        .iter()
+        .filter(|event| **event == FaultEvent::Read)
+        .count();
+    // Each cold Region reclaim performs exactly 1 footer read (plus startup state reads).
+    assert!(
+        read_count as u64 <= snap.reclaim.regions + 4,
+        "expected 1 footer read per cold Region, observed {read_count} reads for {} reclaimed regions",
+        snap.reclaim.regions
+    );
+    session.close_fast().unwrap();
+}
+
+#[test]
+fn streamed_huge_footer_reclaims_cleanly_over_one_mib_footer() {
+    // 8 MiB Region filled with 66,000 tiny 64B records produces a footer of
+    // 66,000 * 16 + 64 = 1,056,064 bytes (> 1 MiB RECLAIM_BUFFER_MAX_BYTES),
+    // exercising the streamed multi-chunk footer reclaim path.
+    let directory = TestDirectory::new("streamed-huge-footer");
+    let region_size = 8 * 1024 * 1024;
+    let data = DataSuperblock {
+        geometry: DataGeometry {
+            data_file_len: DataGeometry::expected_file_len(region_size, 3).unwrap(),
+            region_size,
+            region_count: 3,
+        },
+        ..test_data_superblock()
+    };
+    let options = RuntimeOptions {
+        append_shards: 1,
+        l1_capacity_bytes: 0,
+        managed_memory_limit_bytes: 64 * 1024 * 1024,
+        io_engine: IoEngineOptions::Posix(PosixIoOptions {
+            read_workers: 1,
+            write_workers: 1,
+            reclaim_workers: 1,
+        }),
+        stats: StatsOptions {
+            activity_counters: true,
+            ..Default::default()
+        },
+        ..RuntimeOptions::default()
+    };
+    let mut session =
+        CacheSession::for_test_with_options(directory.paths.clone(), data, 262_144, options)
+            .unwrap();
+    let runtime = session.runtime().unwrap().clone();
+    // Fill Region 0 completely with tiny 64B records (> 100,000 records, ~1.6 MiB footer).
+    let mut count = 0_u32;
+    while runtime.snapshot().region_rotations == 0 {
+        let key = format!("t{count:06}");
+        eventually_admitted(|| runtime.put_l2(key.as_bytes(), &[count as u8]));
+        count += 1;
+    }
+    assert!(
+        count > 66_000,
+        "expected > 66,000 tiny records (> 1 MiB footer), staged {count}"
+    );
+    // Trigger reclaim of Region 0 by filling Region 1 with large 256 KiB values.
+    let big = vec![0x99_u8; 256 * 1024];
+    for idx in 0_u32..36 {
+        let key = format!("big-{idx:03}");
+        eventually_admitted(|| runtime.put_l2(key.as_bytes(), &big));
+    }
+    runtime.drain().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while runtime.snapshot().reclaim.regions == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "streamed huge-footer reclaim did not finish"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let snap = runtime.snapshot();
+    assert!(snap.reclaim.regions >= 1);
+    assert!(snap.reclaim.records_scanned >= 66_000);
+    session.close_fast().unwrap();
+}
+
+#[test]
+fn ahead_reclaim_watermark_starts_proactively_and_wakes_immediately_on_shutdown() {
+    // 128 Regions with 1 append shard: low_watermark = 1, ahead_extra = 128/64 = 2,
+    // ahead_watermark = 3. Free drops below 3 while still > low_watermark = 1!
+    let directory = TestDirectory::new("ahead-reclaim");
+    let region_size = 16 * 1024;
+    let region_count = 128_u32;
+    let data = DataSuperblock {
+        geometry: DataGeometry {
+            data_file_len: DataGeometry::expected_file_len(region_size, region_count).unwrap(),
+            region_size,
+            region_count,
+        },
+        ..test_data_superblock()
+    };
+    let options = RuntimeOptions {
+        append_shards: 1,
+        l1_capacity_bytes: 0,
+        fill_control: crate::FillControlOptions::Observe(crate::FillLimits::new(
+            10 * 1024 * 1024,
+            10_000,
+        )),
+        io_engine: IoEngineOptions::Posix(PosixIoOptions {
+            read_workers: 1,
+            write_workers: 1,
+            reclaim_workers: 1,
+        }),
+        stats: StatsOptions {
+            activity_counters: true,
+            ..Default::default()
+        },
+        ..RuntimeOptions::default()
+    };
+    let mut session =
+        CacheSession::for_test_with_options(directory.paths.clone(), data, 4096, options).unwrap();
+    let runtime = session.runtime().unwrap().clone();
+    // Write enough 12 KiB values to rotate 125 times so free_regions drops from 127 to 2
+    // (strictly > low_watermark = 1, strictly < ahead_watermark = 3).
+    let val = vec![0x55_u8; 12 * 1024];
+    for idx in 0_u32..126 {
+        let key = format!("ahead-{idx:04}");
+        eventually_admitted(|| runtime.put_l2(key.as_bytes(), &val));
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while runtime.snapshot().reclaim.regions == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "ahead reclaim must start proactively above low_watermark"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let snap = runtime.snapshot();
+    assert!(snap.reclaim.regions >= 1);
+    assert_eq!(snap.fill_control.pressure, crate::FillPressure::Healthy);
+
+    // Shutdown must wake ahead pacing immediately without stalling.
+    let close_started = std::time::Instant::now();
+    session.close_fast().unwrap();
+    assert!(
+        close_started.elapsed() < Duration::from_secs(1),
+        "close_fast stalled during ahead reclaim pacing: {:?}",
+        close_started.elapsed()
     );
 }

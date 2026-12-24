@@ -21,7 +21,9 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
+use crate::checksum::crc32c;
 use crate::config::runtime::IoMode;
+use crate::io::file::DIRECT_IO_ALIGNMENT;
 use crate::io::file::DataFileHandles;
 use crate::io::file::PositionedIo;
 use crate::io::file::StorageFile;
@@ -38,6 +40,9 @@ use crate::region::FrozenRegionStore;
 use crate::region::RegionHealthLatch;
 use crate::region::RegionStore;
 use crate::region::empty_partition_metadata;
+use crate::region::footer::FOOTER_ENTRY_SIZE;
+use crate::region::footer::FOOTER_TRAILER_SIZE;
+use crate::region::footer::FooterTrailer;
 use crate::region::guarded_index_result;
 use crate::region::index::packed::MAX_INDEX_PARTITIONS;
 use crate::region::index::storage::ANONYMOUS_INDEX_BACKING_NAME;
@@ -50,6 +55,7 @@ use crate::region::index::storage::canonical_index_partition_ranges;
 use crate::region::index_storage_io_error;
 use crate::region::metadata_partition_stats;
 use crate::region::metadata_partition_stats_match;
+use crate::region::recovery::DATA_MAGIC;
 use crate::region::recovery::DataSuperblock;
 use crate::region::recovery::DataSuperblockProbe;
 use crate::region::recovery::PersistentId;
@@ -66,17 +72,21 @@ use crate::region::recovery::StatePageWrite;
 use crate::region::recovery::StateRecord;
 use crate::region::recovery::StateSelectionError;
 use crate::region::recovery::clean_image_matches;
+use crate::region::recovery::is_legacy_image_version;
+use crate::region::recovery::is_legacy_recovery_version;
 use crate::region::recovery::latest_state;
 use crate::region::recovery::metadata::RegionMetadata;
 use crate::region::recovery::metadata::RegionMetadataError;
 use crate::region::recovery::metadata::RegionMetadataRecord;
 use crate::region::recovery::metadata::RegionMetadataRoot;
 use crate::region::recovery::metadata::RegionState;
+use crate::region::recovery::metadata::is_legacy_metadata_version;
 use crate::region::recovery::metadata::region_metadata_encoded_len;
 use crate::region::recovery::prepare_next_state;
 use crate::region::recovery::prepare_running_barrier;
 use crate::region::recovery::recovery_image_index_len;
 use crate::region::region_metadata_io_error;
+use crate::region::staging::RestoredActiveMemTable;
 use crate::snapshot::StartupMode;
 
 #[cfg(test)]
@@ -269,6 +279,10 @@ impl<F: FileSystem> RegionPersistence<F> {
         }
         let data = self.file_system.open(&self.paths.data, true, io_mode)?;
         data.try_lock_exclusive()?;
+        if let Err(error) = ensure_not_foreign_data_file(&data) {
+            let _ = data.unlock();
+            return Err(error);
+        }
         let state = match self
             .file_system
             .open(&self.paths.state, true, IoMode::Buffered)
@@ -305,21 +319,24 @@ impl<F: FileSystem> RegionPersistence<F> {
         &mut self,
         index_slots: usize,
         append_shards: u32,
-    ) -> io::Result<(RegionStore, StartupMode)> {
+    ) -> io::Result<(RegionStore, Vec<RestoredActiveMemTable>, StartupMode)> {
         match self.inspect_recovery(index_slots)? {
             InspectOutcome::FreshCold => Ok((
                 self.cold_regions(index_slots, append_shards, false)?,
+                Vec::new(),
                 StartupMode::Cold,
             )),
             InspectOutcome::ExistingCold => Ok((
                 self.cold_regions(index_slots, append_shards, true)?,
+                Vec::new(),
                 StartupMode::Cold,
             )),
             InspectOutcome::Warm(image) => {
                 match self.recover_regions(*image, index_slots, append_shards)? {
-                    Some(regions) => Ok((regions, StartupMode::Warm)),
+                    Some((regions, restored)) => Ok((regions, restored, StartupMode::Warm)),
                     None => Ok((
                         self.cold_regions(index_slots, append_shards, true)?,
+                        Vec::new(),
                         StartupMode::Cold,
                     )),
                 }
@@ -331,14 +348,19 @@ impl<F: FileSystem> RegionPersistence<F> {
     /// the full index or Region data extents.
     fn inspect_recovery(&mut self, index_slots: usize) -> io::Result<InspectOutcome> {
         self.prepared_clean = None;
+        let format_data = self.format_data;
+        let (data_outcome, pages) = {
+            let files = self.files()?;
+            let outcome = inspect_or_format_data(&files.data, &files.state, format_data)?;
+            let pages = read_state_pages(&files.state)?;
+            (outcome, pages)
+        };
         self.file_system
             .remove_file(&recovery_temporary_path(&self.paths.image))?;
-        let format_data = self.format_data;
-        let (data, fresh, pages) = {
-            let files = self.files()?;
-            let (data, fresh) = inspect_or_format_data(&files.data, &files.state, format_data)?;
-            let pages = read_state_pages(&files.state)?;
-            (data, fresh, pages)
+        let (data, formatted_cold_reason) = match data_outcome {
+            DataInspectOutcome::ExistingValid(data) => (data, None),
+            DataInspectOutcome::FormattedFresh(data) => (data, Some("fresh_data_file")),
+            DataInspectOutcome::FormattedCold { data, reason } => (data, Some(reason)),
         };
         self.data = Some(data);
 
@@ -348,15 +370,20 @@ impl<F: FileSystem> RegionPersistence<F> {
             Err(StateSelectionError::ConflictingGeneration(_)) => {
                 (None, Some("state_generation_conflict"))
             }
-            Err(StateSelectionError::UnsupportedVersion { .. }) => {
-                (None, Some("state_version_unsupported"))
-            }
+            Err(StateSelectionError::UnsupportedVersion { version, .. }) => (
+                None,
+                Some(if is_legacy_recovery_version(version) {
+                    "legacy_format_dropped"
+                } else {
+                    "state_version_unsupported"
+                }),
+            ),
         };
         // A conflicting same-generation pair is disposable cache state. Keep
         // the greatest decodable record only so RUNNING advances beyond it.
         self.current_state = select_state_for_fence(&pages);
-        if fresh {
-            return self.cold_recovery("fresh_data_file", false);
+        if let Some(reason) = formatted_cold_reason {
+            return self.cold_recovery(reason, false);
         }
         let Some(selected) = recovery_state else {
             return self.cold_recovery(state_rejection.unwrap_or("no_valid_state"), true);
@@ -401,8 +428,13 @@ impl<F: FileSystem> RegionPersistence<F> {
         }
         let header = match RecoveryImageHeader::probe(&header_page) {
             RecoveryImageHeaderProbe::Valid(header) => header,
-            RecoveryImageHeaderProbe::Unsupported(_) => {
-                return self.cold_recovery("image_version_unsupported", true);
+            RecoveryImageHeaderProbe::Unsupported(version) => {
+                let reason = if is_legacy_image_version(version) {
+                    "legacy_format_dropped"
+                } else {
+                    "image_version_unsupported"
+                };
+                return self.cold_recovery(reason, true);
             }
             RecoveryImageHeaderProbe::Empty
             | RecoveryImageHeaderProbe::Corrupt
@@ -457,8 +489,13 @@ impl<F: FileSystem> RegionPersistence<F> {
         }
         let metadata = match RegionMetadata::decode_owned(metadata_bytes) {
             Ok(metadata) => metadata,
-            Err(RegionMetadataError::UnsupportedVersion(_)) => {
-                return self.cold_recovery("metadata_version_unsupported", true);
+            Err(RegionMetadataError::UnsupportedVersion(version)) => {
+                let reason = if is_legacy_metadata_version(version) {
+                    "legacy_format_dropped"
+                } else {
+                    "metadata_version_unsupported"
+                };
+                return self.cold_recovery(reason, true);
             }
             Err(RegionMetadataError::Allocation) => {
                 return Err(io::Error::new(
@@ -525,7 +562,7 @@ impl<F: FileSystem> RegionPersistence<F> {
         mut image: RecoveryImage,
         index_slots: usize,
         append_shards: u32,
-    ) -> io::Result<Option<RegionStore>> {
+    ) -> io::Result<Option<(RegionStore, Vec<RestoredActiveMemTable>)>> {
         let previous_append_shards = image.metadata.root.shard_count;
         if previous_append_shards != append_shards {
             let added_shards = append_shards.saturating_sub(previous_append_shards);
@@ -539,6 +576,15 @@ impl<F: FileSystem> RegionPersistence<F> {
             }
             self.log_append_shards_rebind_planned(previous_append_shards, append_shards);
         }
+        let data = self.data_superblock()?;
+        let restored =
+            match load_restored_active_memtables(&self.files()?.data, data, &image.metadata)? {
+                Some(restored) => restored,
+                None => {
+                    self.log_cold_recovery("active_region_footer_invalid");
+                    return Ok(None);
+                }
+            };
         let partition_stats = metadata_partition_stats(&image.metadata)?;
         let binding = index_image_binding(image.header);
         let index_mapping_bytes = if INDEX_COPY_ON_WRITE {
@@ -568,7 +614,7 @@ impl<F: FileSystem> RegionPersistence<F> {
             }
         };
         let regions = RegionStore::from_recovery(index, image.metadata)?;
-        Ok(Some(regions))
+        Ok(Some((regions, restored)))
     }
 
     /// Replace both state slots with durable `RUNNING` generations so a torn
@@ -782,42 +828,223 @@ impl<F: FileSystem> RegionPersistence<F> {
     }
 }
 
+enum DataInspectOutcome {
+    ExistingValid(DataSuperblock),
+    FormattedFresh(DataSuperblock),
+    FormattedCold {
+        data: DataSuperblock,
+        reason: &'static str,
+    },
+}
+
+fn ensure_not_foreign_data_file<D: StorageFile>(file: &D) -> io::Result<()> {
+    let file_len = file.len()?;
+    if file_len == 0 {
+        return Ok(());
+    }
+    let prefix_len =
+        usize::try_from(file_len.min(RECOVERY_PAGE_SIZE as u64)).unwrap_or(RECOVERY_PAGE_SIZE);
+    let mut page = [0_u8; RECOVERY_PAGE_SIZE];
+    read_exact_at(file, &mut page[..prefix_len], 0)?;
+    if page[..prefix_len].iter().all(|byte| *byte == 0) {
+        return Ok(());
+    }
+    if prefix_len < DATA_MAGIC.len() || page[..DATA_MAGIC.len()] != DATA_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "data file is not a cache2 data file",
+        ));
+    }
+    Ok(())
+}
+
 fn inspect_or_format_data<D, S>(
     file: &D,
     state: &S,
     format_data: DataSuperblock,
-) -> io::Result<(DataSuperblock, bool)>
+) -> io::Result<DataInspectOutcome>
 where
     D: StorageFile,
     S: StorageFile,
 {
     let file_len = file.len()?;
-    if file_len >= RECOVERY_PAGE_SIZE as u64 {
-        let mut page = [0_u8; RECOVERY_PAGE_SIZE];
-        read_exact_at(file, &mut page, 0)?;
-        match DataSuperblock::probe(&page) {
-            DataSuperblockProbe::Valid(data) => {
-                if data.geometry != format_data.geometry
-                    || data.hash_seed != format_data.hash_seed
-                    || data.storage_fingerprint != format_data.storage_fingerprint
-                    || file_len != data.geometry.data_file_len
-                {
-                    format_empty_data(file, state, format_data)?;
-                    return Ok((format_data, true));
-                }
-                file.verify_preallocated(data.geometry.data_file_len)?;
-                return Ok((data, false));
+    if file_len == 0 {
+        format_empty_data(file, state, format_data)?;
+        return Ok(DataInspectOutcome::FormattedFresh(format_data));
+    }
+    let prefix_len =
+        usize::try_from(file_len.min(RECOVERY_PAGE_SIZE as u64)).unwrap_or(RECOVERY_PAGE_SIZE);
+    let mut page = [0_u8; RECOVERY_PAGE_SIZE];
+    read_exact_at(file, &mut page[..prefix_len], 0)?;
+    if page[..prefix_len].iter().all(|byte| *byte == 0) {
+        format_empty_data(file, state, format_data)?;
+        return Ok(DataInspectOutcome::FormattedFresh(format_data));
+    }
+    if prefix_len < DATA_MAGIC.len() || page[..DATA_MAGIC.len()] != DATA_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "data file is not a cache2 data file",
+        ));
+    }
+    if file_len < RECOVERY_PAGE_SIZE as u64 {
+        format_empty_data(file, state, format_data)?;
+        return Ok(DataInspectOutcome::FormattedCold {
+            data: format_data,
+            reason: "data_superblock_truncated",
+        });
+    }
+    match DataSuperblock::probe(&page) {
+        DataSuperblockProbe::Valid(data) => {
+            if data.geometry != format_data.geometry
+                || data.hash_seed != format_data.hash_seed
+                || data.storage_fingerprint != format_data.storage_fingerprint
+                || file_len != data.geometry.data_file_len
+            {
+                format_empty_data(file, state, format_data)?;
+                return Ok(DataInspectOutcome::FormattedCold {
+                    data: format_data,
+                    reason: "data_layout_mismatch",
+                });
             }
-            DataSuperblockProbe::Unsupported(_)
-            | DataSuperblockProbe::Empty
-            | DataSuperblockProbe::Corrupt
-            | DataSuperblockProbe::Unrecognized
-            | DataSuperblockProbe::Truncated => {}
+            file.verify_preallocated(data.geometry.data_file_len)?;
+            Ok(DataInspectOutcome::ExistingValid(data))
+        }
+        DataSuperblockProbe::Unsupported(version) => {
+            format_empty_data(file, state, format_data)?;
+            let reason = if is_legacy_recovery_version(version) {
+                "legacy_format_dropped"
+            } else {
+                "data_version_unsupported"
+            };
+            Ok(DataInspectOutcome::FormattedCold {
+                data: format_data,
+                reason,
+            })
+        }
+        DataSuperblockProbe::Empty
+        | DataSuperblockProbe::Corrupt
+        | DataSuperblockProbe::Unrecognized
+        | DataSuperblockProbe::Truncated => {
+            format_empty_data(file, state, format_data)?;
+            Ok(DataInspectOutcome::FormattedCold {
+                data: format_data,
+                reason: "data_superblock_corrupt",
+            })
         }
     }
+}
 
-    format_empty_data(file, state, format_data)?;
-    Ok((format_data, true))
+/// Validates and loads the sealed footers of any partially-filled Active
+/// Regions so they can resume appending in place after a warm reopen.
+fn load_restored_active_memtables<D>(
+    data_file: &D,
+    data: DataSuperblock,
+    metadata: &RegionMetadata,
+) -> io::Result<Option<Vec<RestoredActiveMemTable>>>
+where
+    D: PositionedIo,
+{
+    let mut restored = Vec::new();
+    for (region_id, record) in metadata.regions.iter().copied().enumerate() {
+        if record.state != RegionState::Active
+            || record.durable_used_offset == 0
+            || record.footer_len == 0
+        {
+            continue;
+        }
+        let region_id_u32 = u32::try_from(region_id)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Region id overflow"))?;
+        let footer_len = usize::try_from(record.footer_len).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "footer length exceeds usize")
+        })?;
+        let Some(footer_start) = record.durable_used_offset.checked_sub(footer_len as u64) else {
+            return Ok(None);
+        };
+        let Some(footer_abs) =
+            data.geometry
+                .span_offset(region_id_u32, footer_start, footer_len as u64)
+        else {
+            return Ok(None);
+        };
+        let mut footer_bytes = Vec::new();
+        footer_bytes.try_reserve_exact(footer_len).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "cannot allocate active Region footer buffer",
+            )
+        })?;
+        footer_bytes.resize(footer_len, 0);
+        if let Err(error) = read_exact_at(data_file, &mut footer_bytes, footer_abs) {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        let Some(trailer_slice) = footer_bytes.get(footer_len - FOOTER_TRAILER_SIZE..) else {
+            return Ok(None);
+        };
+        let Some(trailer) = FooterTrailer::decode(trailer_slice) else {
+            return Ok(None);
+        };
+        let entries_len = footer_len - FOOTER_TRAILER_SIZE;
+        let entries_bytes = &footer_bytes[..entries_len];
+        if trailer.region_generation != record.created_seqno
+            || u64::from(trailer.footer_start_offset) != footer_start
+            || trailer.entry_count as usize * FOOTER_ENTRY_SIZE != entries_len
+            || u64::from(trailer.physical_record_count) != record.physical_record_count
+            || crc32c(&[entries_bytes]) != trailer.entries_crc32c
+        {
+            return Ok(None);
+        }
+        // Only reopen in place if at least one minimal 64-byte record plus one
+        // 16-byte footer entry still fits in this Region; otherwise leave it
+        // finalized so it rotates into Sealed on first write.
+        let required_for_next = u64::from(trailer.data_end_offset)
+            .saturating_add(64)
+            .saturating_add(footer_len as u64)
+            .saturating_add(FOOTER_ENTRY_SIZE as u64);
+        if required_for_next > data.geometry.region_size {
+            continue;
+        }
+        let align = DIRECT_IO_ALIGNMENT as u32;
+        let tail_offset = trailer.data_end_offset & !(align - 1);
+        let tail_len = (trailer.data_end_offset - tail_offset) as usize;
+        let mut tail_bytes = Vec::new();
+        if tail_len > 0 {
+            let Some(tail_abs) =
+                data.geometry
+                    .span_offset(region_id_u32, u64::from(tail_offset), tail_len as u64)
+            else {
+                return Ok(None);
+            };
+            tail_bytes.try_reserve_exact(tail_len).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    "cannot allocate active Region tail buffer",
+                )
+            })?;
+            tail_bytes.resize(tail_len, 0);
+            if let Err(error) = read_exact_at(data_file, &mut tail_bytes, tail_abs) {
+                if error.kind() == io::ErrorKind::UnexpectedEof {
+                    return Ok(None);
+                }
+                return Err(error);
+            }
+        }
+        footer_bytes.truncate(entries_len);
+        restored.push(RestoredActiveMemTable {
+            shard_id: record.queue_ordinal as usize,
+            region_id: region_id_u32,
+            region_generation: record.created_seqno,
+            data_end: trailer.data_end_offset,
+            physical_record_count: trailer.physical_record_count,
+            tail_offset,
+            tail_bytes,
+            entries_bytes: footer_bytes,
+            entry_count: trailer.entry_count,
+        });
+    }
+    Ok(Some(restored))
 }
 
 /// Invalidates every old recovery authority before discarding Region bytes.
@@ -940,6 +1167,7 @@ fn empty_region_metadata(
             created_seqno: if active { u64::from(region_id) + 1 } else { 0 },
             durable_used_offset: 0,
             physical_record_count: 0,
+            footer_len: 0,
         });
     }
     let partitions = empty_partition_metadata(&partition_ranges)?;

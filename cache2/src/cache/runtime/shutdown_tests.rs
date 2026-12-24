@@ -162,11 +162,14 @@ fn assert_close_with_blocked_read(submit_before_close: bool, drain_failure: Opti
     let state = Arc::clone(&runtime.state);
     let (tx, rx) = mpsc::channel();
     let thread = thread::spawn(move || {
-        let result = stop_workers(RuntimeWorkers {
-            state,
-            append_workers: vec![],
-            reclaim_workers: vec![],
-        });
+        let result = stop_workers(
+            RuntimeWorkers {
+                state,
+                append_workers: vec![],
+                reclaim_workers: vec![],
+            },
+            false,
+        );
         tx.send(result).unwrap();
     });
     let result = rx.recv_timeout(Duration::from_secs(1));

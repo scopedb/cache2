@@ -382,6 +382,10 @@ impl RegionIndex {
         self.remove_matching(hash, None, true)
     }
 
+    pub fn delete(&self, hash: u64) -> Result<bool, IndexStorageError> {
+        self.remove_matching(hash, None, false)
+    }
+
     /// Clears a mapping only while it still points at the reclaimed address.
     /// Persisted lengths are size-class upper bounds, so address identity uses
     /// Region, offset, and encoded size class rather than an exact byte count.

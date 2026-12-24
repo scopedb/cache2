@@ -47,6 +47,7 @@ const DEFAULT_APPEND_SHARDS: u32 = 4;
 const DEFAULT_POSIX_IO_WORKERS: usize = 4;
 const DEFAULT_IO_URING_MAX_IN_FLIGHT: usize = 64;
 const DEFAULT_RECLAIM_IO_CONCURRENCY: usize = 1;
+pub const RECLAIM_BUFFER_MAX_BYTES: usize = 1024 * 1024;
 
 /// Worker topology for positioned I/O on Unix and Windows.
 ///
@@ -797,13 +798,16 @@ impl RuntimeOptions {
             .checked_add(self.l1_capacity_bytes)
             .and_then(|bytes| bytes.checked_add(topology_bytes))
             .ok_or_else(|| invalid_config("reserved memory requirements overflow"))?;
-        let reclaim_buffers = region_bytes
+        let reclaim_buffer_bytes = region_bytes.min(RECLAIM_BUFFER_MAX_BYTES);
+        let reclaim_buffers = reclaim_buffer_bytes
             .checked_mul(IoPoolTopology::reclaim(self.io_engine).max_in_flight())
             .ok_or_else(|| invalid_config("reclaim buffer memory requirements overflow"))?;
         let minimum = reserved_memory
             .checked_add(write_buffer_reservation)
-            // Every reclaimer permanently owns one Region-sized buffer. Keep
-            // one additional maximum-size bounded read for the foreground.
+            // Every reclaimer permanently owns one bounded footer/hot-span
+            // buffer (`region_size.min(1 MiB)`). Keep one additional
+            // maximum-size bounded read allowance for foreground reads and
+            // rare oversized hot-record reinsertion.
             .and_then(|bytes| bytes.checked_add(reclaim_buffers))
             .and_then(|bytes| bytes.checked_add(region_bytes))
             .ok_or_else(|| invalid_config("minimum memory requirements overflow"))?;

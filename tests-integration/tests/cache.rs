@@ -1487,3 +1487,358 @@ async fn tier_latency_modes_are_independent_and_describe_their_scope() {
         cache.close_fast().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn foreign_non_cache2_data_file_is_rejected_without_truncation() {
+    for (label, content) in [
+        (
+            "short-foreign",
+            b"#!/bin/sh\necho important user file\n".to_vec(),
+        ),
+        ("large-foreign", vec![0x42_u8; 8192]),
+    ] {
+        let files = TestCache::new(label);
+        let temporary = files.sidecar(".image.next");
+        fs::write(&files.data, &content).unwrap();
+        fs::write(&temporary, b"untouched-sidecar").unwrap();
+
+        let error = Cache::open(&files.data, test_config(1)).await.unwrap_err();
+        assert_eq!(error.operation(), ErrorOperation::Open, "{label}");
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{label}");
+        assert_eq!(
+            fs::read(&files.data).unwrap(),
+            content,
+            "foreign file must not be truncated or modified ({label})"
+        );
+        assert_eq!(
+            fs::read(&temporary).unwrap(),
+            b"untouched-sidecar",
+            "sidecars must not be deleted on foreign file rejection ({label})"
+        );
+        assert!(
+            !files.sidecar(".state").exists(),
+            "foreign file rejection must not create a .state sidecar ({label})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_v1_format_files_are_silently_dropped_cold() {
+    for target in ["data", "state", "image"] {
+        let files = TestCache::new(&format!("legacy-v1-{target}"));
+        let cache = Cache::open(&files.data, test_config(2)).await.unwrap();
+        cache.put("key", "v2-value").unwrap();
+        cache.close_warm().await.unwrap();
+
+        match target {
+            "data" => rewrite_page_version(&files.data, 0, 1),
+            "state" => {
+                rewrite_page_version(&files.sidecar(".state"), 0, 1);
+                rewrite_page_version(&files.sidecar(".state"), 4096, 1);
+            }
+            "image" => rewrite_page_version(&files.sidecar(".image"), 0, 1),
+            _ => unreachable!(),
+        }
+        let stale_next = files.sidecar(".image.next");
+        fs::write(&stale_next, b"stale-temp").unwrap();
+
+        let reopened = Cache::open(&files.data, test_config(2)).await.unwrap();
+        assert_eq!(reopened.startup_mode(), StartupMode::Cold, "{target}");
+        assert!(reopened.get("key").await.unwrap().is_none(), "{target}");
+        assert!(!files.sidecar(".image").exists(), "{target}");
+        assert!(!stale_next.exists(), "{target}");
+
+        reopened.put("fresh", "v2-fresh").unwrap();
+        reopened.close_warm().await.unwrap();
+
+        let warm = Cache::open(&files.data, test_config(2)).await.unwrap();
+        assert_eq!(warm.startup_mode(), StartupMode::Warm, "{target}");
+        assert_eq!(
+            warm.get("fresh").await.unwrap().unwrap().as_ref(),
+            b"v2-fresh",
+            "{target}"
+        );
+        warm.close_fast().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_volatile_memtable_puts_deletes_and_gets_stay_linearizable() {
+    const WRITERS: usize = 3;
+    const READERS: usize = 3;
+    const KEY_COUNT: usize = 48;
+    const WRITES_PER_WRITER: u32 = 240;
+
+    let files = TestCache::new("volatile-linearizable");
+    let mut storage_options = StorageOptions::new(6 * 128 * 1024);
+    storage_options.region_size_bytes = 128 * 1024;
+    storage_options.expected_entries = Some(4096);
+    let storage = storage_options.build().unwrap();
+    let mut runtime = test_runtime_options(4, 2);
+    runtime.l1_capacity_bytes = 0;
+    runtime.write_flush_threshold_bytes = 32 * 1024;
+    let config = CacheConfig::new(storage, runtime).unwrap();
+    let cache = Arc::new(Cache::open(&files.data, config).await.unwrap());
+
+    // Deterministic pre-drain volatile read & delete linearizability check.
+    eventually_admitted(|| cache.put_l2(b"volatile-k", b"volatile-v1"));
+    assert_eq!(
+        cache.get(b"volatile-k").await.unwrap().unwrap().as_ref(),
+        b"volatile-v1"
+    );
+    eventually_admitted(|| cache.put_l2(b"volatile-k", b"volatile-v2"));
+    assert_eq!(
+        cache.get(b"volatile-k").await.unwrap().unwrap().as_ref(),
+        b"volatile-v2"
+    );
+    eventually_admitted(|| cache.delete(b"volatile-k"));
+    assert!(cache.get(b"volatile-k").await.unwrap().is_none());
+    cache.drain().await.unwrap();
+    assert!(cache.get(b"volatile-k").await.unwrap().is_none());
+
+    // Multi-thread concurrent puts, put_l2s, deletes, and gets across active,
+    // flushing, and RegionIndex transitions with L1 disabled.
+    let writers_left = AtomicUsize::new(WRITERS);
+    let ready = Barrier::new(WRITERS + READERS);
+    let hits = AtomicUsize::new(0);
+    let runtime = Handle::current();
+    thread::scope(|scope| {
+        for writer_id in 0..WRITERS {
+            let writer_cache = &cache;
+            let writers_left = &writers_left;
+            let ready = &ready;
+            let hits = &hits;
+            scope.spawn(move || {
+                ready.wait();
+                let mut val = vec![0_u8; 256 + 512];
+                let mut iter = 0_u32;
+                let reader_overlap_deadline = Instant::now() + Duration::from_secs(5);
+                while iter < WRITES_PER_WRITER
+                    || (hits.load(Ordering::Acquire) == 0
+                        && Instant::now() < reader_overlap_deadline)
+                {
+                    let key_id = (writer_id * 37 + iter as usize) % KEY_COUNT;
+                    let key = format!("vkey-{key_id:03}");
+                    let val_len = 256 + (iter as usize % 512);
+                    val[..key.len()].copy_from_slice(key.as_bytes());
+                    val[key.len()..val_len].fill((iter & 0xff) as u8);
+                    if iter % 5 == 4 && key_id.is_multiple_of(3) {
+                        eventually_admitted(|| writer_cache.delete(&key));
+                    } else if iter.is_multiple_of(2) {
+                        eventually_admitted(|| writer_cache.put_l2(&key, &val[..val_len]));
+                    } else {
+                        eventually_admitted(|| writer_cache.put(&key, &val[..val_len]));
+                    }
+                    if iter >= WRITES_PER_WRITER {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    iter += 1;
+                }
+                writers_left.fetch_sub(1, Ordering::Release);
+            });
+        }
+        for reader_id in 0..READERS {
+            let reader_cache = &cache;
+            let writers_left = &writers_left;
+            let ready = &ready;
+            let hits = &hits;
+            let runtime = runtime.clone();
+            scope.spawn(move || {
+                ready.wait();
+                let mut iter = 0_usize;
+                while writers_left.load(Ordering::Acquire) != 0 {
+                    let key_id = (reader_id * 19 + iter) % KEY_COUNT;
+                    let key = format!("vkey-{key_id:03}");
+                    if let Some(value) = runtime.block_on(reader_cache.get(&key)).unwrap() {
+                        let bytes = value.as_ref();
+                        assert!(bytes.len() >= key.len());
+                        assert_eq!(&bytes[..key.len()], key.as_bytes());
+                        let fill = bytes[key.len()];
+                        assert!(bytes[key.len()..].iter().all(|b| *b == fill));
+                        hits.fetch_add(1, Ordering::Release);
+                    }
+                    iter += 1;
+                }
+            });
+        }
+    });
+    assert!(hits.load(Ordering::Acquire) > 0);
+    cache.drain().await.unwrap();
+    cache.close_warm().await.unwrap();
+}
+
+#[tokio::test]
+async fn max_region_size_footerless_record_supports_volatile_read_warm_reopen_and_reclaim() {
+    let files = TestCache::new("footerless-full-reclaim");
+    let mut storage_options = StorageOptions::new(3 * 64 * 1024);
+    storage_options.region_size_bytes = 64 * 1024;
+    storage_options.expected_entries = Some(256);
+    let storage = storage_options.build().unwrap();
+    let mut runtime = test_runtime_options(1, 1);
+    runtime.l1_capacity_bytes = 0;
+    let config = CacheConfig::new(storage, runtime).unwrap();
+
+    let key = b"max-rec";
+    let value = vec![0xab_u8; 64 * 1024 - 64 - key.len()];
+    let cache = Cache::open(&files.data, config.clone()).await.unwrap();
+    cache.put_l2(key, &value).unwrap();
+    // Immediate volatile hit BEFORE drain even for a footerless full-Region record.
+    assert_eq!(cache.get(key).await.unwrap().unwrap().as_ref(), value);
+    cache.drain().await.unwrap();
+    assert_eq!(cache.get(key).await.unwrap().unwrap().as_ref(), value);
+    cache.close_warm().await.unwrap();
+
+    let reopened = Cache::open(&files.data, config).await.unwrap();
+    assert_eq!(reopened.startup_mode(), StartupMode::Warm);
+    assert_eq!(reopened.get(key).await.unwrap().unwrap().as_ref(), value);
+
+    // Fill subsequent Regions to force rotation & reclaim of the footerless Region.
+    let filler = vec![0x33_u8; 16 * 1024];
+    for idx in 0_u32..20 {
+        let filler_key = format!("filler-{idx:03}");
+        eventually_admitted(|| reopened.put_l2(&filler_key, &filler));
+    }
+    reopened.drain().await.unwrap();
+    let snapshot = reopened.detailed_snapshot().unwrap();
+    assert!(snapshot.summary.region_rotations >= 2);
+    assert!(snapshot.summary.reclaim.regions >= 1);
+    reopened.close_fast().await.unwrap();
+}
+
+#[tokio::test]
+async fn warm_close_seals_partial_active_region_footer_reopens_and_reclaims() {
+    let files = TestCache::new("warm-close-partial-footer");
+    let mut storage_options = StorageOptions::new(3 * 64 * 1024);
+    storage_options.region_size_bytes = 64 * 1024;
+    storage_options.expected_entries = Some(512);
+    let storage = storage_options.build().unwrap();
+    let mut runtime = test_runtime_options(1, 1);
+    runtime.l1_capacity_bytes = 0;
+    let config = CacheConfig::new(storage, runtime).unwrap();
+
+    // Session 1: write 5 small records (< 1 KiB inside a 64 KiB Region) and close_warm.
+    let cache = Cache::open(&files.data, config.clone()).await.unwrap();
+    for idx in 0_u32..5 {
+        eventually_admitted(|| cache.put_l2(format!("first-{idx}"), format!("val-a-{idx}")));
+    }
+    cache.close_warm().await.unwrap();
+
+    // Session 2: reopen warm, verify all 5 hit, append 5 MORE records to the resumed
+    // Active Region, and close_warm again.
+    let reopened = Cache::open(&files.data, config.clone()).await.unwrap();
+    assert_eq!(reopened.startup_mode(), StartupMode::Warm);
+    for idx in 0_u32..5 {
+        assert_eq!(
+            reopened
+                .get(format!("first-{idx}"))
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            format!("val-a-{idx}").as_bytes()
+        );
+    }
+    for idx in 0_u32..5 {
+        eventually_admitted(|| reopened.put_l2(format!("second-{idx}"), format!("val-b-{idx}")));
+    }
+    reopened.close_warm().await.unwrap();
+
+    // Session 3: reopen warm again, verify all 10 hit, then fill to trigger rotation + reclaim.
+    let third = Cache::open(&files.data, config).await.unwrap();
+    assert_eq!(third.startup_mode(), StartupMode::Warm);
+    for idx in 0_u32..5 {
+        assert_eq!(
+            third
+                .get(format!("first-{idx}"))
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            format!("val-a-{idx}").as_bytes()
+        );
+        assert_eq!(
+            third
+                .get(format!("second-{idx}"))
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            format!("val-b-{idx}").as_bytes()
+        );
+    }
+    let filler = vec![0x77_u8; 16 * 1024];
+    for idx in 0_u32..16 {
+        eventually_admitted(|| third.put_l2(format!("fill-{idx:02}"), &filler));
+    }
+    third.drain().await.unwrap();
+    let snap = third.detailed_snapshot().unwrap();
+    assert!(snap.summary.reclaim.regions >= 1);
+    third.close_fast().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tombstone_only_active_region_warm_close_reopens_cleanly_and_preserves_delete() {
+    let files = TestCache::new("tombstone-only-warm-close");
+    let mut storage_options = StorageOptions::new(4 * 64 * 1024);
+    storage_options.region_size_bytes = 64 * 1024;
+    storage_options.expected_entries = Some(512);
+    let storage = storage_options.build().unwrap();
+    let mut runtime = test_runtime_options(1, 1);
+    runtime.l1_capacity_bytes = 0;
+    runtime.write_flush_threshold_bytes = 64 * 1024;
+    let config = CacheConfig::new(storage, runtime).unwrap();
+
+    let cache = Cache::open(&files.data, config.clone()).await.unwrap();
+    // Fill Region 0 almost completely so the next put triggers FullSeal +
+    // double-buffered rotation to a fresh empty Active Region.
+    let val = vec![0x55_u8; 30 * 1024];
+    eventually_admitted(|| cache.put_l2(b"k-seal-1", &val));
+    eventually_admitted(|| cache.put_l2(b"k-seal-2", &val));
+    // Trigger FullSeal without admitting a third record yet; immediately delete
+    // k-seal-1 so a tombstone lands while flushing is active (or right after),
+    // then close_warm before any put lands in the fresh Active Region.
+    let _ = cache.put_l2(b"k-trigger", &val);
+    eventually_admitted(|| cache.delete(b"k-seal-1"));
+    assert!(cache.get(b"k-seal-1").await.unwrap().is_none());
+    cache.close_warm().await.unwrap();
+
+    let reopened = Cache::open(&files.data, config).await.unwrap();
+    assert_eq!(reopened.startup_mode(), StartupMode::Warm);
+    assert!(reopened.get(b"k-seal-1").await.unwrap().is_none());
+    assert_eq!(
+        reopened.get(b"k-seal-2").await.unwrap().unwrap().as_ref(),
+        val
+    );
+    reopened.close_fast().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn footerless_single_record_delete_during_flush_never_resurrects() {
+    let files = TestCache::new("footerless-delete-race");
+    let mut storage_options = StorageOptions::new(4 * 64 * 1024);
+    storage_options.region_size_bytes = 64 * 1024;
+    storage_options.expected_entries = Some(256);
+    let storage = storage_options.build().unwrap();
+    let mut runtime = test_runtime_options(1, 1);
+    runtime.l1_capacity_bytes = 0;
+    let config = CacheConfig::new(storage, runtime).unwrap();
+
+    let cache = Cache::open(&files.data, config.clone()).await.unwrap();
+    let key = b"max-del";
+    let value = vec![0xcd_u8; 64 * 1024 - 64 - key.len()];
+    for _ in 0..8 {
+        eventually_admitted(|| cache.put_l2(key, &value));
+        eventually_admitted(|| cache.delete(key));
+        cache.drain().await.unwrap();
+        assert!(
+            cache.get(key).await.unwrap().is_none(),
+            "deleted footerless single record must never resurrect after drain"
+        );
+    }
+    cache.close_warm().await.unwrap();
+
+    let reopened = Cache::open(&files.data, config).await.unwrap();
+    assert_eq!(reopened.startup_mode(), StartupMode::Warm);
+    assert!(reopened.get(key).await.unwrap().is_none());
+    reopened.close_fast().await.unwrap();
+}

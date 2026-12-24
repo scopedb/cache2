@@ -40,7 +40,7 @@ The private implementation separates cache execution, live L2 state, and persist
 | `RegionStore`                  | Holds the live L2 index and Region manager, append gates, generation checks, and terminal health latch. It does not own cache files or start workers. |
 | `RegionManager`                | Allocates append positions, rotates Active Regions, maintains the Free/Sealed queues, and tracks outstanding append/reclaim work.                     |
 | `RegionDesc`                   | Describes one Region's state, generation, reserved/completed prefix, and physical record count.                                                       |
-| `AppendStaging`                | Owns the fixed per-shard buffers and the records awaiting index publication.                                                                          |
+| `AppendStaging`                | Owns the fixed per-shard two-ended MemTable buffers, atomic hash buckets for lock-free volatile lookups, and partial-tail bounce buffers.             |
 | `ReadDesc`                     | Describes the exact candidate and byte range for one bounded L2 read.                                                                                 |
 | `PendingRead` / `PendingWrite` | Retain the submitted operation and its buffer until I/O completes; completion validation precedes returning a value or publishing an index entry.     |
 | `RegionPersistence`            | Owns file locks, validates restart artifacts, constructs cold or recovered Region state, and durably publishes recovery images.                       |
@@ -91,32 +91,33 @@ The index image stores 504 slots plus a checksummed header in each 4 KiB page, o
 
 ### Region store
 
-The data file is divided into fixed Region extents. Each append shard owns one Active Region, two Region-sized staging buffers, and one ordered worker. Sealed Regions join one global FIFO, so clean capacity is shared by all shards while descriptor use stays constant.
+The data file is divided into fixed Region extents. Each append shard owns one Active Region, two Region-sized two-ended MemTable buffers, one 4 KiB partial-tail bounce buffer, and one ordered worker. Sealed Regions join one global FIFO, so clean capacity is shared by all shards while descriptor use stays constant.
 
-This layout converts small foreground mutations into ordered, batched Region writes without allocating a queue entry per value. Hash-routed append shards keep mutation gates local, while the global sealed/free FIFO prevents capacity from becoming permanently stranded behind one shard. Two staging buffers let a worker write one sealed batch while foreground mutations fill the other; if both are unavailable, admission is throttled instead of allocating a third.
+Each MemTable buffer packs 32-byte-aligned records growing upward from offset zero and 16-byte footer entries growing downward from a 64-byte checksummed footer trailer at the top of the Region, backed by an 8,192-bucket atomic hash table for lock-free volatile reads. When a single record exceeds the remaining footer space in an empty Region (up to the full Region size), it is admitted as a single-record footerless Region (`footer_len = 0`). Hash-routed append shards keep mutation gates local, while the global sealed/free FIFO prevents capacity from becoming permanently stranded behind one shard. Two MemTable buffers let a worker seal and write one full Region while foreground mutations fill the other; if both are unavailable, admission is throttled instead of allocating a third.
 
 ## Request paths
 
 ### `put` and `put_l2`
 
 1. Compute the key hash, encoded size, and payload checksum once.
-2. Enter bounded mutation admission and try the hash-routed append shard once. Reserve an append position under one short manager try-lock.
-3. Encode into the selected shard's current buffer.
+2. Enter bounded mutation admission and try the hash-routed append shard once. Preflight two-ended MemTable capacity and reserve an append position under one short manager try-lock.
+3. Encode directly into the selected shard's active MemTable buffer and publish its footer entry to the shard's atomic lookup bucket with Release ordering.
 4. For `put`, attempt bounded L1 admission. For `put_l2`, stage through Region and remove an older exact-key L1 entry best effort.
-5. Return after bounded in-memory admission.
-6. The shard worker writes sealed batches and publishes their L2 mappings only after write completion.
+5. Return after bounded in-memory admission. Unflushed entries are immediately readable via lock-free per-shard volatile lookup.
+6. The shard worker flushes partial batches or seals full Regions with their footer trailer, writes them to storage, and batch-publishes their L2 index mappings only after write completion.
 
-Full staging or lock contention returns structured `ErrorKind::Overloaded`. Every fill tries its hash-routed append shard once across initial growth, capacity reclaim, and recovery, while reads follow the physical Region address recorded in the index. Lock contention does not force an early flush; capacity and rotation pressure still wake the affected shard worker urgently. A Region capacity request remains in manager authority through its final write, allowing the worker to flush and rotate immediately upon completion; duplicate notifications cannot rotate an empty new Region or retain obsolete rotation pressure. Staging admission is shard-local; optional adaptive fill budgets are shared across shards. Success means accepted staging; `put_l2` becomes visible when publication completes. `drain` fences all mutations accepted before its operation barrier and waits for their Region writes and L2 publication, but does not issue the recovery durability syncs.
+Full staging or lock contention returns structured `ErrorKind::Overloaded`. Every fill tries its hash-routed append shard once across initial growth, capacity reclaim, and recovery, while reads follow the physical Region address recorded in the index. Lock contention does not force an early flush; capacity and rotation pressure still wake the affected shard worker urgently. When a Region fills, the worker seals its footer in place, swaps the clean spare MemTable in for continued writes when a Free Region is available, and pushes the outgoing Region to the sealed FIFO only after write completion and index publication. Staging admission is shard-local; optional adaptive fill budgets are shared across shards. `drain` fences all mutations accepted before its operation barrier, writes partial active data without wasting the Region, publishes their index entries, and advances the volatile cutoff so subsequent reads resolve through the durable L2 index.
 
 ### `get`
 
 1. Probe one L1 shard under a short critical section.
-2. On miss, probe the key's L2 partition. Stop before buffer allocation if the probe budget runs out or no candidate matches.
-3. Build one Region-bounded read descriptor from the candidate.
-4. Reserve read execution. By default, unavailable capacity is a miss. `ReadAdmission::Wait` bounds queued reads by `max_waiters` and a positive timeout; wait capacity is independent of execution capacity and defaults to the aggregate read-pool depth. A queued request retains the descriptor and acquires the data buffer after admission.
-5. Allocate one managed, alignment-rounded buffer and submit one record read.
-6. Validate the descriptor address, Region generation, size class, hash, full key, lengths, sequence structure, and checksums.
-7. Attempt bounded L1 promotion. Otherwise, return a Region-backed value that owns the read allocation until dropped.
+2. On L1 miss, probe the key's hash-routed append shard volatile MemTables (`active`, then `flushing`) lock-free using the shard's atomic hash buckets. A matching live entry is validated and returned (with optional L1 promotion) without disk I/O; a matching volatile tombstone returns a miss immediately.
+3. On volatile miss, probe the key's L2 partition. Stop before buffer allocation if the probe budget runs out or no candidate matches.
+4. Build one Region-bounded read descriptor from the candidate.
+5. Reserve read execution. By default, unavailable capacity is a miss. `ReadAdmission::Wait` bounds queued reads by `max_waiters` and a positive timeout; wait capacity is independent of execution capacity and defaults to the aggregate read-pool depth. A queued request retains the descriptor and acquires the data buffer after admission.
+6. Allocate one managed, alignment-rounded buffer and submit one record read.
+7. Validate the descriptor address, Region generation, size class, hash, full key, lengths, sequence structure, and checksums.
+8. Attempt bounded L1 promotion. Otherwise, return a Region-backed value that owns the read allocation until dropped.
 
 If validation rejects a candidate and the source Region's generation has changed, `CachePolicy::HighHitRate` allows one fresh L2 lookup and at most one more physical read. The first buffer is released before retrying. The second attempt must acquire execution capacity immediately. An unchanged generation, an I/O error, or a valid stale hit never triggers this retry. Both attempts count as one logical get.
 
@@ -124,15 +125,17 @@ With read waiting enabled, a full queue, unavailable buffer, expired deadline, o
 
 ### `delete`
 
-Delete allocates a sequence number, performs one bounded in-memory index removal, and attempts exact-key L1 cleanup. A delayed older publication may make a stale value visible again.
+Delete allocates a sequence number, appends a 16-byte volatile tombstone entry to the routed shard's active MemTable whenever unflushed or flushing entries exist, performs one bounded in-memory index removal, and attempts exact-key L1 cleanup.
 
 ## Reclamation
 
-When free capacity is low, a reclaim worker takes the oldest sealed Region, reads its used prefix sequentially, and walks the self-sized records. A mapping is changed only if the index still points at that exact Region address.
+Reclaim maintains a two-watermark free-Region cushion: `low_watermark` equals the append-shard count (at least one), and `ahead_watermark` adds a bounded proactive cushion (`min(total_regions / 64, 4 * low_watermark)` when `total_regions > 2 * low_watermark + 4`). When free plus reclaiming capacity falls below `ahead_watermark`, a reclaim worker takes the oldest sealed Region. Between `low_watermark` and `ahead_watermark`, inter-read intervals are smoothly paced from an EWMA of foreground write throughput strictly outside background I/O attempt tracking, waking immediately on shutdown or urgent capacity drop; at or below `low_watermark`, reclaim runs without pacing delay.
 
-The first L2 candidate access sets `seen` and a later access sets `hot`. Under `CachePolicy::HighHitRate`, these bits follow the same mapping during index relocation. New mappings start cold. Reclaim clears both bits and removes cold current mappings. Hot current records may be rewritten through an existing append shard while preserving their logical sequence number. Staging reuses the validated payload checksum and computes a new header checksum.
+Reclaim is footer-driven and uses a bounded `region_size.min(1 MiB)` buffer per worker. For a footer-backed Region, reclaim reads only the checksummed footer tail (streaming in 1 MiB chunks if the footer exceeds 1 MiB), validates its trailer and entries CRC32C, and classifies every live entry against the L2 index purely in RAM. All cold and overwritten entries are removed with zero payload disk reads. Single-record footerless Regions read only the first 4 KiB header page.
 
-Successive source Regions rotate across append shards. An empty Free queue disables reinsertion. The byte limit is one eighth of the used prefix, raised to one quarter with `CachePolicy::HighHitRate` when the Free queue holds at least two Regions and at least half as many Regions as there are append shards. Both limits reserve one alignment block for padding. Staging pressure stops further reinsertion from that source Region; the byte budget is checked per record. Once reinsertion stops, records within the byte budget skip payload checksums but retain header validation and address-conditional removal. Payloads exceeding the budget are still validated so the budget-skipped count includes only valid records.
+The first L2 candidate access sets `seen` and a later access sets `hot`. Under `CachePolicy::HighHitRate`, these bits follow the same mapping during index relocation. New mappings start cold. Reclaim clears both bits and removes cold current mappings. Only hot current entries that remain eligible for reinsertion are read back from storage via sorted, gap-coalesced aligned point reads (borrowing a transient managed buffer for rare hot records exceeding 1 MiB) and rewritten through an existing append shard while preserving their logical sequence number. Staging reuses the validated payload checksum and computes a new header checksum.
+
+Successive source Regions rotate across append shards. An empty Free queue disables reinsertion and avoids payload reads entirely. The byte limit is one eighth of the used prefix, raised to one quarter with `CachePolicy::HighHitRate` when the Free queue holds at least two Regions and at least half as many Regions as there are append shards. Both limits reserve one alignment block for padding. Staging pressure stops further reinsertion from that source Region; the byte budget is checked per record.
 
 The source Region stays pinned until accepted replacement writes finish. Conditional index replacement lets a newer foreground put or delete win over a delayed reinsert. Only then is the Region returned to the free FIFO. Reclaim uses background I/O lanes and bounded single-pass work. `RuntimeOptions::reclaim_io_timeout` bounds each reclaim read from I/O admission through completion, defaulting to five seconds; foreground I/O deadlines are independent. Expiration enters reversible background I/O recovery. Long recovery can exhaust free capacity, but close interrupts recovery before draining workers.
 
@@ -188,13 +191,15 @@ Recovery restores the L2 index and Region ownership, queue, generation, and writ
 
 ### Open state machine
 
-Open first acquires exclusive ownership of the data and state files, then inspects the data superblock and the two state slots without scanning Region extents (on Unix, warm recovery also avoids scanning the complete index; on Windows, warm recovery reads the complete index image eagerly into private heap storage):
+Open first acquires exclusive ownership of the data and state files, then inspects the data superblock and the two state slots without scanning Region extents (on Unix, warm recovery also avoids scanning the complete index; on Windows, warm recovery reads the complete index image eagerly into private heap storage). If the data file is non-empty, not all-zero, and does not carry the C² data magic, open rejects it with `ErrorKind::InvalidInput` without modifying or truncating the file. Recognized C² files with an older format version or an unsupported future format version are silently dropped and reformatted cold:
 
-| Latest usable state                         | Open result                                                                                  |
-| ------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| Fresh or `EMPTY`                            | Construct an empty index and Region topology.                                                |
-| `RUNNING`, missing state, or rejected state | Discard prior cache contents and construct an empty runtime without scanning Region records. |
-| Matching `CLEAN`                            | Validate the image header and complete Region metadata, then attempt a warm index mapping.   |
+| Latest usable state                                     | Open result                                                                                  |
+| ------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| Fresh, all-zero, or `EMPTY`                             | Construct an empty index and Region topology.                                                |
+| Foreign non-C² non-empty data file                      | Reject with `ErrorKind::InvalidInput` without truncating or modifying any file.              |
+| Legacy or unsupported C² format version                 | Silently drop stale recovery files, reformat to the current version, and start cold.         |
+| `RUNNING`, missing state, or rejected state             | Discard prior cache contents and construct an empty runtime without scanning Region records. |
+| Matching `CLEAN`                                        | Validate the image header and complete Region metadata, then attempt a warm index mapping.   |
 
 Before workers start or the cache becomes observable, every successful open publishes and syncs `RUNNING`. Consequently, a crash, process kill, drop, or fast close leaves an unclean state whose next open is cold.
 
@@ -210,7 +215,7 @@ After shutdown and any snapshot work, the session releases each partition's shar
 
 `close_warm` establishes one recoverable snapshot in this order:
 
-1. Atomically stop public admission, permanently fence mutation admission, finish accepted mutations and their submitted writes, stop the bounded I/O engines and workers, and require a healthy, fully quiescent mutation runtime.
+1. Atomically stop public admission, permanently fence mutation admission, finish accepted mutations, seal every non-empty Active Region's footer to storage, stop the bounded I/O engines and workers, and require a healthy, fully quiescent mutation runtime.
 2. Freeze the index and Region metadata as one authority.
 3. Sync completed Region data.
 4. Write the header, complete index, and Region metadata to a temporary image and sync it. Unix uses atomic rename followed by a parent directory sync. Windows installs the image with a write-through replacement.

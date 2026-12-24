@@ -12,16 +12,38 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Fixed-memory, zero-copy staging for the RegionStore append path.
+//! Two-ended volatile MemTable staging with lock-free per-shard lookup.
 //!
-//! Region manager receipts are the only span authority.
+//! Each append shard owns two fixed `region_size` [`MemTableBuffer`] instances
+//! plus one 4 KiB partial-tail bounce buffer. Inside each `MemTableBuffer`:
+//!
+//! ```text
+//! 0                        data_end       footer_start           used_offset-64   used_offset
+//! +------------------------+--------------+----------------------+----------------+
+//! | Records (32B aligned)  |  zero pad    | FooterEntry[N] (16B) | FooterTrailer  |
+//! |   grows UP -->         | (0..<4 KiB)  |   <-- grows DOWN     |     (64 B)     |
+//! +------------------------+--------------+----------------------+----------------+
+//! ```
+//!
+//! Foreground writes append to disjoint unexposed byte ranges via raw pointers
+//! under the shard's append gate and publish visibility with a Release store to
+//! `buckets[b]`. Readers acquire the bucket head and read only immutable,
+//! already-published byte ranges without locking or forming `&mut [u8]`.
 
 use std::error;
 use std::fmt;
+use std::hint::spin_loop;
 use std::mem;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::thread;
 
+use crate::checksum::crc32c;
 use crate::io::engine::IoBuffer;
 use crate::io::file::DIRECT_IO_ALIGNMENT;
 use crate::managed_memory::BUFFER_ALIGNMENT;
@@ -29,26 +51,38 @@ use crate::managed_memory::BufferLease;
 use crate::managed_memory::ManagedMemory;
 use crate::managed_memory::ManagedMemoryError;
 use crate::managed_memory::MemoryReservation;
+use crate::managed_memory::SharedAlignedBuffer;
+use crate::region::footer::FOOTER_ENTRY_SIZE;
+use crate::region::footer::FOOTER_NO_PREV;
+use crate::region::footer::FOOTER_TRAILER_SIZE;
+use crate::region::footer::FooterEntry;
+use crate::region::footer::FooterTrailer;
 use crate::region::index::packed::IndexEntry;
-use crate::region::index::packed::MAX_RECORD_LEN;
 use crate::region::index::packed::PackedLocation;
 use crate::region::manager::RegionAppendReservation;
-use crate::region::manager::RegionPaddingReceipt;
 use crate::region::manager::RegionWriteSpan;
 use crate::region::record::RECORD_ALIGNMENT;
 use crate::region::record::RECORD_HEADER_SIZE;
 use crate::region::record::RecordHeader;
 use crate::region::recovery::RECOVERY_PAGE_SIZE;
 
-const MAX_STAGING_RECORDS: usize = 4096;
-const UPSERT_PUBLICATION: u64 = 1_u64 << (u64::BITS - 1);
+pub const MEMTABLE_BUCKETS: usize = 8192;
+pub const MEMTABLE_BUCKETS_BYTES: usize = MEMTABLE_BUCKETS * size_of::<AtomicU32>();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StageAppend {
     Appended {
         previous_bytes: usize,
         current_bytes: usize,
+        footerless_full: bool,
     },
+    NeedsSeal,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TombstoneAppend {
+    NotNeeded,
+    Appended,
     NeedsSeal,
 }
 
@@ -56,79 +90,74 @@ pub enum StageAppend {
 pub struct ShardFillSnapshot {
     pub bytes: usize,
     pub records: usize,
+    pub has_unsealed_footer: bool,
+    pub footerless_full: bool,
 }
 
-/// One record whose exact index identity is published only after its
-/// containing device span completes. The descriptor stays owned by the
-/// completion path; staging never calls into the index while holding a shard
-/// lock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct StagedRecord {
-    hash: u64,
-    entry: IndexEntry,
-    seqno: u64,
-    previous_location: u64,
+pub enum VolatileLookup<T> {
+    Hit(T),
+    Deleted,
+    Miss,
 }
 
-const _: () = assert!(size_of::<StagedRecord>() == 32);
-
-impl StagedRecord {
-    pub const fn new(hash: u64, entry: IndexEntry, seqno: u64) -> Self {
-        Self {
-            hash,
-            entry,
-            seqno,
-            previous_location: UPSERT_PUBLICATION,
-        }
-    }
-
-    pub const fn reinsert(
-        hash: u64,
-        entry: IndexEntry,
-        seqno: u64,
-        previous_location: PackedLocation,
-    ) -> Self {
-        Self {
-            hash,
-            entry,
-            seqno,
-            previous_location: previous_location.raw(),
-        }
-    }
-
-    pub const fn hash(self) -> u64 {
-        self.hash
-    }
-
-    pub const fn entry(self) -> IndexEntry {
-        self.entry
-    }
-
-    pub const fn seqno(self) -> u64 {
-        self.seqno
-    }
-
-    pub const fn previous_location(self) -> Option<PackedLocation> {
-        if self.previous_location == UPSERT_PUBLICATION {
-            None
-        } else {
-            Some(PackedLocation::from_raw(self.previous_location))
-        }
-    }
-
-    fn set_location(&mut self, location: PackedLocation) {
-        self.entry.location = location;
-    }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReinsertOverride {
+    pub entry_idx: u32,
+    pub previous_location: PackedLocation,
 }
 
-/// A zero-copy write job. `buffer` is the shard's former fill lease and is
-/// therefore 4 KiB aligned. The I/O completion must return this exact buffer
-/// and the record vector to [`AppendStaging::finish_success`] or
-/// [`AppendStaging::finish_failure`].
-pub struct StagedWrite {
-    pub span: RegionWriteSpan,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FooterlessSinglePublish {
+    pub key_hash: u64,
+    pub location: PackedLocation,
+    pub previous_location: Option<PackedLocation>,
+}
+
+/// Restored state for a partially-filled Active Region reopened from a warm
+/// `close_warm()` footer.
+#[derive(Clone, Debug)]
+pub struct RestoredActiveMemTable {
+    pub shard_id: usize,
+    pub region_id: u32,
+    pub region_generation: u64,
+    pub data_end: u32,
+    pub physical_record_count: u32,
+    pub tail_offset: u32,
+    pub tail_bytes: Vec<u8>,
+    pub entries_bytes: Vec<u8>,
+    pub entry_count: u32,
+}
+
+pub struct IoWriteSegment {
+    pub start_offset: u64,
+    pub end_offset: u64,
     pub buffer: IoBuffer,
-    pub records: Vec<StagedRecord>,
+}
+
+pub enum FlushKind {
+    Partial {
+        full_pages: Option<IoWriteSegment>,
+        tail_page: Option<IoWriteSegment>,
+    },
+    FullSeal {
+        segment: Option<IoWriteSegment>,
+    },
+    WarmCloseSeal {
+        segment: Option<IoWriteSegment>,
+    },
+}
+
+/// A zero-copy write job produced by [`AppendStaging`].
+pub struct StagedFlush {
+    pub span: RegionWriteSpan,
+    pub buffer: Arc<MemTableBuffer>,
+    pub kind: FlushKind,
+    pub footer_base_offset: usize,
+    pub publish_start_entry: u32,
+    pub publish_end_entry: u32,
+    pub reinsert_overrides: Vec<ReinsertOverride>,
+    pub footerless_single: Option<FooterlessSinglePublish>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -168,94 +197,311 @@ impl<E> From<StagingError> for StagingEncodeError<E> {
     }
 }
 
-struct FillChunk {
-    buffer: Option<BufferLease>,
-    records: Vec<StagedRecord>,
-    region_id: u32,
-    start_offset: u64,
-    end_offset: u64,
-    max_seqno: u64,
+/// One `region_size` two-ended MemTable buffer with an intrusive 8192-bucket
+/// atomic hash table for lock-free volatile lookups.
+pub struct MemTableBuffer {
+    data: Arc<SharedAlignedBuffer>,
+    buckets: Box<[AtomicU32; MEMTABLE_BUCKETS]>,
+    flushed_entry_count: AtomicU32,
+    single_record_hash: AtomicU64,
+    single_record_len: AtomicU32,
+    single_record_deleted: AtomicBool,
 }
 
-impl FillChunk {
-    fn new(buffer: BufferLease, records: Vec<StagedRecord>) -> Self {
-        Self {
-            buffer: Some(buffer),
-            records,
-            region_id: 0,
-            start_offset: 0,
-            end_offset: 0,
-            max_seqno: 0,
+impl MemTableBuffer {
+    #[cfg(test)]
+    pub fn try_new_for_test(region_bytes: usize) -> Self {
+        Self::try_new(region_bytes).expect("test MemTableBuffer allocation must succeed")
+    }
+
+    fn try_new(region_bytes: usize) -> Result<Self, ManagedMemoryError> {
+        let data = Arc::new(SharedAlignedBuffer::try_fixed(region_bytes)?);
+        let mut buckets = Vec::new();
+        buckets
+            .try_reserve_exact(MEMTABLE_BUCKETS)
+            .map_err(|_| ManagedMemoryError::Allocation)?;
+        buckets.resize_with(MEMTABLE_BUCKETS, || AtomicU32::new(FOOTER_NO_PREV));
+        let buckets: Box<[AtomicU32; MEMTABLE_BUCKETS]> = buckets
+            .into_boxed_slice()
+            .try_into()
+            .expect("bucket count matches MEMTABLE_BUCKETS");
+        Ok(Self {
+            data,
+            buckets,
+            flushed_entry_count: AtomicU32::new(0),
+            single_record_hash: AtomicU64::new(0),
+            single_record_len: AtomicU32::new(0),
+            single_record_deleted: AtomicBool::new(false),
+        })
+    }
+
+    /// Reads an immutable published [`FooterEntry`] relative to `footer_base_offset`
+    /// (`region_size` while active/full-sealed, or `used_offset` after warm-close compaction).
+    pub fn entry_at(&self, footer_base_offset: usize, entry_idx: u32) -> Option<FooterEntry> {
+        let offset = footer_entry_offset(footer_base_offset, entry_idx)?;
+        // SAFETY: callers only read entries already published by the single
+        // shard writer (or after exclusive ownership on flush completion).
+        let bytes = unsafe { self.data.slice_unchecked(offset, FOOTER_ENTRY_SIZE) };
+        FooterEntry::decode(bytes)
+    }
+
+    pub fn is_single_record_deleted(&self) -> bool {
+        self.single_record_deleted.load(Ordering::SeqCst)
+    }
+
+    pub fn advance_flushed_entry_count(&self, count: u32) {
+        self.flushed_entry_count.store(count, Ordering::Release);
+    }
+
+    /// Lock-free volatile lookup for `(hash, key)`.
+    ///
+    /// Stops at entries `< flushed_entry_count`, ensuring drained entries fall
+    /// through to the durable `RegionIndex` -> `.data` read path.
+    pub fn probe_volatile<R>(
+        &self,
+        hash: u64,
+        key: &[u8],
+        on_hit: impl FnOnce(&[u8], u64) -> R,
+    ) -> VolatileLookup<R> {
+        let flushed_cut = self.flushed_entry_count.load(Ordering::Acquire);
+        let single_len = self.single_record_len.load(Ordering::Acquire);
+        if single_len != 0 {
+            if flushed_cut > 0 {
+                return VolatileLookup::Miss;
+            }
+            if self.single_record_hash.load(Ordering::Acquire) == hash {
+                if self.single_record_deleted.load(Ordering::Acquire) {
+                    return VolatileLookup::Deleted;
+                }
+                let len = single_len as usize;
+                if len <= self.data.len() && len >= RECORD_HEADER_SIZE {
+                    // SAFETY: single_record_len was stored with Release after
+                    // writing all record bytes into `[0..len]`.
+                    let record = unsafe { self.data.slice_unchecked(0, len) };
+                    if let Some((value, seqno)) = validate_volatile_record(record, hash, key) {
+                        return VolatileLookup::Hit(on_hit(value, seqno));
+                    }
+                }
+            }
+            return VolatileLookup::Miss;
         }
+
+        let bucket = memtable_bucket(hash);
+        let mut idx = self.buckets[bucket].load(Ordering::Acquire);
+        let region_bytes = self.data.len();
+        while idx != FOOTER_NO_PREV && idx >= flushed_cut {
+            let Some(entry_offset) = footer_entry_offset(region_bytes, idx) else {
+                break;
+            };
+            // SAFETY: `idx` was observed via Acquire from `buckets[bucket]`,
+            // establishing happens-before with the writer's writes to this
+            // entry and all earlier entries in its chain.
+            let entry_bytes = unsafe { self.data.slice_unchecked(entry_offset, FOOTER_ENTRY_SIZE) };
+            let Some(entry) = FooterEntry::decode(entry_bytes) else {
+                break;
+            };
+            if entry.key_hash == hash {
+                if entry.is_tombstone() {
+                    return VolatileLookup::Deleted;
+                }
+                let offset = entry.offset as usize;
+                if offset + RECORD_HEADER_SIZE <= region_bytes {
+                    // SAFETY: the record bytes at `offset` were written before
+                    // publishing `idx` to `buckets[bucket]`.
+                    let header_bytes =
+                        unsafe { self.data.slice_unchecked(offset, RECORD_HEADER_SIZE) };
+                    if let Some(header) = RecordHeader::decode(header_bytes) {
+                        let record_len = header.record_len as usize;
+                        if record_len >= RECORD_HEADER_SIZE
+                            && offset
+                                .checked_add(record_len)
+                                .is_some_and(|end| end <= region_bytes)
+                        {
+                            // SAFETY: full record bounds validated above and
+                            // immutable since publication.
+                            let record = unsafe { self.data.slice_unchecked(offset, record_len) };
+                            if let Some((value, seqno)) =
+                                validate_volatile_record(record, hash, key)
+                            {
+                                return VolatileLookup::Hit(on_hit(value, seqno));
+                            }
+                        }
+                    }
+                }
+            }
+            let prev = entry.prev_entry_idx;
+            debug_assert!(
+                prev == FOOTER_NO_PREV || prev < idx,
+                "memtable bucket chain must strictly decrease"
+            );
+            if prev != FOOTER_NO_PREV && prev >= idx {
+                break;
+            }
+            idx = prev;
+        }
+        VolatileLookup::Miss
+    }
+
+    /// Resets the buffer for reuse.
+    ///
+    /// # Safety
+    ///
+    /// Caller must hold the sole strong reference to both `self` and
+    /// `self.data`.
+    unsafe fn reset_exclusive(&self) {
+        for bucket in self.buckets.iter() {
+            bucket.store(FOOTER_NO_PREV, Ordering::Relaxed);
+        }
+        self.flushed_entry_count.store(0, Ordering::Relaxed);
+        self.single_record_hash.store(0, Ordering::Relaxed);
+        self.single_record_len.store(0, Ordering::Relaxed);
+        self.single_record_deleted.store(false, Ordering::Relaxed);
+        // SAFETY: caller guarantees exclusive ownership of `self.data`.
+        unsafe {
+            self.data.zero_range(0, self.data.len());
+        }
+    }
+}
+
+#[derive(Default)]
+struct ActiveCursor {
+    region_id: u32,
+    region_generation: u64,
+    data_end: u32,
+    flushed_data_cursor: u32,
+    entry_count: u32,
+    flushed_entry_count: u32,
+    physical_record_count: u32,
+    flushed_physical_record_count: u32,
+    max_seqno: u64,
+    footerless: bool,
+    footerless_single: Option<FooterlessSinglePublish>,
+    reinsert_overrides: Vec<ReinsertOverride>,
+}
+
+impl ActiveCursor {
+    fn reset(&mut self) {
+        self.region_id = 0;
+        self.region_generation = 0;
+        self.data_end = 0;
+        self.flushed_data_cursor = 0;
+        self.entry_count = 0;
+        self.flushed_entry_count = 0;
+        self.physical_record_count = 0;
+        self.flushed_physical_record_count = 0;
+        self.max_seqno = 0;
+        self.footerless = false;
+        self.footerless_single = None;
+        self.reinsert_overrides = Vec::new();
     }
 
     fn is_empty(&self) -> bool {
-        self.records.is_empty()
+        self.data_end == 0 && self.entry_count == 0 && !self.footerless
     }
 
-    fn used(&self) -> Option<usize> {
-        usize::try_from(self.end_offset.checked_sub(self.start_offset)?).ok()
+    fn unflushed_entries(&self) -> u32 {
+        if self.footerless {
+            u32::from(self.flushed_entry_count == 0)
+        } else {
+            self.entry_count.saturating_sub(self.flushed_entry_count)
+        }
     }
 
-    fn reset(&mut self, buffer: BufferLease) {
-        self.records.clear();
-        self.buffer = Some(buffer);
-        self.region_id = 0;
-        self.start_offset = 0;
-        self.end_offset = 0;
-        self.max_seqno = 0;
+    fn unflushed_bytes(&self) -> usize {
+        self.data_end.saturating_sub(self.flushed_data_cursor) as usize
+    }
+
+    fn has_unsealed_data_for_warm_close(&self) -> bool {
+        self.physical_record_count > 0 || self.unflushed_entries() > 0
+    }
+
+    fn can_fit_record(&self, region_size: u64, record_bytes: u32) -> RecordFit {
+        if self.footerless {
+            return RecordFit::Full;
+        }
+        let next_entries = match self.entry_count.checked_add(1) {
+            Some(next) => next,
+            None => return RecordFit::Full,
+        };
+        let next_footer =
+            u64::from(next_entries) * FOOTER_ENTRY_SIZE as u64 + FOOTER_TRAILER_SIZE as u64;
+        let next_data = u64::from(self.data_end) + u64::from(record_bytes);
+        if next_data
+            .checked_add(next_footer)
+            .is_some_and(|total| total <= region_size)
+        {
+            return RecordFit::Normal;
+        }
+        if self.data_end == 0 && self.entry_count == 0 && u64::from(record_bytes) <= region_size {
+            return RecordFit::FooterlessSingle;
+        }
+        RecordFit::Full
+    }
+
+    fn can_fit_tombstone(&self, region_size: u64) -> bool {
+        if self.footerless {
+            return false;
+        }
+        let Some(next_entries) = self.entry_count.checked_add(1) else {
+            return false;
+        };
+        let next_footer =
+            u64::from(next_entries) * FOOTER_ENTRY_SIZE as u64 + FOOTER_TRAILER_SIZE as u64;
+        u64::from(self.data_end)
+            .checked_add(next_footer)
+            .is_some_and(|total| total <= region_size)
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RecordFit {
+    Normal,
+    FooterlessSingle,
+    Full,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InFlightMode {
+    Partial {
+        snapshot_data_end: u32,
+        snapshot_entry_count: u32,
+        snapshot_physical_record_count: u32,
+        used_tail_buffer: bool,
+    },
+    FullSeal,
+    WarmCloseSeal,
+}
+
+struct InFlightFlush {
+    span: RegionWriteSpan,
+    mode: InFlightMode,
+}
+
+struct ShardLookupSlots {
+    active: Option<Arc<MemTableBuffer>>,
+    flushing: Option<Arc<MemTableBuffer>>,
+}
+
 struct ShardState {
-    fill: FillChunk,
-    spare_buffer: Option<BufferLease>,
-    spare_records: Option<Vec<StagedRecord>>,
-    encoding: Option<RegionAppendReservation>,
-    submitted: Option<RegionWriteSpan>,
+    active: Option<Arc<MemTableBuffer>>,
+    cursor: ActiveCursor,
+    spare: Option<Arc<MemTableBuffer>>,
+    tail_page_buffer: Option<BufferLease>,
+    in_flight: Option<InFlightFlush>,
     failed: bool,
     closed: bool,
 }
 
 struct ShardStaging {
+    lookup_slots: Mutex<ShardLookupSlots>,
     state: Mutex<ShardState>,
 }
 
-/// Restores a fill lease if an encoder returns an error or unwinds. The
-/// encoder itself runs without the staging mutex held.
-struct EncodingBuffer<'a> {
-    shard: &'a ShardStaging,
-    receipt: RegionAppendReservation,
-    buffer: Option<BufferLease>,
-}
-
-impl Drop for EncodingBuffer<'_> {
-    fn drop(&mut self) {
-        let Some(buffer) = self.buffer.take() else {
-            return;
-        };
-        let mut state = lock_unpoisoned(&self.shard.state);
-        if state.encoding == Some(self.receipt) && state.fill.buffer.is_none() {
-            state.fill.buffer = Some(buffer);
-            state.encoding = None;
-        } else {
-            state.failed = true;
-        }
-    }
-}
-
-/// Shard-local, fixed-memory append staging.
-///
-/// Each shard owns exactly two eagerly allocated aligned leases. One is the
-/// current fill buffer; after sealing, the other immediately becomes the next
-/// fill while the former is owned by the I/O engine. There is no resident-read
-/// copy and no staging-owned span sequence: the Region manager receipt is the
-/// sole identity accepted by sealing and completion.
+/// Shard-local, fixed-memory two-ended MemTable staging.
 pub struct AppendStaging {
     shards: Vec<ShardStaging>,
     chunk_bytes: usize,
     region_size: u64,
-    // Release the aggregate charge after the shard buffers and records.
     #[expect(
         dead_code,
         reason = "retains the aggregate shard reservation until staging drops"
@@ -265,13 +511,11 @@ pub struct AppendStaging {
 
 impl AppendStaging {
     pub fn reservation_bytes(shard_count: usize, chunk_bytes: usize) -> Option<usize> {
-        let buffers_per_shard = chunk_bytes.checked_mul(2)?;
-        let records_per_shard = MAX_STAGING_RECORDS
-            .checked_mul(size_of::<StagedRecord>())?
+        let memtables_per_shard = chunk_bytes
+            .checked_add(MEMTABLE_BUCKETS_BYTES)?
             .checked_mul(2)?;
-        buffers_per_shard
-            .checked_add(records_per_shard)?
-            .checked_mul(shard_count)
+        let per_shard = memtables_per_shard.checked_add(BUFFER_ALIGNMENT)?;
+        per_shard.checked_mul(shard_count)
     }
 
     pub fn try_new(
@@ -295,20 +539,14 @@ impl AppendStaging {
         let region_bytes = usize::try_from(region_size).map_err(|_| {
             ManagedMemoryError::Invalid("Region staging Region size does not fit usize")
         })?;
-        if chunk_bytes == 0
-            || chunk_bytes > region_bytes
-            || !chunk_bytes.is_multiple_of(BUFFER_ALIGNMENT)
-            || !chunk_bytes.is_multiple_of(RECORD_ALIGNMENT as usize)
-        {
+        if chunk_bytes != region_bytes {
             return Err(ManagedMemoryError::Invalid(
-                "Region staging chunk must be a bounded aligned size",
+                "Region staging chunk must equal Region size",
             ));
         }
 
         let reserved = Self::reservation_bytes(shard_count, chunk_bytes)
             .ok_or(ManagedMemoryError::Allocation)?;
-        // Keep the aggregate reservation alive so eager buffers and record
-        // vectors participate in the hard memory limit.
         let reservation = managed_memory.reserve(reserved)?;
 
         let mut shards = Vec::new();
@@ -316,17 +554,20 @@ impl AppendStaging {
             .try_reserve_exact(shard_count)
             .map_err(|_| ManagedMemoryError::Allocation)?;
         for _ in 0..shard_count {
-            let fill_buffer = BufferLease::try_fixed(chunk_bytes)?;
-            let spare_buffer = BufferLease::try_fixed(chunk_bytes)?;
-            let fill_records = try_staged_records()?;
-            let spare_records = try_staged_records()?;
+            let active = Arc::new(MemTableBuffer::try_new(chunk_bytes)?);
+            let spare = Arc::new(MemTableBuffer::try_new(chunk_bytes)?);
+            let tail_page_buffer = BufferLease::try_fixed(BUFFER_ALIGNMENT)?;
             shards.push(ShardStaging {
+                lookup_slots: Mutex::new(ShardLookupSlots {
+                    active: Some(Arc::clone(&active)),
+                    flushing: None,
+                }),
                 state: Mutex::new(ShardState {
-                    fill: FillChunk::new(fill_buffer, fill_records),
-                    spare_buffer: Some(spare_buffer),
-                    spare_records: Some(spare_records),
-                    encoding: None,
-                    submitted: None,
+                    active: Some(active),
+                    cursor: ActiveCursor::default(),
+                    spare: Some(spare),
+                    tail_page_buffer: Some(tail_page_buffer),
+                    in_flight: None,
                     failed: false,
                     closed: false,
                 }),
@@ -345,21 +586,116 @@ impl AppendStaging {
         self.chunk_bytes
     }
 
-    /// Checks the fixed fill capacity before the manager allocates a receipt.
+    /// Restores a partially-filled Active Region's tail bytes and footer entries
+    /// after warm recovery so new writes append contiguously without losing
+    /// prior footer entries.
+    pub fn restore_active(&self, restored: RestoredActiveMemTable) -> Result<(), StagingError> {
+        let shard = self
+            .shards
+            .get(restored.shard_id)
+            .ok_or(StagingError::InvalidShard)?;
+        let mut state = lock_unpoisoned(&shard.state);
+        ensure_open(&state)?;
+        if !state.cursor.is_empty() || state.in_flight.is_some() {
+            return Err(StagingError::Invariant(
+                "cannot restore onto a non-empty staging shard",
+            ));
+        }
+        let entries_len = restored.entries_bytes.len();
+        if entries_len != restored.entry_count as usize * FOOTER_ENTRY_SIZE {
+            return Err(StagingError::Invariant(
+                "restored footer entry byte length mismatch",
+            ));
+        }
+        let footer_start = self
+            .chunk_bytes
+            .checked_sub(FOOTER_TRAILER_SIZE)
+            .and_then(|end| end.checked_sub(entries_len))
+            .ok_or(StagingError::Invariant("restored footer exceeds Region"))?;
+        if (restored.data_end as usize) > footer_start {
+            return Err(StagingError::Invariant(
+                "restored Active Region data overlaps footer",
+            ));
+        }
+        let tail_start = restored.tail_offset as usize;
+        let tail_end = tail_start
+            .checked_add(restored.tail_bytes.len())
+            .ok_or(StagingError::Invariant("restored tail range overflow"))?;
+        if tail_end > restored.data_end as usize {
+            return Err(StagingError::Invariant(
+                "restored tail bytes exceed data_end",
+            ));
+        }
+        let active = state
+            .active
+            .as_ref()
+            .ok_or(StagingError::Invariant("staging lost active buffer"))?;
+        // SAFETY: startup restore runs before any worker or reader starts.
+        unsafe {
+            if !restored.tail_bytes.is_empty() {
+                active.data.write_bytes_at(tail_start, &restored.tail_bytes);
+            }
+            if !restored.entries_bytes.is_empty() {
+                active
+                    .data
+                    .write_bytes_at(footer_start, &restored.entries_bytes);
+            }
+        }
+        active.advance_flushed_entry_count(restored.entry_count);
+        state.cursor.region_id = restored.region_id;
+        state.cursor.region_generation = restored.region_generation;
+        state.cursor.data_end = restored.data_end;
+        state.cursor.flushed_data_cursor = restored.data_end;
+        state.cursor.entry_count = restored.entry_count;
+        state.cursor.flushed_entry_count = restored.entry_count;
+        state.cursor.physical_record_count = restored.physical_record_count;
+        state.cursor.flushed_physical_record_count = restored.physical_record_count;
+        state.cursor.max_seqno = restored.region_generation;
+        Ok(())
+    }
+
+    /// Lock-free volatile lookup for one key routed to `shard_id`.
     ///
-    /// The caller holds the shard mutation gate through this check, manager
-    /// reservation, and [`Self::encode_reserved`], so a successful preflight
-    /// cannot turn into ordinary staging saturation before encoding begins.
+    /// Probes `active` first, then `flushing`. Never blocks on I/O or shard
+    /// write locks.
+    pub fn lookup_volatile<R>(
+        &self,
+        shard_id: usize,
+        hash: u64,
+        key: &[u8],
+        mut on_hit: impl FnMut(&[u8], u64) -> R,
+    ) -> VolatileLookup<R> {
+        let Some(shard) = self.shards.get(shard_id) else {
+            return VolatileLookup::Miss;
+        };
+        let (active, flushing) = {
+            let slots = lock_unpoisoned(&shard.lookup_slots);
+            (slots.active.clone(), slots.flushing.clone())
+        };
+        if let Some(active) = active {
+            match active.probe_volatile(hash, key, &mut on_hit) {
+                VolatileLookup::Miss => {}
+                found => return found,
+            }
+        }
+        if let Some(flushing) = flushing {
+            return flushing.probe_volatile(hash, key, on_hit);
+        }
+        VolatileLookup::Miss
+    }
+
+    /// Checks whether the active MemTable can admit `record_bytes` under the
+    /// two-ended layout (or as a single-record footerless full Region).
     pub fn preflight_append(
         &self,
         shard_id: usize,
         record_bytes: u32,
     ) -> Result<StageAppend, StagingError> {
-        let record_bytes = usize::try_from(record_bytes)
+        let record_bytes_usize = usize::try_from(record_bytes)
             .map_err(|_| StagingError::Invariant("staging record length does not fit usize"))?;
-        if record_bytes == 0
-            || record_bytes > self.chunk_bytes
-            || record_bytes % RECORD_ALIGNMENT as usize != 0
+        if record_bytes_usize == 0
+            || record_bytes_usize > self.chunk_bytes
+            || record_bytes_usize % RECORD_ALIGNMENT as usize != 0
         {
             return Err(StagingError::Invariant(
                 "staging preflight record length is invalid",
@@ -371,30 +707,25 @@ impl AppendStaging {
             .ok_or(StagingError::InvalidShard)?;
         let state = lock_unpoisoned(&shard.state);
         ensure_open(&state)?;
-        if state.encoding.is_some() {
+        if state.active.is_none() {
             return Err(StagingError::WouldBlock);
         }
-        let used = state
-            .fill
-            .used()
-            .ok_or(StagingError::Invariant("staging fill length overflow"))?;
-        if state.fill.records.len() == MAX_STAGING_RECORDS
-            || used
-                .checked_add(record_bytes)
-                .is_none_or(|end| end > self.chunk_bytes)
-        {
-            return Ok(StageAppend::NeedsSeal);
+        match state.cursor.can_fit_record(self.region_size, record_bytes) {
+            RecordFit::Normal => Ok(StageAppend::Appended {
+                previous_bytes: state.cursor.unflushed_bytes(),
+                current_bytes: state.cursor.unflushed_bytes() + record_bytes_usize,
+                footerless_full: false,
+            }),
+            RecordFit::FooterlessSingle => Ok(StageAppend::Appended {
+                previous_bytes: 0,
+                current_bytes: record_bytes_usize,
+                footerless_full: true,
+            }),
+            RecordFit::Full => Ok(StageAppend::NeedsSeal),
         }
-        Ok(StageAppend::Appended {
-            previous_bytes: used,
-            current_bytes: used + record_bytes,
-        })
     }
 
-    /// Returns the currently sealable fill prefix without waiting for an
-    /// encoder or an earlier submitted span. `Ok(None)` is the only empty-shard
-    /// result, so a shard worker never has to probe the manager by attempting
-    /// to seal an absent span.
+    /// Returns the currently flushable/sealable fill snapshot without waiting.
     pub fn shard_fill_snapshot(
         &self,
         shard_id: usize,
@@ -405,34 +736,32 @@ impl AppendStaging {
             .ok_or(StagingError::InvalidShard)?;
         let state = lock_unpoisoned(&shard.state);
         ensure_open(&state)?;
-        if state.encoding.is_some() || state.submitted.is_some() {
+        if state.in_flight.is_some() {
             return Err(StagingError::WouldBlock);
         }
-        if state.fill.is_empty() {
+        let unflushed_entries = state.cursor.unflushed_entries() as usize;
+        if unflushed_entries == 0 && !state.cursor.has_unsealed_data_for_warm_close() {
             return Ok(None);
         }
-        let bytes = state
-            .fill
-            .used()
-            .filter(|bytes| *bytes != 0 && *bytes <= self.chunk_bytes)
-            .ok_or(StagingError::Invariant(
-                "staging fill snapshot has an invalid length",
-            ))?;
         Ok(Some(ShardFillSnapshot {
-            bytes,
-            records: state.fill.records.len(),
+            bytes: state.cursor.unflushed_bytes(),
+            records: unflushed_entries,
+            has_unsealed_footer: state.cursor.physical_record_count > 0,
+            footerless_full: state.cursor.footerless,
         }))
     }
 
-    /// Encodes one exact manager reservation directly into the fill lease.
+    /// Encodes one reserved record directly into the active MemTable via raw
+    /// pointer writes and publishes its [`FooterEntry`] to the atomic bucket
+    /// head with Release ordering.
     ///
-    /// The shard lock is released before `encode` runs. Until it returns, the
-    /// exact receipt fences another producer or seal attempt on this shard. An
-    /// encode error restores the lease without advancing staging state.
+    /// Caller must hold `append_gates[shard_id]`.
     pub fn encode_reserved<E>(
         &self,
         receipt: RegionAppendReservation,
-        encode: impl FnOnce(&mut [u8]) -> Result<StagedRecord, E>,
+        hash: u64,
+        previous_location: Option<PackedLocation>,
+        encode: impl FnOnce(&mut [u8]) -> Result<IndexEntry, E>,
     ) -> Result<StageAppend, StagingEncodeError<E>> {
         self.validate_reservation(receipt)?;
         let shard = self
@@ -440,335 +769,777 @@ impl AppendStaging {
             .get(receipt.shard_id)
             .ok_or(StagingError::InvalidShard)?;
 
-        let (start, end, buffer) = {
-            let mut state = lock_unpoisoned(&shard.state);
-            ensure_open(&state)?;
-            if state.encoding.is_some() {
-                return Err(StagingError::WouldBlock.into());
-            }
-            let fill = &state.fill;
-            let used = fill
-                .used()
-                .ok_or(StagingError::Invariant("staging fill length overflow"))?;
-            let record_bytes = receipt.record_bytes as usize;
-            if record_bytes > self.chunk_bytes {
-                return Err(StagingError::Invariant("staging record exceeds one chunk").into());
-            }
-            if fill.records.len() == MAX_STAGING_RECORDS
-                || used
-                    .checked_add(record_bytes)
-                    .is_none_or(|end| end > self.chunk_bytes)
-            {
-                return Ok(StageAppend::NeedsSeal);
-            }
-            if !fill.is_empty()
-                && (fill.region_id != receipt.region_id
-                    || fill.end_offset != u64::from(receipt.offset)
-                    || receipt.seqno <= fill.max_seqno)
-            {
-                return Err(StagingError::StaleReceipt.into());
-            }
-            let end = used
-                .checked_add(record_bytes)
-                .ok_or(StagingError::Invariant("staging fill cursor overflow"))?;
-            let buffer = state
-                .fill
-                .buffer
-                .take()
-                .ok_or(StagingError::Invariant("staging fill lost its buffer"))?;
-            state.encoding = Some(receipt);
-            (used, end, buffer)
-        };
-
-        let mut encoding = EncodingBuffer {
-            shard,
-            receipt,
-            buffer: Some(buffer),
-        };
-        let encoded = encoding
-            .buffer
-            .as_mut()
-            .expect("encoding guard owns its buffer")
-            .prepared_mut(end)
-            .ok_or(StagingError::Invariant("staging fill buffer is undersized"))?;
-        let record = encode(&mut encoded[start..end]).map_err(StagingEncodeError::Encode)?;
-        validate_record(receipt, record)?;
-
         let mut state = lock_unpoisoned(&shard.state);
-        if state.encoding != Some(receipt) || state.fill.buffer.is_some() {
-            state.failed = true;
+        ensure_open(&state)?;
+        let fit = state
+            .cursor
+            .can_fit_record(self.region_size, receipt.record_bytes);
+        if fit == RecordFit::Full {
+            return Ok(StageAppend::NeedsSeal);
+        }
+        if !state.cursor.is_empty()
+            && (state.cursor.region_id != receipt.region_id
+                || state.cursor.region_generation != receipt.region_created_seqno
+                || state.cursor.data_end != receipt.offset
+                || receipt.seqno <= state.cursor.max_seqno)
+        {
             return Err(StagingError::StaleReceipt.into());
         }
-        ensure_open(&state)?;
-        let buffer = encoding
-            .buffer
-            .take()
-            .ok_or(StagingError::Invariant("staging encoding lost its buffer"))?;
-        if state.fill.is_empty() {
-            state.fill.region_id = receipt.region_id;
-            state.fill.start_offset = u64::from(receipt.offset);
+        if state.cursor.is_empty() && receipt.offset != 0 {
+            return Err(StagingError::StaleReceipt.into());
         }
-        state.fill.end_offset = reservation_end(receipt)
-            .ok_or(StagingError::Invariant("staging reservation end overflow"))?;
-        state.fill.max_seqno = state.fill.max_seqno.max(receipt.seqno);
-        state.fill.records.push(record);
-        state.fill.buffer = Some(buffer);
-        state.encoding = None;
-        Ok(StageAppend::Appended {
-            previous_bytes: start,
-            current_bytes: end,
-        })
-    }
+        if previous_location.is_some()
+            && fit == RecordFit::Normal
+            && state.cursor.reinsert_overrides.try_reserve(1).is_err()
+        {
+            return Ok(StageAppend::NeedsSeal);
+        }
 
-    /// Applies one exact manager-issued tail-padding receipt in place.
-    ///
-    /// Only the last record's staged index location grows; added bytes are
-    /// zeroed and the logical header remains unchanged.
-    /// Any mismatch is terminal because the manager has already advanced its
-    /// exclusive reservation cursor.
-    pub fn apply_write_padding(&self, receipt: RegionPaddingReceipt) -> Result<(), StagingError> {
-        let shard = self
-            .shards
-            .get(receipt.shard_id)
-            .ok_or(StagingError::InvalidShard)?;
-        let mut state = lock_unpoisoned(&shard.state);
-        ensure_open(&state)?;
-        let result = (|| {
-            if state.encoding.is_some() || state.submitted.is_some() {
-                return Err(StagingError::WouldBlock);
-            }
-            let fill = &mut state.fill;
-            let padding = receipt
-                .padding_bytes()
-                .filter(|padding| {
-                    *padding != 0
-                        && (*padding as usize) < DIRECT_IO_ALIGNMENT
-                        && *padding % RECORD_ALIGNMENT == 0
+        let ShardState { active, cursor, .. } = &mut *state;
+        let active = active
+            .as_ref()
+            .ok_or(StagingError::Invariant("staging active lost its buffer"))?;
+        let offset = receipt.offset as usize;
+        let len = receipt.record_bytes as usize;
+        let previous_unflushed = cursor.unflushed_bytes();
+
+        // SAFETY: caller holds `append_gates[shard_id]` (sole writer), and
+        // `offset..offset + len` lies strictly above `data_end` and below
+        // `footer_start`, so no concurrent reader or DMA can observe it yet.
+        let dst =
+            unsafe { std::slice::from_raw_parts_mut(active.data.as_mut_ptr().add(offset), len) };
+        let entry = encode(dst).map_err(StagingEncodeError::Encode)?;
+        let loc = entry.location;
+        if loc.region_id() != receipt.region_id
+            || loc.offset() != receipt.offset
+            || loc.record_len() != receipt.record_bytes
+        {
+            return Err(StagingError::StaleReceipt.into());
+        }
+
+        if cursor.is_empty() {
+            cursor.region_id = receipt.region_id;
+            cursor.region_generation = receipt.region_created_seqno;
+        }
+        cursor.data_end = receipt
+            .offset
+            .checked_add(receipt.record_bytes)
+            .ok_or(StagingError::Invariant("staging data_end overflow"))?;
+        cursor.max_seqno = cursor.max_seqno.max(receipt.seqno);
+        cursor.physical_record_count = cursor
+            .physical_record_count
+            .checked_add(1)
+            .ok_or(StagingError::Invariant("staging physical record overflow"))?;
+
+        match fit {
+            RecordFit::Normal => {
+                let entry_idx = cursor.entry_count;
+                let bucket = memtable_bucket(hash);
+                let prev_idx = active.buckets[bucket].load(Ordering::Relaxed);
+                let footer_entry =
+                    FooterEntry::new_live(hash, receipt.offset, loc.index_size_class(), prev_idx)
+                        .ok_or(StagingError::Invariant("invalid footer entry metadata"))?;
+                let entry_offset = footer_entry_offset(self.chunk_bytes, entry_idx)
+                    .ok_or(StagingError::Invariant("footer entry offset underflow"))?;
+                let encoded = footer_entry.encode();
+                // SAFETY: `entry_offset..entry_offset + 16` is unexposed until
+                // `buckets[bucket].store(entry_idx, Release)`.
+                unsafe {
+                    active.data.write_bytes_at(entry_offset, &encoded);
+                }
+                if let Some(previous_location) = previous_location {
+                    cursor.reinsert_overrides.push(ReinsertOverride {
+                        entry_idx,
+                        previous_location,
+                    });
+                }
+                cursor.entry_count = entry_idx + 1;
+                active.buckets[bucket].store(entry_idx, Ordering::Release);
+                Ok(StageAppend::Appended {
+                    previous_bytes: previous_unflushed,
+                    current_bytes: cursor.unflushed_bytes(),
+                    footerless_full: false,
                 })
-                .ok_or(StagingError::StaleReceipt)?;
-            if receipt.span_start_offset >= receipt.unpadded_end_offset
-                || !receipt
-                    .span_start_offset
-                    .is_multiple_of(DIRECT_IO_ALIGNMENT as u64)
-                || !receipt
-                    .unpadded_end_offset
-                    .is_multiple_of(u64::from(RECORD_ALIGNMENT))
-                || !receipt
-                    .padded_end_offset
-                    .is_multiple_of(DIRECT_IO_ALIGNMENT as u64)
-                || receipt.padded_end_offset > self.region_size
-                || fill.is_empty()
-                || fill.region_id != receipt.region_id
-                || fill.start_offset != receipt.span_start_offset
-                || fill.end_offset != receipt.unpadded_end_offset
-                || fill.records.len() as u64 != receipt.record_count
-                || fill.max_seqno != receipt.max_seqno
-            {
-                return Err(StagingError::StaleReceipt);
             }
-
-            let used = fill
-                .used()
-                .ok_or(StagingError::Invariant("staging fill length overflow"))?;
-            let padded_used = used
-                .checked_add(padding as usize)
-                .filter(|padded| *padded <= self.chunk_bytes)
-                .ok_or(StagingError::Invariant(
-                    "staging padding exceeds its fixed chunk",
-                ))?;
-
-            let last = *fill.records.last().ok_or(StagingError::StaleReceipt)?;
-            let last_entry = last.entry();
-            let location = last_entry.location;
-            let old_record_len = location.record_len();
-            let new_record_len = old_record_len
-                .checked_add(padding)
-                .filter(|length| *length <= MAX_RECORD_LEN)
-                .ok_or(StagingError::Invariant(
-                    "padded record exceeds the record-format limit",
-                ))?;
-            let record_end = u64::from(location.offset())
-                .checked_add(u64::from(old_record_len))
-                .ok_or(StagingError::StaleReceipt)?;
-            if location.region_id() != receipt.region_id
-                || last.seqno() != receipt.max_seqno
-                || record_end != receipt.unpadded_end_offset
-            {
-                return Err(StagingError::StaleReceipt);
+            RecordFit::FooterlessSingle => {
+                cursor.footerless = true;
+                cursor.footerless_single = Some(FooterlessSinglePublish {
+                    key_hash: hash,
+                    location: loc,
+                    previous_location,
+                });
+                active.single_record_deleted.store(false, Ordering::Relaxed);
+                active.single_record_hash.store(hash, Ordering::Release);
+                active
+                    .single_record_len
+                    .store(receipt.record_bytes, Ordering::Release);
+                Ok(StageAppend::Appended {
+                    previous_bytes: previous_unflushed,
+                    current_bytes: cursor.unflushed_bytes(),
+                    footerless_full: true,
+                })
             }
-            let buffer = fill
-                .buffer
-                .as_mut()
-                .ok_or(StagingError::Invariant("staging fill lost its buffer"))?;
-            let bytes = buffer
-                .prepared_mut(padded_used)
-                .ok_or(StagingError::Invariant("staging buffer is undersized"))?;
-            let padded_location =
-                PackedLocation::new(receipt.region_id, location.offset(), new_record_len)
-                    .map_err(|_| StagingError::Invariant("padded location is invalid"))?;
-
-            bytes[used..padded_used].fill(0);
-            let record_start = used
-                .checked_sub(old_record_len as usize)
-                .ok_or(StagingError::Invariant("staging record start underflow"))?;
-            let header_end = record_start
-                .checked_add(RECORD_HEADER_SIZE)
-                .ok_or(StagingError::Invariant("staging header range overflow"))?;
-            let mut header = RecordHeader::decode(
-                bytes
-                    .get(record_start..header_end)
-                    .ok_or(StagingError::Invariant("staging header is out of bounds"))?,
-            )
-            .ok_or(StagingError::Invariant(
-                "staging final record header is invalid",
-            ))?;
-            header.record_len = new_record_len;
-            bytes[record_start..header_end].copy_from_slice(&header.encode());
-            fill.records
-                .last_mut()
-                .expect("validated non-empty staging records")
-                .set_location(padded_location);
-            fill.end_offset = receipt.padded_end_offset;
-            Ok(())
-        })();
-        if result.is_err() {
-            state.failed = true;
+            RecordFit::Full => unreachable!("checked above"),
         }
-        result
     }
 
-    /// Moves the current fill lease into one exact manager-owned span without
-    /// copying its bytes. The second fixed lease immediately becomes fill.
-    pub fn take_sealed(&self, span: RegionWriteSpan) -> Result<Option<StagedWrite>, StagingError> {
+    /// Appends a 16-byte `TOMBSTONE` [`FooterEntry`] to `active` if `active`
+    /// has unsealed entries or `flushing` is in flight, maintaining delete
+    /// linearizability for volatile readers and deferred `RegionIndex` flush.
+    ///
+    /// Caller must hold `append_gates[shard_id]`.
+    pub fn append_tombstone(
+        &self,
+        shard_id: usize,
+        hash: u64,
+        region_id: u32,
+        region_generation: u64,
+        seqno: u64,
+    ) -> Result<TombstoneAppend, StagingError> {
         let shard = self
             .shards
-            .get(span.shard_id)
+            .get(shard_id)
+            .ok_or(StagingError::InvalidShard)?;
+        let flushing_active = lock_unpoisoned(&shard.lookup_slots).flushing.is_some();
+        let mut state = lock_unpoisoned(&shard.state);
+        ensure_open(&state)?;
+        let ShardState { active, cursor, .. } = &mut *state;
+        let has_unflushed = cursor.unflushed_entries() > 0;
+        if !has_unflushed && !flushing_active {
+            return Ok(TombstoneAppend::NotNeeded);
+        }
+        let Some(active) = active.as_ref() else {
+            return Err(StagingError::WouldBlock);
+        };
+        if cursor.footerless {
+            if active.single_record_hash.load(Ordering::Acquire) == hash {
+                active.single_record_deleted.store(true, Ordering::SeqCst);
+                return Ok(TombstoneAppend::Appended);
+            }
+            if !flushing_active {
+                return Ok(TombstoneAppend::NotNeeded);
+            }
+            return Ok(TombstoneAppend::NeedsSeal);
+        }
+        if !cursor.can_fit_tombstone(self.region_size) {
+            return Ok(TombstoneAppend::NeedsSeal);
+        }
+        if cursor.is_empty() {
+            cursor.region_id = region_id;
+            cursor.region_generation = region_generation;
+        }
+        cursor.max_seqno = cursor.max_seqno.max(seqno);
+        let entry_idx = cursor.entry_count;
+        let bucket = memtable_bucket(hash);
+        let prev_idx = active.buckets[bucket].load(Ordering::Relaxed);
+        let tombstone = FooterEntry::new_tombstone(hash, prev_idx);
+        let entry_offset = footer_entry_offset(self.chunk_bytes, entry_idx)
+            .ok_or(StagingError::Invariant("tombstone entry offset underflow"))?;
+        let encoded = tombstone.encode();
+        // SAFETY: `entry_offset..entry_offset + 16` is unexposed until Release.
+        unsafe {
+            active.data.write_bytes_at(entry_offset, &encoded);
+        }
+        cursor.entry_count = entry_idx + 1;
+        active.buckets[bucket].store(entry_idx, Ordering::Release);
+        Ok(TombstoneAppend::Appended)
+    }
+
+    /// Snapshots a partial flush for `drain()` or periodic flush without
+    /// sealing or rotating the Active Region.
+    ///
+    /// Copies any partial `< 4 KiB` tail into the shard's 4 KiB bounce buffer
+    /// so `append_gates[shard_id]` can be released immediately before disk I/O.
+    pub fn take_partial_flush(
+        &self,
+        shard_id: usize,
+        make_span: impl FnOnce(u32, u64, u64, u64, u64) -> Result<RegionWriteSpan, StagingError>,
+    ) -> Result<Option<StagedFlush>, StagingError> {
+        let shard = self
+            .shards
+            .get(shard_id)
             .ok_or(StagingError::InvalidShard)?;
         let mut state = lock_unpoisoned(&shard.state);
         ensure_open(&state)?;
-        if state.encoding.is_some() || state.submitted.is_some() {
+        if state.in_flight.is_some() {
             return Err(StagingError::WouldBlock);
         }
-        if state.fill.is_empty() {
+        if state.cursor.unflushed_entries() == 0 {
             return Ok(None);
         }
-        if !span_matches_records(span, &state.fill.records)
-            || state.fill.region_id != span.region_id
-            || state.fill.start_offset != span.start_offset
-            || state.fill.end_offset != span.end_offset
-            || state.fill.max_seqno != span.max_seqno
-        {
-            state.failed = true;
-            return Err(StagingError::StaleReceipt);
+        let active = Arc::clone(
+            state
+                .active
+                .as_ref()
+                .ok_or(StagingError::Invariant("staging active lost its buffer"))?,
+        );
+        let region_id = state.cursor.region_id;
+        let start_logical = u64::from(state.cursor.flushed_data_cursor);
+        let end_logical = u64::from(state.cursor.data_end);
+        let publish_start = state.cursor.flushed_entry_count;
+        let publish_end = if state.cursor.footerless {
+            1
+        } else {
+            state.cursor.entry_count
+        };
+        let delta_live = u64::from(
+            state
+                .cursor
+                .physical_record_count
+                .saturating_sub(state.cursor.flushed_physical_record_count),
+        );
+        let max_seqno = state.cursor.max_seqno;
+        let span = make_span(region_id, start_logical, end_logical, delta_live, max_seqno)?;
+
+        let write_start = align_down_4k(start_logical as usize);
+        let full_pages_end = align_down_4k(end_logical as usize);
+        let full_pages = if full_pages_end > write_start {
+            // SAFETY: bytes `[write_start..full_pages_end]` are below
+            // `data_end` and are never modified again by future appends.
+            let buffer = unsafe {
+                IoBuffer::for_shared_write(
+                    Arc::clone(&active.data),
+                    write_start,
+                    full_pages_end - write_start,
+                )
+            }
+            .map_err(|_| StagingError::Invariant("shared partial write buffer invalid"))?;
+            Some(IoWriteSegment {
+                start_offset: write_start as u64,
+                end_offset: full_pages_end as u64,
+                buffer,
+            })
+        } else {
+            None
+        };
+
+        let tail_len = (end_logical as usize) - full_pages_end;
+        let (tail_page, used_tail_buffer) = if tail_len > 0 {
+            let mut lease = state
+                .tail_page_buffer
+                .take()
+                .ok_or(StagingError::Invariant("staging lost tail bounce buffer"))?;
+            let dst = lease
+                .prepared_mut(BUFFER_ALIGNMENT)
+                .ok_or(StagingError::Invariant("tail bounce buffer undersized"))?;
+            // SAFETY: `full_pages_end..end_logical` is already written and we
+            // hold `append_gates[shard_id]`, so no writer is mutating it.
+            let src = unsafe { active.data.slice_unchecked(full_pages_end, tail_len) };
+            dst[..tail_len].copy_from_slice(src);
+            dst[tail_len..].fill(0);
+            let buffer = IoBuffer::for_write(lease, BUFFER_ALIGNMENT)
+                .map_err(|_| StagingError::Invariant("tail bounce IoBuffer invalid"))?;
+            (
+                Some(IoWriteSegment {
+                    start_offset: full_pages_end as u64,
+                    end_offset: (full_pages_end + BUFFER_ALIGNMENT) as u64,
+                    buffer,
+                }),
+                true,
+            )
+        } else {
+            (None, false)
+        };
+
+        let reinsert_overrides = mem::take(&mut state.cursor.reinsert_overrides);
+        let footerless_single = state.cursor.footerless_single;
+        let snapshot_data_end = state.cursor.data_end;
+        let snapshot_entry_count = publish_end;
+        let snapshot_physical_record_count = state.cursor.physical_record_count;
+
+        state.in_flight = Some(InFlightFlush {
+            span,
+            mode: InFlightMode::Partial {
+                snapshot_data_end,
+                snapshot_entry_count,
+                snapshot_physical_record_count,
+                used_tail_buffer,
+            },
+        });
+        Ok(Some(StagedFlush {
+            span,
+            buffer: active,
+            kind: FlushKind::Partial {
+                full_pages,
+                tail_page,
+            },
+            footer_base_offset: self.chunk_bytes,
+            publish_start_entry: publish_start,
+            publish_end_entry: publish_end,
+            reinsert_overrides,
+            footerless_single,
+        }))
+    }
+
+    /// Seals the active MemTable's footer in place at the end of the `region_size`
+    /// buffer, moves `active -> flushing`, and swaps in `spare -> active` so
+    /// foreground writes can resume immediately into a rotated Region.
+    pub fn take_full_seal(
+        &self,
+        shard_id: usize,
+        make_span: impl FnOnce(u32, u64, u64, u64, u64, u32) -> Result<RegionWriteSpan, StagingError>,
+    ) -> Result<Option<StagedFlush>, StagingError> {
+        let shard = self
+            .shards
+            .get(shard_id)
+            .ok_or(StagingError::InvalidShard)?;
+        let mut state = lock_unpoisoned(&shard.state);
+        ensure_open(&state)?;
+        if state.in_flight.is_some() {
+            return Err(StagingError::WouldBlock);
         }
-        let length = usize::try_from(
-            span.end_offset
-                .checked_sub(span.start_offset)
-                .ok_or(StagingError::StaleReceipt)?,
-        )
-        .map_err(|_| StagingError::StaleReceipt)?;
-        if length == 0 || length > self.chunk_bytes || span.end_offset > self.region_size {
-            state.failed = true;
-            return Err(StagingError::StaleReceipt);
+        if state.cursor.is_empty() {
+            return Ok(None);
         }
-        let fill_buffer = state.fill.buffer.take().ok_or_else(|| {
-            state.failed = true;
-            StagingError::Invariant("staging fill lost its buffer")
-        })?;
-        let buffer = match IoBuffer::for_write(fill_buffer, length) {
-            Ok(buffer) => buffer,
-            Err(error) => {
-                state.fill.buffer = Some(error.lease);
-                state.failed = true;
-                return Err(StagingError::Invariant(
-                    "staging could not expose its fill lease",
-                ));
+        let Some(spare) = state.spare.take() else {
+            return Err(StagingError::WouldBlock);
+        };
+        let active = match state.active.take() {
+            Some(active) => active,
+            None => {
+                state.spare = Some(spare);
+                return Err(StagingError::Invariant("staging active lost its buffer"));
             }
         };
-        let replacement_buffer = state.spare_buffer.take().ok_or_else(|| {
-            state.failed = true;
-            StagingError::Invariant("staging lost its second fixed buffer")
-        })?;
-        let replacement_records = state.spare_records.take().ok_or_else(|| {
-            state.failed = true;
-            StagingError::Invariant("staging lost its second record vector")
-        })?;
-        let records = mem::replace(&mut state.fill.records, replacement_records);
-        state.fill.reset(replacement_buffer);
-        state.submitted = Some(span);
-        drop(state);
-        Ok(Some(StagedWrite {
+
+        let region_id = state.cursor.region_id;
+        let region_generation = state.cursor.region_generation;
+        let data_end = state.cursor.data_end;
+        let flushed_data_cursor = state.cursor.flushed_data_cursor;
+        let entry_count = state.cursor.entry_count;
+        let publish_start = state.cursor.flushed_entry_count;
+        let physical_record_count = state.cursor.physical_record_count;
+        let delta_live = u64::from(
+            physical_record_count.saturating_sub(state.cursor.flushed_physical_record_count),
+        );
+        let max_seqno = state.cursor.max_seqno;
+        let footerless = state.cursor.footerless;
+        let footerless_single = state.cursor.footerless_single;
+
+        let (used_offset, footer_len, publish_end) = if footerless {
+            let used = align_up_4k(data_end as usize);
+            // SAFETY: `[data_end..used]` is unexposed (readers stop at `single_record_len`).
+            if used > data_end as usize {
+                unsafe {
+                    active
+                        .data
+                        .zero_range(data_end as usize, used - data_end as usize);
+                }
+            }
+            (used, 0_u32, 1_u32)
+        } else if physical_record_count == 0 {
+            // Tombstones only, no physical data written to this Region.
+            (0_usize, 0_u32, entry_count)
+        } else {
+            let entries_len = entry_count as usize * FOOTER_ENTRY_SIZE;
+            let footer_len = u32::try_from(entries_len + FOOTER_TRAILER_SIZE)
+                .map_err(|_| StagingError::Invariant("footer length overflow"))?;
+            let footer_start = self.chunk_bytes - footer_len as usize;
+            // SAFETY: `[footer_start..region_size - 64]` is immutable (append
+            // gate held) and `[region_size - 64..region_size]` is never read by
+            // volatile readers. Gap `[data_end..footer_start]` is already zeroed
+            // from creation/reset.
+            let entries_slice = unsafe { active.data.slice_unchecked(footer_start, entries_len) };
+            let entries_crc32c = crc32c(&[entries_slice]);
+            let trailer = FooterTrailer {
+                entry_count,
+                region_generation,
+                data_end_offset: data_end,
+                footer_start_offset: footer_start as u32,
+                physical_record_count,
+                entries_crc32c,
+            };
+            let encoded_trailer = trailer.encode().ok_or(StagingError::Invariant(
+                "failed to encode full-seal trailer",
+            ))?;
+            unsafe {
+                active
+                    .data
+                    .write_bytes_at(self.chunk_bytes - FOOTER_TRAILER_SIZE, &encoded_trailer);
+            }
+            (self.chunk_bytes, footer_len, entry_count)
+        };
+
+        let span = match make_span(
+            region_id,
+            u64::from(flushed_data_cursor),
+            used_offset as u64,
+            delta_live,
+            max_seqno,
+            footer_len,
+        ) {
+            Ok(span) => span,
+            Err(error) => {
+                state.active = Some(active);
+                state.spare = Some(spare);
+                return Err(error);
+            }
+        };
+
+        let write_start = align_down_4k(flushed_data_cursor as usize);
+        let segment = if used_offset > write_start {
+            // SAFETY: `active` is moving to `flushing` and will never be
+            // written again until recycled after I/O completion and strong_count == 1.
+            let buffer = unsafe {
+                IoBuffer::for_shared_write(
+                    Arc::clone(&active.data),
+                    write_start,
+                    used_offset - write_start,
+                )
+            }
+            .map_err(|_| StagingError::Invariant("shared full-seal write buffer invalid"))?;
+            Some(IoWriteSegment {
+                start_offset: write_start as u64,
+                end_offset: used_offset as u64,
+                buffer,
+            })
+        } else {
+            None
+        };
+
+        let reinsert_overrides = mem::take(&mut state.cursor.reinsert_overrides);
+        state.cursor.reset();
+        state.active = Some(Arc::clone(&spare));
+        {
+            let mut slots = lock_unpoisoned(&shard.lookup_slots);
+            slots.flushing = Some(Arc::clone(&active));
+            slots.active = Some(spare);
+        }
+        state.in_flight = Some(InFlightFlush {
             span,
-            buffer,
-            records,
+            mode: InFlightMode::FullSeal,
+        });
+        Ok(Some(StagedFlush {
+            span,
+            buffer: active,
+            kind: FlushKind::FullSeal { segment },
+            footer_base_offset: self.chunk_bytes,
+            publish_start_entry: publish_start,
+            publish_end_entry: publish_end,
+            reinsert_overrides,
+            footerless_single,
+        }))
+    }
+
+    /// Detaches the active MemTable during `close_warm()`, waits for all
+    /// in-flight volatile readers to release their `Arc`, compacts its footer
+    /// to `used_offset = align_up_4k(data_end + footer_len)`, and returns one
+    /// final aligned write segment.
+    pub fn take_warm_close_seal(
+        &self,
+        shard_id: usize,
+        make_span: impl FnOnce(u32, u64, u64, u64, u64, u32) -> Result<RegionWriteSpan, StagingError>,
+    ) -> Result<Option<StagedFlush>, StagingError> {
+        let shard = self
+            .shards
+            .get(shard_id)
+            .ok_or(StagingError::InvalidShard)?;
+        let (
+            mut active,
+            region_id,
+            region_generation,
+            data_end,
+            flushed_data_cursor,
+            entry_count,
+            publish_start,
+            physical_record_count,
+            delta_live,
+            max_seqno,
+            footerless,
+            footerless_single,
+            reinsert_overrides,
+        ) = {
+            let mut state = lock_unpoisoned(&shard.state);
+            ensure_open(&state)?;
+            if state.in_flight.is_some() {
+                return Err(StagingError::WouldBlock);
+            }
+            if !state.cursor.has_unsealed_data_for_warm_close() {
+                return Ok(None);
+            }
+            let active = state
+                .active
+                .take()
+                .ok_or(StagingError::Invariant("staging active lost its buffer"))?;
+            {
+                let mut slots = lock_unpoisoned(&shard.lookup_slots);
+                slots.active = None;
+            }
+            let region_id = state.cursor.region_id;
+            let region_generation = state.cursor.region_generation;
+            let data_end = state.cursor.data_end;
+            let flushed_data_cursor = state.cursor.flushed_data_cursor;
+            let entry_count = state.cursor.entry_count;
+            let publish_start = state.cursor.flushed_entry_count;
+            let physical_record_count = state.cursor.physical_record_count;
+            let delta_live = u64::from(
+                physical_record_count.saturating_sub(state.cursor.flushed_physical_record_count),
+            );
+            let max_seqno = state.cursor.max_seqno;
+            let footerless = state.cursor.footerless;
+            let footerless_single = state.cursor.footerless_single;
+            let reinsert_overrides = mem::take(&mut state.cursor.reinsert_overrides);
+            state.cursor.reset();
+            (
+                active,
+                region_id,
+                region_generation,
+                data_end,
+                flushed_data_cursor,
+                entry_count,
+                publish_start,
+                physical_record_count,
+                delta_live,
+                max_seqno,
+                footerless,
+                footerless_single,
+                reinsert_overrides,
+            )
+        };
+
+        // Wait for any concurrent volatile `get()` that cloned `active` before
+        // `close_warm()` detached it. Readers hold `Arc` for < 1 us.
+        wait_for_exclusive_buffer(&mut active);
+
+        let (used_offset, footer_len, publish_end) = if physical_record_count == 0 {
+            (0_usize, 0_u32, entry_count)
+        } else if footerless {
+            let used = align_up_4k(data_end as usize);
+            if used > data_end as usize {
+                // SAFETY: exclusive ownership established above.
+                unsafe {
+                    active
+                        .data
+                        .zero_range(data_end as usize, used - data_end as usize);
+                }
+            }
+            (used, 0_u32, 1_u32)
+        } else {
+            let entries_len = entry_count as usize * FOOTER_ENTRY_SIZE;
+            let footer_len = u32::try_from(entries_len + FOOTER_TRAILER_SIZE)
+                .map_err(|_| StagingError::Invariant("warm-close footer length overflow"))?;
+            let min_total = (data_end as usize)
+                .checked_add(footer_len as usize)
+                .ok_or(StagingError::Invariant("warm-close used_offset overflow"))?;
+            let used_offset = align_up_4k(min_total);
+            if used_offset > self.chunk_bytes {
+                return Err(StagingError::Invariant(
+                    "warm-close used_offset exceeds Region size",
+                ));
+            }
+            let old_entries_start = self.chunk_bytes - FOOTER_TRAILER_SIZE - entries_len;
+            let new_entries_start = used_offset - FOOTER_TRAILER_SIZE - entries_len;
+            // SAFETY: exclusive ownership of `active` and `active.data` is
+            // established above; `copy_within_exclusive` handles overlap.
+            unsafe {
+                if old_entries_start != new_entries_start && entries_len > 0 {
+                    active.data.copy_within_exclusive(
+                        old_entries_start,
+                        new_entries_start,
+                        entries_len,
+                    );
+                }
+                if new_entries_start > data_end as usize {
+                    active
+                        .data
+                        .zero_range(data_end as usize, new_entries_start - data_end as usize);
+                }
+            }
+            let entries_slice =
+                unsafe { active.data.slice_unchecked(new_entries_start, entries_len) };
+            let entries_crc32c = crc32c(&[entries_slice]);
+            let trailer = FooterTrailer {
+                entry_count,
+                region_generation,
+                data_end_offset: data_end,
+                footer_start_offset: new_entries_start as u32,
+                physical_record_count,
+                entries_crc32c,
+            };
+            let encoded_trailer = trailer.encode().ok_or(StagingError::Invariant(
+                "failed to encode warm-close trailer",
+            ))?;
+            // SAFETY: exclusive ownership established above.
+            unsafe {
+                active
+                    .data
+                    .write_bytes_at(used_offset - FOOTER_TRAILER_SIZE, &encoded_trailer);
+            }
+            (used_offset, footer_len, entry_count)
+        };
+
+        let span = make_span(
+            region_id,
+            u64::from(flushed_data_cursor),
+            used_offset as u64,
+            delta_live,
+            max_seqno,
+            footer_len,
+        )?;
+        let write_start = align_down_4k(flushed_data_cursor as usize);
+        let segment = if used_offset > write_start {
+            // SAFETY: exclusive ownership until I/O finishes.
+            let buffer = unsafe {
+                IoBuffer::for_shared_write(
+                    Arc::clone(&active.data),
+                    write_start,
+                    used_offset - write_start,
+                )
+            }
+            .map_err(|_| StagingError::Invariant("shared warm-close write buffer invalid"))?;
+            Some(IoWriteSegment {
+                start_offset: write_start as u64,
+                end_offset: used_offset as u64,
+                buffer,
+            })
+        } else {
+            None
+        };
+
+        let mut state = lock_unpoisoned(&shard.state);
+        state.in_flight = Some(InFlightFlush {
+            span,
+            mode: InFlightMode::WarmCloseSeal,
+        });
+        Ok(Some(StagedFlush {
+            span,
+            buffer: active,
+            kind: FlushKind::WarmCloseSeal { segment },
+            footer_base_offset: if physical_record_count == 0 {
+                self.chunk_bytes
+            } else {
+                used_offset
+            },
+            publish_start_entry: publish_start,
+            publish_end_entry: publish_end,
+            reinsert_overrides,
+            footerless_single,
         }))
     }
 
     pub fn finish_success(
         &self,
         span: RegionWriteSpan,
-        buffer: IoBuffer,
-        records: Vec<StagedRecord>,
-    ) -> Result<(), StagingError> {
-        self.finish(span, Some(buffer), records, false)
-    }
-
-    pub fn finish_failure(
-        &self,
-        span: RegionWriteSpan,
-        buffer: Option<IoBuffer>,
-        records: Vec<StagedRecord>,
-    ) -> Result<(), StagingError> {
-        self.finish(span, buffer, records, true)
-    }
-
-    fn finish(
-        &self,
-        span: RegionWriteSpan,
-        buffer: Option<IoBuffer>,
-        mut records: Vec<StagedRecord>,
-        failed: bool,
+        mut buffer: Arc<MemTableBuffer>,
+        tail_lease: Option<BufferLease>,
     ) -> Result<(), StagingError> {
         let shard = self
             .shards
             .get(span.shard_id)
             .ok_or(StagingError::InvalidShard)?;
-        let expected_len = span
-            .end_offset
-            .checked_sub(span.start_offset)
-            .and_then(|length| usize::try_from(length).ok());
-        let buffer_valid = buffer
-            .as_ref()
-            .map_or(failed, |buffer| expected_len == Some(buffer.len()));
-        let completion_valid = buffer_valid
-            && records.capacity() >= MAX_STAGING_RECORDS
-            && span_matches_records(span, &records);
-        let buffer = buffer.map(IoBuffer::into_lease);
+        let mode = {
+            let mut state = lock_unpoisoned(&shard.state);
+            let Some(in_flight) = state.in_flight.take() else {
+                state.failed = true;
+                return Err(StagingError::StaleReceipt);
+            };
+            if in_flight.span != span {
+                state.failed = true;
+                return Err(StagingError::StaleReceipt);
+            }
+            match in_flight.mode {
+                InFlightMode::Partial {
+                    snapshot_data_end,
+                    snapshot_entry_count,
+                    snapshot_physical_record_count,
+                    used_tail_buffer,
+                } => {
+                    if used_tail_buffer {
+                        let Some(lease) = tail_lease else {
+                            state.failed = true;
+                            return Err(StagingError::StaleReceipt);
+                        };
+                        state.tail_page_buffer = Some(lease);
+                    }
+                    state.cursor.flushed_data_cursor = snapshot_data_end;
+                    state.cursor.flushed_entry_count = snapshot_entry_count;
+                    state.cursor.flushed_physical_record_count = snapshot_physical_record_count;
+                    if state.failed {
+                        return Err(StagingError::Failed);
+                    }
+                    if state.closed {
+                        return Err(StagingError::Closed);
+                    }
+                    return Ok(());
+                }
+                mode => mode,
+            }
+        };
+
+        match mode {
+            InFlightMode::FullSeal => {
+                // Remove from reader lookup slots first, then wait until all
+                // transient readers drop their Arc before resetting and
+                // returning the buffer to `spare`.
+                {
+                    let mut slots = lock_unpoisoned(&shard.lookup_slots);
+                    slots.flushing = None;
+                }
+                wait_for_exclusive_buffer(&mut buffer);
+                // SAFETY: `wait_for_exclusive_buffer` confirmed unique ownership.
+                unsafe {
+                    buffer.reset_exclusive();
+                }
+                let mut state = lock_unpoisoned(&shard.state);
+                if state.spare.is_some() {
+                    state.failed = true;
+                    return Err(StagingError::Invariant(
+                        "staging completion found occupied spare buffer",
+                    ));
+                }
+                state.spare = Some(buffer);
+                if state.failed {
+                    Err(StagingError::Failed)
+                } else if state.closed {
+                    Err(StagingError::Closed)
+                } else {
+                    Ok(())
+                }
+            }
+            InFlightMode::WarmCloseSeal => {
+                // Reinstall clean buffer as `active` in case the caller keeps
+                // inspecting staging before drop; session close finishes right after.
+                wait_for_exclusive_buffer(&mut buffer);
+                // SAFETY: `wait_for_exclusive_buffer` confirmed unique ownership.
+                unsafe {
+                    buffer.reset_exclusive();
+                }
+                let mut state = lock_unpoisoned(&shard.state);
+                state.active = Some(buffer);
+                if state.failed {
+                    Err(StagingError::Failed)
+                } else if state.closed {
+                    Err(StagingError::Closed)
+                } else {
+                    Ok(())
+                }
+            }
+            InFlightMode::Partial { .. } => unreachable!("handled above"),
+        }
+    }
+
+    pub fn finish_failure(
+        &self,
+        span: RegionWriteSpan,
+        tail_lease: Option<BufferLease>,
+    ) -> Result<(), StagingError> {
+        let shard = self
+            .shards
+            .get(span.shard_id)
+            .ok_or(StagingError::InvalidShard)?;
+        {
+            let mut slots = lock_unpoisoned(&shard.lookup_slots);
+            slots.flushing = None;
+        }
         let mut state = lock_unpoisoned(&shard.state);
-        if state.submitted != Some(span) || !completion_valid {
-            state.failed = true;
-            return Err(StagingError::StaleReceipt);
+        state.failed = true;
+        if let Some(in_flight) = state.in_flight.take()
+            && in_flight.span == span
+            && let Some(lease) = tail_lease
+        {
+            state.tail_page_buffer = Some(lease);
         }
-        if state.spare_buffer.is_some() || state.spare_records.is_some() {
-            state.failed = true;
-            return Err(StagingError::Invariant(
-                "staging completion found occupied spare resources",
-            ));
-        }
-        records.clear();
-        state.spare_buffer = buffer;
-        state.spare_records = Some(records);
-        state.submitted = None;
-        state.failed |= failed;
-        if failed {
-            Ok(())
-        } else if state.failed {
-            Err(StagingError::Failed)
-        } else if state.closed {
-            Err(StagingError::Closed)
-        } else {
-            Ok(())
-        }
+        Ok(())
     }
 
     pub fn close(&self) {
@@ -792,27 +1563,71 @@ impl AppendStaging {
     }
 }
 
-fn validate_record(
-    receipt: RegionAppendReservation,
-    record: StagedRecord,
-) -> Result<(), StagingError> {
-    let location = record.entry().location;
-    if location.region_id() != receipt.region_id
-        || location.offset() != receipt.offset
-        || location.record_len() != receipt.record_bytes
-        || record.seqno() != receipt.seqno
-    {
-        return Err(StagingError::StaleReceipt);
-    }
-    Ok(())
+#[inline]
+fn memtable_bucket(hash: u64) -> usize {
+    let mixed = hash ^ hash.rotate_right(32);
+    ((mixed.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> (64 - 13)) as usize
 }
 
-fn try_staged_records() -> Result<Vec<StagedRecord>, ManagedMemoryError> {
-    let mut records = Vec::new();
-    records
-        .try_reserve_exact(MAX_STAGING_RECORDS)
-        .map_err(|_| ManagedMemoryError::Allocation)?;
-    Ok(records)
+#[inline]
+fn footer_entry_offset(base_offset: usize, entry_idx: u32) -> Option<usize> {
+    let entry_slot = (entry_idx as usize).checked_add(1)?;
+    let offset_from_end = entry_slot
+        .checked_mul(FOOTER_ENTRY_SIZE)?
+        .checked_add(FOOTER_TRAILER_SIZE)?;
+    base_offset.checked_sub(offset_from_end)
+}
+
+#[inline]
+const fn align_down_4k(value: usize) -> usize {
+    value & !(DIRECT_IO_ALIGNMENT - 1)
+}
+
+#[inline]
+const fn align_up_4k(value: usize) -> usize {
+    (value + DIRECT_IO_ALIGNMENT - 1) & !(DIRECT_IO_ALIGNMENT - 1)
+}
+
+fn validate_volatile_record<'a>(
+    record: &'a [u8],
+    hash: u64,
+    key: &[u8],
+) -> Option<(&'a [u8], u64)> {
+    let header = RecordHeader::decode(record.get(..RECORD_HEADER_SIZE)?)?;
+    if header.key_hash != hash {
+        return None;
+    }
+    let key_len = usize::from(header.key_len);
+    let value_len = header.value_len as usize;
+    let key_end = RECORD_HEADER_SIZE.checked_add(key_len)?;
+    let payload_end = key_end.checked_add(value_len)?;
+    if payload_end > record.len() {
+        return None;
+    }
+    if &record[RECORD_HEADER_SIZE..key_end] != key {
+        return None;
+    }
+    if crc32c(&[&record[RECORD_HEADER_SIZE..payload_end]]) != header.payload_crc {
+        return None;
+    }
+    Some((&record[key_end..payload_end], header.seqno))
+}
+
+fn wait_for_exclusive_buffer(buffer: &mut Arc<MemTableBuffer>) {
+    let mut spins = 0_u32;
+    loop {
+        if let Some(inner) = Arc::get_mut(buffer)
+            && Arc::get_mut(&mut inner.data).is_some()
+        {
+            return;
+        }
+        if spins < 64 {
+            spin_loop();
+            spins += 1;
+        } else {
+            thread::yield_now();
+        }
+    }
 }
 
 fn ensure_open(state: &ShardState) -> Result<(), StagingError> {
@@ -829,30 +1644,6 @@ fn reservation_end(receipt: RegionAppendReservation) -> Option<u64> {
     u64::from(receipt.offset).checked_add(u64::from(receipt.record_bytes))
 }
 
-fn span_matches_records(span: RegionWriteSpan, records: &[StagedRecord]) -> bool {
-    if span.record_count == 0 || span.record_count != records.len() as u64 {
-        return false;
-    }
-    let mut offset = span.start_offset;
-    let mut max_seqno = 0_u64;
-    for record in records {
-        let entry = record.entry();
-        if entry.location.region_id() != span.region_id
-            || u64::from(entry.location.offset()) != offset
-            || record.seqno() == 0
-            || record.seqno() <= max_seqno
-        {
-            return false;
-        }
-        let Some(end) = offset.checked_add(u64::from(entry.location.record_len())) else {
-            return false;
-        };
-        offset = end;
-        max_seqno = record.seqno();
-    }
-    offset == span.end_offset && max_seqno == span.max_seqno
-}
-
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -861,14 +1652,12 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::mpsc;
-    use std::thread;
-    use std::time::Duration;
-
     use super::*;
     use crate::managed_memory::ManagedMemoryLimits;
-    use crate::region::index::packed::PackedLocation;
+    use crate::region::record::codec::RecordPayload;
+    use crate::region::record::codec::encode_value_into_hashed;
+    use crate::region::record::codec::hash_key;
+    use crate::region::record::codec::required_record_bytes;
 
     fn managed_memory(memory_limit_bytes: usize) -> ManagedMemory {
         ManagedMemory::try_new(ManagedMemoryLimits {
@@ -878,429 +1667,366 @@ mod tests {
         .unwrap()
     }
 
-    fn reservation(
-        offset: u32,
-        record_bytes: u32,
-        seqno: u64,
-    ) -> (RegionAppendReservation, StagedRecord) {
+    #[test]
+    fn two_ended_memtable_supports_volatile_lookup_tombstones_and_full_seal() {
+        let region_bytes = 64 * 1024;
+        let managed = managed_memory(4 * 1024 * 1024);
+        let staging =
+            AppendStaging::try_new(1, region_bytes, region_bytes as u64, &managed).unwrap();
+        assert_eq!(
+            managed.snapshot().current_bytes,
+            2 * (region_bytes + MEMTABLE_BUCKETS_BYTES) + BUFFER_ALIGNMENT
+        );
+
+        let key = b"alpha";
+        let hash = hash_key(1, key);
+        let val1 = b"first-value";
+        let len1 = required_record_bytes(key.len(), val1.len()).unwrap();
+        let receipt1 = RegionAppendReservation {
+            shard_id: 0,
+            region_id: 1,
+            region_created_seqno: 1,
+            offset: 0,
+            record_bytes: len1,
+            seqno: 10,
+        };
+        let payload1 = RecordPayload::new(key, val1);
+        staging
+            .encode_reserved(receipt1, hash, None, |dst| {
+                encode_value_into_hashed(dst, receipt1, hash, len1, &payload1)
+            })
+            .unwrap();
+
+        assert_eq!(
+            staging.lookup_volatile(0, hash, key, |v, s| (v.to_vec(), s)),
+            VolatileLookup::Hit((val1.to_vec(), 10))
+        );
+
+        // Overwrite with newer value; volatile lookup must return newest.
+        let val2 = b"second-value-longer";
+        let len2 = required_record_bytes(key.len(), val2.len()).unwrap();
+        let receipt2 = RegionAppendReservation {
+            shard_id: 0,
+            region_id: 1,
+            region_created_seqno: 1,
+            offset: len1,
+            record_bytes: len2,
+            seqno: 11,
+        };
+        let payload2 = RecordPayload::new(key, val2);
+        staging
+            .encode_reserved(receipt2, hash, None, |dst| {
+                encode_value_into_hashed(dst, receipt2, hash, len2, &payload2)
+            })
+            .unwrap();
+        assert_eq!(
+            staging.lookup_volatile(0, hash, key, |v, s| (v.to_vec(), s)),
+            VolatileLookup::Hit((val2.to_vec(), 11))
+        );
+
+        // Append tombstone; volatile lookup must return Deleted.
+        assert_eq!(
+            staging.append_tombstone(0, hash, 1, 1, 12).unwrap(),
+            TombstoneAppend::Appended
+        );
+        assert_eq!(
+            staging.lookup_volatile(0, hash, key, |v, s| (v.to_vec(), s)),
+            VolatileLookup::Deleted
+        );
+
+        // Full seal writes FooterTrailer at end of region_bytes and moves active -> flushing.
+        let job = staging
+            .take_full_seal(0, |region_id, start, end, live, max_seqno, footer_len| {
+                Ok(RegionWriteSpan {
+                    shard_id: 0,
+                    region_id,
+                    start_offset: start,
+                    end_offset: end,
+                    record_count: live,
+                    max_seqno,
+                    footer_len,
+                    seal: true,
+                })
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.span.end_offset, region_bytes as u64);
+        assert_eq!(job.span.footer_len, 3 * 16 + 64);
+        assert_eq!(job.publish_start_entry, 0);
+        assert_eq!(job.publish_end_entry, 3);
+        let FlushKind::FullSeal {
+            segment: Some(segment),
+        } = job.kind
+        else {
+            panic!("expected full seal segment");
+        };
+        let bytes = segment.buffer.as_slice().unwrap();
+        let trailer = FooterTrailer::decode(&bytes[region_bytes - 64..]).unwrap();
+        assert_eq!(trailer.entry_count, 3);
+        assert_eq!(trailer.physical_record_count, 2);
+        assert_eq!(trailer.data_end_offset, len1 + len2);
+        assert_eq!(
+            trailer.footer_start_offset as usize,
+            region_bytes - 64 - 3 * 16
+        );
+        // While flushing, volatile lookup still sees Deleted via `flushing` slot.
+        assert_eq!(
+            staging.lookup_volatile(0, hash, key, |v, s| (v.to_vec(), s)),
+            VolatileLookup::Deleted
+        );
+        job.buffer.advance_flushed_entry_count(3);
+        drop(segment);
+        staging.finish_success(job.span, job.buffer, None).unwrap();
+        assert_eq!(
+            staging.lookup_volatile(0, hash, key, |v, s| (v.to_vec(), s)),
+            VolatileLookup::Miss
+        );
+    }
+
+    #[test]
+    fn single_record_full_region_is_admitted_footerless() {
+        let region_bytes = 4096;
+        let managed = managed_memory(4 * 1024 * 1024);
+        let staging =
+            AppendStaging::try_new(1, region_bytes, region_bytes as u64, &managed).unwrap();
+        let key = b"full";
+        let value = vec![0x5a; region_bytes - RECORD_HEADER_SIZE - key.len()];
+        let record_len = required_record_bytes(key.len(), value.len()).unwrap();
+        assert_eq!(record_len as usize, region_bytes);
+        assert_eq!(
+            staging.preflight_append(0, record_len).unwrap(),
+            StageAppend::Appended {
+                previous_bytes: 0,
+                current_bytes: region_bytes,
+                footerless_full: true,
+            }
+        );
+        let hash = hash_key(1, key);
         let receipt = RegionAppendReservation {
             shard_id: 0,
             region_id: 1,
             region_created_seqno: 1,
-            offset,
-            record_bytes,
-            seqno,
+            offset: 0,
+            record_bytes: record_len,
+            seqno: 5,
         };
-        let record = StagedRecord::new(
-            seqno.wrapping_mul(17),
-            IndexEntry {
-                location: PackedLocation::new(1, offset, record_bytes).unwrap(),
-            },
-            seqno,
+        let payload = RecordPayload::new(key, &value);
+        staging
+            .encode_reserved(receipt, hash, None, |dst| {
+                encode_value_into_hashed(dst, receipt, hash, record_len, &payload)
+            })
+            .unwrap();
+        assert_eq!(
+            staging.lookup_volatile(0, hash, key, |v, s| (v.to_vec(), s)),
+            VolatileLookup::Hit((value, 5))
         );
-        (receipt, record)
-    }
-
-    fn span(
-        start_offset: u64,
-        end_offset: u64,
-        record_count: u64,
-        max_seqno: u64,
-    ) -> RegionWriteSpan {
-        RegionWriteSpan {
-            shard_id: 0,
-            region_id: 1,
-            start_offset,
-            end_offset,
-            record_count,
-            max_seqno,
-        }
-    }
-
-    fn encode_test_value(
-        target: &mut [u8],
-        receipt: RegionAppendReservation,
-        record: StagedRecord,
-    ) -> Result<StagedRecord, ()> {
-        target.fill(0);
-        let header = RecordHeader {
-            key_len: 0,
-            value_len: 0,
-            seqno: receipt.seqno,
-            key_hash: record.hash(),
-            payload_crc: 0,
-            region_generation: receipt.region_created_seqno,
-            record_len: receipt.record_bytes,
-        };
-        target[..RECORD_HEADER_SIZE].copy_from_slice(&header.encode());
-        Ok(record)
+        assert_eq!(
+            staging.preflight_append(0, 64).unwrap(),
+            StageAppend::NeedsSeal
+        );
     }
 
     #[test]
-    fn seal_moves_the_aligned_fill_lease_and_keeps_filling_the_second_buffer() {
-        let managed_memory = managed_memory(4 * 1024 * 1024);
-        let staging = AppendStaging::try_new(1, 4096, 64 * 1024, &managed_memory).unwrap();
-        assert_eq!(staging.chunk_bytes(), 4096);
-        assert_eq!(
-            managed_memory.snapshot().current_bytes,
-            2 * 4096 + 2 * MAX_STAGING_RECORDS * size_of::<StagedRecord>()
-        );
-
-        let (first, first_record) = reservation(0, 64, 11);
-        let mut first_pointer = 0_usize;
-        assert_eq!(
-            staging
-                .encode_reserved(first, |target| {
-                    first_pointer = target.as_ptr() as usize;
-                    target.fill(0x11);
-                    Ok::<StagedRecord, ()>(first_record)
-                })
-                .unwrap(),
-            StageAppend::Appended {
-                previous_bytes: 0,
-                current_bytes: 64,
-            }
-        );
-        assert_eq!(first_pointer % BUFFER_ALIGNMENT, 0);
-        let first_span = span(0, 64, 1, 11);
-        let first_job = staging.take_sealed(first_span).unwrap().unwrap();
-        assert_eq!(first_job.span, first_span);
-        assert_eq!(
-            first_job.buffer.as_slice().unwrap().as_ptr() as usize,
-            first_pointer
-        );
-        assert_eq!(first_job.buffer.as_slice().unwrap(), &[0x11; 64]);
-
-        let (second, second_record) = reservation(64, 96, 12);
-        let mut second_pointer = 0_usize;
-        staging
-            .encode_reserved(second, |target| {
-                second_pointer = target.as_ptr() as usize;
-                target.fill(0x22);
-                Ok::<StagedRecord, ()>(second_record)
-            })
-            .unwrap();
-        assert_ne!(second_pointer, first_pointer);
-        assert_eq!(second_pointer % BUFFER_ALIGNMENT, 0);
-        let second_span = span(64, 160, 1, 12);
-        assert!(matches!(
-            staging.take_sealed(second_span),
-            Err(StagingError::WouldBlock)
-        ));
-
-        let StagedWrite {
-            buffer, records, ..
-        } = first_job;
-        staging.finish_success(first_span, buffer, records).unwrap();
-        let second_job = staging.take_sealed(second_span).unwrap().unwrap();
-        assert_eq!(
-            second_job.buffer.as_slice().unwrap().as_ptr() as usize,
-            second_pointer
-        );
-        let StagedWrite {
-            buffer, records, ..
-        } = second_job;
-        staging
-            .finish_success(second_span, buffer, records)
-            .unwrap();
-        drop(staging);
-        assert_eq!(managed_memory.snapshot().current_bytes, 0);
-    }
-
-    #[test]
-    fn fill_snapshot_distinguishes_empty_ready_submitted_and_terminal_shards() {
-        let managed_memory = managed_memory(8 * 1024 * 1024);
-        let staging = AppendStaging::try_new(1, 4096, 64 * 1024, &managed_memory).unwrap();
-        assert_eq!(staging.shard_fill_snapshot(0).unwrap(), None);
-        assert_eq!(
-            staging.shard_fill_snapshot(1),
-            Err(StagingError::InvalidShard)
-        );
-
-        let (receipt, record) = reservation(4096, 64, 11);
-        staging
-            .encode_reserved(receipt, |target| {
-                target.fill(0x31);
-                Ok::<StagedRecord, ()>(record)
-            })
-            .unwrap();
-        assert_eq!(
-            staging.shard_fill_snapshot(0).unwrap(),
-            Some(ShardFillSnapshot {
-                bytes: 64,
-                records: 1,
-            })
-        );
-
-        let submitted = span(4096, 4160, 1, 11);
-        let job = staging.take_sealed(submitted).unwrap().unwrap();
-        assert_eq!(
-            staging.shard_fill_snapshot(0),
-            Err(StagingError::WouldBlock)
-        );
-        let StagedWrite {
-            buffer, records, ..
-        } = job;
-        staging.finish_success(submitted, buffer, records).unwrap();
-        assert_eq!(staging.shard_fill_snapshot(0).unwrap(), None);
-        staging.close();
-        assert_eq!(staging.shard_fill_snapshot(0), Err(StagingError::Closed));
-
-        let failed = AppendStaging::try_new(1, 4096, 64 * 1024, &managed_memory).unwrap();
-        failed
-            .encode_reserved(receipt, |target| {
-                target.fill(0x32);
-                Ok::<StagedRecord, ()>(record)
-            })
-            .unwrap();
-        let job = failed.take_sealed(submitted).unwrap().unwrap();
-        let StagedWrite {
-            buffer, records, ..
-        } = job;
-        drop(buffer);
-        failed.finish_failure(submitted, None, records).unwrap();
-        assert_eq!(failed.shard_fill_snapshot(0), Err(StagingError::Failed));
-    }
-
-    #[test]
-    fn fill_snapshot_never_observes_a_partially_encoded_record() {
-        let managed_memory = managed_memory(4 * 1024 * 1024);
+    fn tombstone_only_warm_close_seal_uses_full_chunk_footer_base() {
+        let region_bytes = 64 * 1024;
+        let managed = managed_memory(4 * 1024 * 1024);
         let staging =
-            Arc::new(AppendStaging::try_new(1, 4096, 64 * 1024, &managed_memory).unwrap());
-        let (receipt, record) = reservation(4096, 64, 11);
-        let (entered_tx, entered_rx) = mpsc::sync_channel(0);
-        let (release_tx, release_rx) = mpsc::sync_channel(0);
-        let encoder_staging = Arc::clone(&staging);
-        let encoder = thread::spawn(move || {
-            encoder_staging.encode_reserved(receipt, |target| {
-                entered_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-                target.fill(0x41);
-                Ok::<StagedRecord, ()>(record)
-            })
-        });
-        entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            AppendStaging::try_new(1, region_bytes, region_bytes as u64, &managed).unwrap();
 
-        assert_eq!(
-            staging.shard_fill_snapshot(0),
-            Err(StagingError::WouldBlock)
-        );
-        release_tx.send(()).unwrap();
-        assert!(matches!(
-            encoder.join().unwrap().unwrap(),
-            StageAppend::Appended { .. }
-        ));
-        assert_eq!(
-            staging.shard_fill_snapshot(0).unwrap(),
-            Some(ShardFillSnapshot {
-                bytes: 64,
-                records: 1,
-            })
-        );
-    }
-
-    #[test]
-    fn padding_receipt_expands_only_the_final_record_without_copying() {
-        let managed_memory = managed_memory(4 * 1024 * 1024);
-        let staging = AppendStaging::try_new(1, 4096, 64 * 1024, &managed_memory).unwrap();
-        let first_len = RecordHeader::aligned_len(0, 0).unwrap();
-        let (first, first_record) = reservation(4096, first_len, 11);
-        let mut pointer = 0_usize;
-        staging
-            .encode_reserved(first, |target| {
-                pointer = target.as_ptr() as usize;
-                encode_test_value(target, first, first_record)
-            })
-            .unwrap();
-
-        let second_offset = first.offset + first.record_bytes;
-        let (second, second_record) = reservation(second_offset, 128, 12);
-        let previous_location = PackedLocation::new(2, 0, 128).unwrap();
-        let second_record = StagedRecord::reinsert(
-            second_record.hash(),
-            second_record.entry(),
-            second_record.seqno(),
-            previous_location,
-        );
-        staging
-            .encode_reserved(second, |target| {
-                encode_test_value(target, second, second_record)
-            })
-            .unwrap();
-        let unpadded_end = u64::from(second.offset) + u64::from(second.record_bytes);
-        let padding = RegionPaddingReceipt {
+        let key = b"deleted-after-seal";
+        let hash = hash_key(7, key);
+        let len = required_record_bytes(key.len(), 8).unwrap();
+        let receipt = RegionAppendReservation {
             shard_id: 0,
             region_id: 1,
-            span_start_offset: 4096,
-            unpadded_end_offset: unpadded_end,
-            padded_end_offset: 8192,
-            record_count: 2,
-            max_seqno: 12,
+            region_created_seqno: 1,
+            offset: 0,
+            record_bytes: len,
+            seqno: 10,
         };
-        let padding_bytes = u32::try_from(8192 - unpadded_end).unwrap();
-        assert_eq!(padding.padding_bytes(), Some(padding_bytes));
-        staging.apply_write_padding(padding).unwrap();
-
-        let padded_span = span(4096, 8192, 2, 12);
-        let job = staging.take_sealed(padded_span).unwrap().unwrap();
-        assert_eq!(job.buffer.len(), 4096);
-        let bytes = job.buffer.as_slice().unwrap();
-        assert_eq!(bytes.as_ptr() as usize, pointer);
-        let first_header = RecordHeader::decode(&bytes[..RECORD_HEADER_SIZE]).unwrap();
-        let second_start = first_len as usize;
-        let second_header =
-            RecordHeader::decode(&bytes[second_start..second_start + RECORD_HEADER_SIZE]).unwrap();
-        let padded_second_len = second.record_bytes + padding_bytes;
-        assert_eq!(first_header.seqno, 11);
-        assert_eq!(second_header.seqno, 12);
-        assert_eq!(job.records[0].entry().location.record_len(), first_len);
-        assert_eq!(
-            job.records[1].entry().location.record_len(),
-            padded_second_len
-        );
-        assert_eq!(
-            job.records[1].previous_location(),
-            Some(previous_location),
-            "direct-I/O padding must not lose conditional publication identity"
-        );
-        assert!(
-            bytes[unpadded_end as usize - 4096..]
-                .iter()
-                .all(|byte| *byte == 0)
-        );
-
-        let StagedWrite {
-            buffer, records, ..
-        } = job;
+        let payload = RecordPayload::new(key, b"12345678");
         staging
-            .finish_success(padded_span, buffer, records)
-            .unwrap();
-    }
-
-    #[test]
-    fn fixed_record_and_byte_bounds_request_a_seal_without_running_encoder() {
-        let managed_memory = managed_memory(8 * 1024 * 1024);
-        let chunk_bytes = 256 * 1024;
-        let staging = AppendStaging::try_new(1, chunk_bytes, 512 * 1024, &managed_memory).unwrap();
-        let mut offset = 0;
-        for index in 0..MAX_STAGING_RECORDS {
-            let (receipt, record) = reservation(offset, RECORD_ALIGNMENT, index as u64 + 1);
-            assert!(matches!(
-                staging
-                    .encode_reserved(receipt, |target| {
-                        target.fill(index as u8);
-                        Ok::<StagedRecord, ()>(record)
-                    })
-                    .unwrap(),
-                StageAppend::Appended { .. }
-            ));
-            offset += RECORD_ALIGNMENT;
-        }
-        let (overflow, overflow_record) = reservation(offset, RECORD_ALIGNMENT, 4097);
-        let mut called = false;
-        assert_eq!(
-            staging
-                .encode_reserved(overflow, |_| {
-                    called = true;
-                    Ok::<StagedRecord, ()>(overflow_record)
-                })
-                .unwrap(),
-            StageAppend::NeedsSeal
-        );
-        assert!(!called);
-
-        let metadata_span = span(0, u64::from(offset), 4096, 4096);
-        let job = staging.take_sealed(metadata_span).unwrap().unwrap();
-        let StagedWrite {
-            buffer, records, ..
-        } = job;
-        staging
-            .finish_success(metadata_span, buffer, records)
-            .unwrap();
-
-        let (full, full_record) = reservation(offset, chunk_bytes as u32, 4097);
-        staging
-            .encode_reserved(full, |target| {
-                target.fill(0x5a);
-                Ok::<StagedRecord, ()>(full_record)
+            .encode_reserved(receipt, hash, None, |dst| {
+                encode_value_into_hashed(dst, receipt, hash, len, &payload)
             })
             .unwrap();
-        let next_offset = offset + chunk_bytes as u32;
-        let (next, next_record) = reservation(next_offset, RECORD_ALIGNMENT, 4098);
-        called = false;
-        assert_eq!(
-            staging
-                .encode_reserved(next, |_| {
-                    called = true;
-                    Ok::<StagedRecord, ()>(next_record)
+
+        // FullSeal moves region 1 to `flushing` and installs empty `spare` as `active`.
+        let seal_job = staging
+            .take_full_seal(0, |region_id, start, end, live, max_seqno, footer_len| {
+                Ok(RegionWriteSpan {
+                    shard_id: 0,
+                    region_id,
+                    start_offset: start,
+                    end_offset: end,
+                    record_count: live,
+                    max_seqno,
+                    footer_len,
+                    seal: true,
                 })
-                .unwrap(),
-            StageAppend::NeedsSeal
+            })
+            .unwrap()
+            .unwrap();
+
+        // Delete lands while `flushing` is active, placing a tombstone in the
+        // otherwise empty `active` MemTable (physical_record_count == 0).
+        assert_eq!(
+            staging.append_tombstone(0, hash, 2, 2, 11).unwrap(),
+            TombstoneAppend::Appended
         );
-        assert!(!called);
+        assert_eq!(
+            staging.lookup_volatile(0, hash, key, |v, s| (v.to_vec(), s)),
+            VolatileLookup::Deleted
+        );
+
+        // Finish FullSeal, then run WarmCloseSeal on the tombstone-only active Region.
+        drop(seal_job.kind);
+        staging
+            .finish_success(seal_job.span, seal_job.buffer, None)
+            .unwrap();
+
+        let warm_job = staging
+            .take_warm_close_seal(0, |region_id, start, end, live, max_seqno, footer_len| {
+                assert_eq!(region_id, 2);
+                assert_eq!(start, 0);
+                assert_eq!(end, 0);
+                assert_eq!(live, 0);
+                assert_eq!(footer_len, 0);
+                Ok(RegionWriteSpan {
+                    shard_id: 0,
+                    region_id,
+                    start_offset: start,
+                    end_offset: end,
+                    record_count: live,
+                    max_seqno,
+                    footer_len,
+                    seal: true,
+                })
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(warm_job.footer_base_offset, region_bytes);
+        assert_eq!(warm_job.publish_start_entry, 0);
+        assert_eq!(warm_job.publish_end_entry, 1);
+        let decoded = warm_job
+            .buffer
+            .entry_at(warm_job.footer_base_offset, 0)
+            .expect("tombstone entry must decode from chunk_bytes base");
+        assert_eq!(decoded.key_hash, hash);
+        assert!(decoded.is_tombstone());
+        staging
+            .finish_success(warm_job.span, warm_job.buffer, None)
+            .unwrap();
     }
 
     #[test]
     fn completion_fences_stale_receipts_and_write_failure_is_sticky() {
-        let managed_memory = managed_memory(8 * 1024 * 1024);
-        let staging = AppendStaging::try_new(1, 4096, 64 * 1024, &managed_memory).unwrap();
-        let (receipt, record) = reservation(4096, 64, 11);
-        let entry = record.entry();
-        let mismatched = StagedRecord::new(
-            record.hash(),
-            IndexEntry {
-                location: entry.location,
-            },
-            record.seqno() + 1,
-        );
+        let region_bytes = 64 * 1024;
+        let managed = managed_memory(8 * 1024 * 1024);
+        let staging =
+            AppendStaging::try_new(1, region_bytes, region_bytes as u64, &managed).unwrap();
+        let key = b"fence";
+        let hash = hash_key(1, key);
+        let len = required_record_bytes(key.len(), 8).unwrap();
+        let receipt = RegionAppendReservation {
+            shard_id: 0,
+            region_id: 1,
+            region_created_seqno: 1,
+            offset: 0,
+            record_bytes: len,
+            seqno: 11,
+        };
+        // Encoder returning a mismatched location is rejected as StaleReceipt.
+        let wrong_location = IndexEntry {
+            location: PackedLocation::new(9, 0, len).unwrap(),
+        };
         assert_eq!(
-            staging.encode_reserved(receipt, |target| {
+            staging.encode_reserved(receipt, hash, None, |target| {
                 target.fill(0x22);
-                Ok::<StagedRecord, ()>(mismatched)
+                Ok::<IndexEntry, ()>(wrong_location)
             }),
             Err(StagingEncodeError::Staging(StagingError::StaleReceipt))
         );
+
+        let payload = RecordPayload::new(key, b"12345678");
         staging
-            .encode_reserved(receipt, |target| {
-                target.fill(0x33);
-                Ok::<StagedRecord, ()>(record)
+            .encode_reserved(receipt, hash, None, |target| {
+                encode_value_into_hashed(target, receipt, hash, len, &payload)
             })
             .unwrap();
-        let submitted = span(4096, 4160, 1, 11);
-        let job = staging.take_sealed(submitted).unwrap().unwrap();
-        let mut stale = submitted;
+        let job = staging
+            .take_partial_flush(0, |region_id, start, end, live, max_seqno| {
+                Ok(RegionWriteSpan {
+                    shard_id: 0,
+                    region_id,
+                    start_offset: start,
+                    end_offset: end,
+                    record_count: live,
+                    max_seqno,
+                    footer_len: 0,
+                    seal: false,
+                })
+            })
+            .unwrap()
+            .unwrap();
+        let mut stale = job.span;
         stale.max_seqno += 1;
-        let StagedWrite {
-            buffer, records, ..
-        } = job;
+        let FlushKind::Partial {
+            tail_page: Some(tail_seg),
+            ..
+        } = job.kind
+        else {
+            panic!("expected partial tail segment");
+        };
+        let tail_lease = tail_seg.buffer.into_lease();
         assert_eq!(
-            staging.finish_success(stale, buffer, records),
+            staging.finish_success(stale, job.buffer, Some(tail_lease)),
             Err(StagingError::StaleReceipt)
         );
-        let (later, later_record) = reservation(4160, 64, 12);
+        let later = RegionAppendReservation {
+            shard_id: 0,
+            region_id: 1,
+            region_created_seqno: 1,
+            offset: len,
+            record_bytes: len,
+            seqno: 12,
+        };
         assert_eq!(
-            staging.encode_reserved(later, |_| Ok::<StagedRecord, ()>(later_record)),
+            staging.encode_reserved(later, hash, None, |target| {
+                encode_value_into_hashed(target, later, hash, len, &payload)
+            }),
             Err(StagingEncodeError::Staging(StagingError::Failed))
         );
 
-        let other = AppendStaging::try_new(1, 4096, 64 * 1024, &managed_memory).unwrap();
+        // Write failure with a quarantined/unreturned tail lease is sticky.
+        let other = AppendStaging::try_new(1, region_bytes, region_bytes as u64, &managed).unwrap();
         other
-            .encode_reserved(receipt, |target| {
-                target.fill(0x44);
-                Ok::<StagedRecord, ()>(record)
+            .encode_reserved(receipt, hash, None, |target| {
+                encode_value_into_hashed(target, receipt, hash, len, &payload)
             })
             .unwrap();
-        let job = other.take_sealed(submitted).unwrap().unwrap();
-        let StagedWrite {
-            buffer, records, ..
-        } = job;
-        // A failed driver may quarantine the owned I/O buffer. Staging still
-        // fences the exact receipt and becomes terminal without waiting for a
-        // resource which can no longer return.
-        drop(buffer);
-        other.finish_failure(submitted, None, records).unwrap();
+        let job = other
+            .take_partial_flush(0, |region_id, start, end, live, max_seqno| {
+                Ok(RegionWriteSpan {
+                    shard_id: 0,
+                    region_id,
+                    start_offset: start,
+                    end_offset: end,
+                    record_count: live,
+                    max_seqno,
+                    footer_len: 0,
+                    seal: false,
+                })
+            })
+            .unwrap()
+            .unwrap();
+        drop(job.kind);
+        drop(job.buffer);
+        other.finish_failure(job.span, None).unwrap();
         assert_eq!(
-            other.encode_reserved(later, |_| Ok::<StagedRecord, ()>(later_record)),
+            other.encode_reserved(later, hash, None, |target| {
+                encode_value_into_hashed(target, later, hash, len, &payload)
+            }),
             Err(StagingEncodeError::Staging(StagingError::Failed))
         );
     }

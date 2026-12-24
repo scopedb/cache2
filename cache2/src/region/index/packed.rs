@@ -83,10 +83,12 @@ impl PackedLocation {
         ))
     }
 
+    #[cfg(test)]
     pub const fn from_raw(raw: u64) -> Self {
         Self(raw)
     }
 
+    #[cfg(any(test, feature = "benchmarking"))]
     pub const fn raw(self) -> u64 {
         self.0
     }

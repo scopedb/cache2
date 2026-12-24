@@ -20,14 +20,36 @@
 
 use hashcrew::crc::Crc32Iscsi;
 
+/// Streaming CRC32C hasher over arbitrary byte chunks.
+#[derive(Clone, Default)]
+pub struct Crc32cHasher {
+    inner: Crc32Iscsi,
+}
+
+impl Crc32cHasher {
+    pub fn new() -> Self {
+        Self {
+            inner: Crc32Iscsi::new(),
+        }
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.inner.update(bytes);
+    }
+
+    pub fn finalize(self) -> u32 {
+        self.inner.digest()
+    }
+}
+
 /// Computes CRC32C over the concatenation of `parts` without allocating or copying.
 /// Segment boundaries do not affect the result; empty input returns zero.
 pub fn crc32c(parts: &[&[u8]]) -> u32 {
-    let mut checksum = Crc32Iscsi::new();
+    let mut checksum = Crc32cHasher::new();
     for part in parts {
         checksum.update(part);
     }
-    checksum.digest()
+    checksum.finalize()
 }
 
 #[cfg(test)]
