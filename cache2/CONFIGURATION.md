@@ -73,7 +73,7 @@ The managed-memory floor is approximately:
 fixed index and heat metadata
 + L1 retained-byte capacity and fixed L1 metadata
 + runtime controls, queues, and 512 KiB cache-thread stacks
-+ (2 * (Region size + 32 KiB lookup buckets) + 4 KiB tail buffer) * append shards
++ (2 * (Region size + lookup buckets) + 4 KiB tail buffer) * append shards
 + min(Region size, 1 MiB) * reclaim concurrency
 + one Region-sized foreground-read allowance
 ```
@@ -116,7 +116,7 @@ Every encoded key/value record must fit in one Region. Region size also scales s
 | More opportunities to separate hot and cold records         | Coarser reclaim units and more hot/cold mixing                                     |
 | Smaller absolute reinsertion allowance per reclaimed Region | Larger absolute reinsertion allowance within the selected reclaim budget           |
 
-For `A` append shards and `R`-byte Regions, append staging uses `(2 * (R + 32 KiB) + 4 KiB) * A`. Changing from 24 MiB to 32 MiB with four append shards, for example, adds 64 MiB of fixed staging. Each reclaim worker adds one bounded `min(R, 1 MiB)` footer/hot-span buffer, and the memory budget keeps one additional `R`-byte read allowance.
+For `A` append shards and `R`-byte Regions, append staging uses `(2 * (R + B(R)) + 4 KiB) * A`, where `B(R) = clamp(next_power_of_two(R / 4 KiB), 256, 65_536) * 4 B` (`1 KiB..=256 KiB`, and `32 KiB` at `R = 32 MiB`). Changing from 24 MiB to 32 MiB with four append shards, for example, adds 64 MiB of fixed staging. Each reclaim worker adds one bounded `min(R, 1 MiB)` footer/hot-span buffer, and the memory budget keeps one additional `R`-byte read allowance.
 
 Choose the smallest Region that safely holds the largest cacheable record, then increase it only when fewer rotations or more burst absorption justifies the memory and reclaim granularity. The valid range is 4 KiB-aligned through 32 MiB.
 

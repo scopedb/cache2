@@ -66,8 +66,26 @@ use crate::region::record::RECORD_HEADER_SIZE;
 use crate::region::record::RecordHeader;
 use crate::region::recovery::RECOVERY_PAGE_SIZE;
 
-pub const MEMTABLE_BUCKETS: usize = 8192;
-pub const MEMTABLE_BUCKETS_BYTES: usize = MEMTABLE_BUCKETS * size_of::<AtomicU32>();
+pub const MEMTABLE_MIN_BUCKETS: usize = 256;
+pub const MEMTABLE_MAX_BUCKETS: usize = 65_536;
+
+/// Returns the power-of-two volatile hash bucket count for a Region of
+/// `region_bytes` bytes (`256..=65_536`, giving `8,192` buckets / `32 KiB`
+/// for the default `32 MiB` Region).
+pub const fn memtable_buckets_for_region(region_bytes: usize) -> usize {
+    let raw = (region_bytes / 4096).next_power_of_two();
+    if raw < MEMTABLE_MIN_BUCKETS {
+        MEMTABLE_MIN_BUCKETS
+    } else if raw > MEMTABLE_MAX_BUCKETS {
+        MEMTABLE_MAX_BUCKETS
+    } else {
+        raw
+    }
+}
+
+pub const fn memtable_buckets_bytes(region_bytes: usize) -> usize {
+    memtable_buckets_for_region(region_bytes) * size_of::<AtomicU32>()
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StageAppend {
@@ -198,11 +216,12 @@ impl<E> From<StagingError> for StagingEncodeError<E> {
     }
 }
 
-/// One `region_size` two-ended MemTable buffer with an intrusive 8192-bucket
+/// One `region_size` two-ended MemTable buffer with an intrusive power-of-two
 /// atomic hash table for lock-free volatile lookups.
 pub struct MemTableBuffer {
     data: Arc<SharedAlignedBuffer>,
-    buckets: Box<[AtomicU32; MEMTABLE_BUCKETS]>,
+    buckets: Box<[AtomicU32]>,
+    bucket_shift: u32,
     flushed_entry_count: AtomicU32,
     single_record_hash: AtomicU64,
     single_record_len: AtomicU32,
@@ -217,23 +236,28 @@ impl MemTableBuffer {
 
     fn try_new(region_bytes: usize) -> Result<Self, ManagedMemoryError> {
         let data = Arc::new(SharedAlignedBuffer::try_fixed(region_bytes)?);
+        let bucket_count = memtable_buckets_for_region(region_bytes);
+        debug_assert!(bucket_count.is_power_of_two() && bucket_count >= MEMTABLE_MIN_BUCKETS);
+        let bucket_shift = u64::BITS - bucket_count.trailing_zeros();
         let mut buckets = Vec::new();
         buckets
-            .try_reserve_exact(MEMTABLE_BUCKETS)
+            .try_reserve_exact(bucket_count)
             .map_err(|_| ManagedMemoryError::Allocation)?;
-        buckets.resize_with(MEMTABLE_BUCKETS, || AtomicU32::new(FOOTER_NO_PREV));
-        let buckets: Box<[AtomicU32; MEMTABLE_BUCKETS]> = buckets
-            .into_boxed_slice()
-            .try_into()
-            .expect("bucket count matches MEMTABLE_BUCKETS");
+        buckets.resize_with(bucket_count, || AtomicU32::new(FOOTER_NO_PREV));
         Ok(Self {
             data,
-            buckets,
+            buckets: buckets.into_boxed_slice(),
+            bucket_shift,
             flushed_entry_count: AtomicU32::new(0),
             single_record_hash: AtomicU64::new(0),
             single_record_len: AtomicU32::new(0),
             single_record_deleted: AtomicBool::new(false),
         })
+    }
+
+    #[inline]
+    fn bucket_index(&self, hash: u64) -> usize {
+        memtable_bucket(hash, self.bucket_shift)
     }
 
     /// Reads an immutable published [`FooterEntry`] relative to `footer_base_offset`
@@ -263,7 +287,7 @@ impl MemTableBuffer {
             return flushed_cut == 0 && self.single_record_hash.load(Ordering::Acquire) == hash;
         }
 
-        let bucket = memtable_bucket(hash);
+        let bucket = self.bucket_index(hash);
         let mut idx = self.buckets[bucket].load(Ordering::Acquire);
         let region_bytes = self.data.len();
         while idx != FOOTER_NO_PREV && idx >= flushed_cut {
@@ -326,7 +350,7 @@ impl MemTableBuffer {
             return VolatileLookup::Miss;
         }
 
-        let bucket = memtable_bucket(hash);
+        let bucket = self.bucket_index(hash);
         let mut idx = self.buckets[bucket].load(Ordering::Acquire);
         let region_bytes = self.data.len();
         while idx != FOOTER_NO_PREV && idx >= flushed_cut {
@@ -382,7 +406,9 @@ impl MemTableBuffer {
         VolatileLookup::Miss
     }
 
-    /// Resets the buffer for reuse.
+    /// Resets the volatile lookup metadata for reuse without zeroing the full
+    /// `region_size` payload buffer. Every encode and seal path explicitly
+    /// writes or zeroes all byte ranges that can be flushed to disk.
     ///
     /// # Safety
     ///
@@ -396,10 +422,6 @@ impl MemTableBuffer {
         self.single_record_hash.store(0, Ordering::Relaxed);
         self.single_record_len.store(0, Ordering::Relaxed);
         self.single_record_deleted.store(false, Ordering::Relaxed);
-        // SAFETY: caller guarantees exclusive ownership of `self.data`.
-        unsafe {
-            self.data.zero_range(0, self.data.len());
-        }
     }
 }
 
@@ -552,7 +574,7 @@ pub struct AppendStaging {
 impl AppendStaging {
     pub fn reservation_bytes(shard_count: usize, chunk_bytes: usize) -> Option<usize> {
         let memtables_per_shard = chunk_bytes
-            .checked_add(MEMTABLE_BUCKETS_BYTES)?
+            .checked_add(memtable_buckets_bytes(chunk_bytes))?
             .checked_mul(2)?;
         let per_shard = memtables_per_shard.checked_add(BUFFER_ALIGNMENT)?;
         per_shard.checked_mul(shard_count)
@@ -902,7 +924,7 @@ impl AppendStaging {
         match fit {
             RecordFit::Normal => {
                 let entry_idx = cursor.entry_count;
-                let bucket = memtable_bucket(hash);
+                let bucket = active.bucket_index(hash);
                 let prev_idx = active.buckets[bucket].load(Ordering::Relaxed);
                 let footer_entry =
                     FooterEntry::new_live(hash, receipt.offset, loc.index_size_class(), prev_idx)
@@ -1027,7 +1049,7 @@ impl AppendStaging {
         }
         cursor.max_seqno = cursor.max_seqno.max(seqno);
         let entry_idx = cursor.entry_count;
-        let bucket = memtable_bucket(hash);
+        let bucket = active.bucket_index(hash);
         let prev_idx = active.buckets[bucket].load(Ordering::Relaxed);
         let tombstone = FooterEntry::new_tombstone(hash, prev_idx);
         let entry_offset = footer_entry_offset(self.chunk_bytes, entry_idx)
@@ -1232,10 +1254,19 @@ impl AppendStaging {
             let footer_len = u32::try_from(entries_len + FOOTER_TRAILER_SIZE)
                 .map_err(|_| StagingError::Invariant("footer length overflow"))?;
             let footer_start = self.chunk_bytes - footer_len as usize;
+            if footer_start > data_end as usize {
+                // SAFETY: `[data_end..footer_start]` is unexposed to volatile readers
+                // (append gate held) and must be zeroed before sealing to disk because
+                // `reset_exclusive` only resets the volatile hash buckets.
+                unsafe {
+                    active
+                        .data
+                        .zero_range(data_end as usize, footer_start - data_end as usize);
+                }
+            }
             // SAFETY: `[footer_start..region_size - 64]` is immutable (append
             // gate held) and `[region_size - 64..region_size]` is never read by
-            // volatile readers. Gap `[data_end..footer_start]` is already zeroed
-            // from creation/reset.
+            // volatile readers.
             let entries_slice = unsafe { active.data.slice_unchecked(footer_start, entries_len) };
             let entries_crc32c = crc32c(&[entries_slice]);
             let trailer = FooterTrailer {
@@ -1661,9 +1692,9 @@ impl AppendStaging {
 }
 
 #[inline]
-fn memtable_bucket(hash: u64) -> usize {
+fn memtable_bucket(hash: u64, bucket_shift: u32) -> usize {
     let mixed = hash ^ hash.rotate_right(32);
-    ((mixed.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> (64 - 13)) as usize
+    (mixed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> bucket_shift) as usize
 }
 
 #[inline]
@@ -1772,7 +1803,7 @@ mod tests {
             AppendStaging::try_new(1, region_bytes, region_bytes as u64, &managed).unwrap();
         assert_eq!(
             managed.snapshot().current_bytes,
-            2 * (region_bytes + MEMTABLE_BUCKETS_BYTES) + BUFFER_ALIGNMENT
+            2 * (region_bytes + memtable_buckets_bytes(region_bytes)) + BUFFER_ALIGNMENT
         );
 
         let key = b"alpha";
@@ -2126,5 +2157,230 @@ mod tests {
             }),
             Err(StagingEncodeError::Staging(StagingError::Failed))
         );
+    }
+
+    #[test]
+    fn memtable_buckets_scale_with_region_size_and_match_reservation() {
+        for (region_bytes, expected_buckets) in [
+            (0_usize, 256),
+            (4 * 1024, 256),
+            (512 * 1024, 256),
+            (1024 * 1024, 256),
+            (2 * 1024 * 1024, 512),
+            (4 * 1024 * 1024, 1024),
+            (16 * 1024 * 1024, 4096),
+            (24 * 1024 * 1024, 8192),
+            (32 * 1024 * 1024, 8192),
+            (64 * 1024 * 1024, 16_384),
+            (128 * 1024 * 1024, 32_768),
+            (256 * 1024 * 1024, 65_536),
+            (512 * 1024 * 1024, 65_536),
+        ] {
+            assert_eq!(
+                memtable_buckets_for_region(region_bytes),
+                expected_buckets,
+                "region_bytes={region_bytes}"
+            );
+            assert_eq!(
+                memtable_buckets_bytes(region_bytes),
+                expected_buckets * size_of::<AtomicU32>(),
+                "region_bytes={region_bytes}"
+            );
+        }
+        assert_eq!(memtable_buckets_bytes(32 * 1024 * 1024), 32 * 1024);
+
+        for (shards, region_bytes, expected_buckets) in [
+            (1_usize, 64 * 1024_usize, 256_usize),
+            (2, 2 * 1024 * 1024, 512),
+        ] {
+            let expected_reservation =
+                shards * (2 * (region_bytes + expected_buckets * 4) + BUFFER_ALIGNMENT);
+            assert_eq!(
+                AppendStaging::reservation_bytes(shards, region_bytes),
+                Some(expected_reservation)
+            );
+            let managed = managed_memory(expected_reservation);
+            let staging =
+                AppendStaging::try_new(shards, region_bytes, region_bytes as u64, &managed)
+                    .unwrap();
+            assert_eq!(managed.snapshot().current_bytes, expected_reservation);
+
+            let key = b"scaled-bucket-key";
+            let hash = hash_key(11, key);
+            let val = b"scaled-bucket-value";
+            let len = required_record_bytes(key.len(), val.len()).unwrap();
+            let receipt = RegionAppendReservation {
+                shard_id: 0,
+                region_id: 1,
+                region_created_seqno: 1,
+                offset: 0,
+                record_bytes: len,
+                seqno: 1,
+            };
+            let payload = RecordPayload::new(key, val);
+            staging
+                .encode_reserved(receipt, hash, None, |dst| {
+                    encode_value_into_hashed(dst, receipt, hash, len, &payload)
+                })
+                .unwrap();
+            assert_eq!(
+                staging.lookup_volatile(0, hash, key, |v, s| (v.to_vec(), s)),
+                VolatileLookup::Hit((val.to_vec(), 1))
+            );
+        }
+    }
+
+    #[test]
+    fn reused_memtable_buffer_zeroes_gap_and_padding_without_full_reset_zeroing() {
+        let region_bytes = 64 * 1024;
+        let managed = managed_memory(4 * 1024 * 1024);
+        let staging =
+            AppendStaging::try_new(1, region_bytes, region_bytes as u64, &managed).unwrap();
+
+        let make_span = |region_id, start, end, live, max_seqno, footer_len| {
+            Ok(RegionWriteSpan {
+                shard_id: 0,
+                region_id,
+                start_offset: start,
+                end_offset: end,
+                record_count: live,
+                max_seqno,
+                footer_len,
+                seal: true,
+            })
+        };
+
+        // Rounds 1 & 2: fill both double-buffered MemTables with `0xAB` and
+        // recycle them through `FullSeal` -> `reset_exclusive`.
+        let fill_key = b"dirty";
+        let fill_val = vec![0xAB_u8; region_bytes - 96 - RECORD_HEADER_SIZE - fill_key.len()];
+        let fill_len = required_record_bytes(fill_key.len(), fill_val.len()).unwrap();
+        assert_eq!(fill_len as usize, region_bytes - 96);
+        let fill_payload = RecordPayload::new(fill_key, &fill_val);
+        for round in 1_u32..=2 {
+            let hash = hash_key(u64::from(round), fill_key);
+            let receipt = RegionAppendReservation {
+                shard_id: 0,
+                region_id: round,
+                region_created_seqno: u64::from(round),
+                offset: 0,
+                record_bytes: fill_len,
+                seqno: u64::from(round) * 10,
+            };
+            staging
+                .encode_reserved(receipt, hash, None, |dst| {
+                    encode_value_into_hashed(dst, receipt, hash, fill_len, &fill_payload)
+                })
+                .unwrap();
+            let job = staging.take_full_seal(0, make_span).unwrap().unwrap();
+            drop(job.kind);
+            staging.finish_success(job.span, job.buffer, None).unwrap();
+        }
+
+        // Round 3 (`FullSeal` on reused dirty buffer A): write two small
+        // unaligned records and assert gap + record padding are 100% zeroed.
+        let small_key = b"k1";
+        let small_val = b"abcde";
+        let small_len = required_record_bytes(small_key.len(), small_val.len()).unwrap();
+        let small_payload_end = RECORD_HEADER_SIZE + small_key.len() + small_val.len();
+        assert!(small_payload_end < small_len as usize);
+        let small_payload = RecordPayload::new(small_key, small_val);
+        for idx in 0_u32..2 {
+            let hash = hash_key(100 + u64::from(idx), small_key);
+            let receipt = RegionAppendReservation {
+                shard_id: 0,
+                region_id: 3,
+                region_created_seqno: 3,
+                offset: idx * small_len,
+                record_bytes: small_len,
+                seqno: 30 + u64::from(idx),
+            };
+            staging
+                .encode_reserved(receipt, hash, None, |dst| {
+                    encode_value_into_hashed(dst, receipt, hash, small_len, &small_payload)
+                })
+                .unwrap();
+        }
+        let full_job = staging.take_full_seal(0, make_span).unwrap().unwrap();
+        let FlushKind::FullSeal {
+            segment: Some(segment),
+        } = full_job.kind
+        else {
+            panic!("expected full seal segment");
+        };
+        let bytes = segment.buffer.as_slice().unwrap();
+        let trailer = FooterTrailer::decode(&bytes[region_bytes - FOOTER_TRAILER_SIZE..]).unwrap();
+        assert_eq!(trailer.data_end_offset, 2 * small_len);
+        assert!(trailer.footer_start_offset > trailer.data_end_offset);
+        assert!(
+            bytes[trailer.data_end_offset as usize..trailer.footer_start_offset as usize]
+                .iter()
+                .all(|&b| b == 0),
+            "FullSeal gap [data_end..footer_start] leaked stale bytes"
+        );
+        for idx in 0_usize..2 {
+            let rec_start = idx * small_len as usize;
+            assert!(
+                bytes[rec_start + small_payload_end..rec_start + small_len as usize]
+                    .iter()
+                    .all(|&b| b == 0),
+                "FullSeal record {idx} alignment padding leaked stale bytes"
+            );
+        }
+        drop(segment);
+        staging
+            .finish_success(full_job.span, full_job.buffer, None)
+            .unwrap();
+
+        // Round 4 (`WarmCloseSeal` on reused dirty buffer B): write one small
+        // unaligned record and assert gap + record padding are 100% zeroed.
+        let receipt = RegionAppendReservation {
+            shard_id: 0,
+            region_id: 4,
+            region_created_seqno: 4,
+            offset: 0,
+            record_bytes: small_len,
+            seqno: 40,
+        };
+        staging
+            .encode_reserved(receipt, hash_key(200, small_key), None, |dst| {
+                encode_value_into_hashed(
+                    dst,
+                    receipt,
+                    hash_key(200, small_key),
+                    small_len,
+                    &small_payload,
+                )
+            })
+            .unwrap();
+        let warm_job = staging.take_warm_close_seal(0, make_span).unwrap().unwrap();
+        let FlushKind::WarmCloseSeal {
+            segment: Some(warm_seg),
+        } = warm_job.kind
+        else {
+            panic!("expected warm close seal segment");
+        };
+        let warm_bytes = warm_seg.buffer.as_slice().unwrap();
+        let warm_trailer =
+            FooterTrailer::decode(&warm_bytes[warm_bytes.len() - FOOTER_TRAILER_SIZE..]).unwrap();
+        assert_eq!(warm_trailer.data_end_offset, small_len);
+        assert!(warm_trailer.footer_start_offset > warm_trailer.data_end_offset);
+        assert!(
+            warm_bytes
+                [warm_trailer.data_end_offset as usize..warm_trailer.footer_start_offset as usize]
+                .iter()
+                .all(|&b| b == 0),
+            "WarmCloseSeal gap [data_end..footer_start] leaked stale bytes"
+        );
+        assert!(
+            warm_bytes[small_payload_end..small_len as usize]
+                .iter()
+                .all(|&b| b == 0),
+            "WarmCloseSeal record alignment padding leaked stale bytes"
+        );
+        drop(warm_seg);
+        staging
+            .finish_success(warm_job.span, warm_job.buffer, None)
+            .unwrap();
     }
 }
