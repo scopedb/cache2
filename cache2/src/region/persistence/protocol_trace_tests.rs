@@ -273,7 +273,7 @@ impl ProtocolHarness {
         let model_seq = self.model_next_seq;
         assert_eq!(seqno, model_seq + self.staged_reinsert_count);
         self.model_next_seq += 1;
-        assert!(self.memory.delete(hash, key, seqno));
+        assert!(self.memory.invalidate_older(hash, key, seqno));
 
         self.next_model_offset[shard] += 32;
         self.active_entries[shard] += 1;
@@ -342,7 +342,7 @@ impl ProtocolHarness {
         };
         let outcome = self.regions.try_delete_value(&self.staging, hash).unwrap();
         drop(held_guard);
-        let DeleteOutcome::Deleted(seqno) = outcome else {
+        let DeleteOutcome::Deleted { seqno, .. } = outcome else {
             panic!("expected delete to succeed, got {outcome:?}");
         };
         let model_seq = self.model_next_seq;
@@ -361,8 +361,7 @@ impl ProtocolHarness {
 
     fn l1_evict(&mut self, key: &[u8]) {
         let hash = hash_key(self.data.hash_seed, key);
-        let fence_seq = self.model_next_seq + self.staged_reinsert_count + 1024;
-        assert!(self.memory.delete(hash, key, fence_seq));
+        assert!(self.memory.evict_for_test(hash, key));
         assert!(matches!(
             self.memory.lookup(hash, key),
             MemoryLookup::Miss(_)

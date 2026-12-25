@@ -610,12 +610,15 @@ fn attach_l1(
         .min(spare_memory / 2)
         .max(required_read_headroom);
 
+    let l1_storage_cap = usize::try_from(storage.capacity_bytes()).unwrap_or(usize::MAX);
     let (target_l1, min_l1_floor) = match sizing.l1_memory_percent {
         Some(0) => return base_config,
         Some(percent) => {
             let requested = (u128::from(sizing.memory_budget_bytes as u64) * u128::from(percent)
                 / 100) as usize;
-            let cap = spare_memory.saturating_sub(required_read_headroom);
+            let cap = spare_memory
+                .saturating_sub(required_read_headroom)
+                .min(l1_storage_cap);
             let floor = if need_high_hit_rate {
                 expected_l1_entry_bytes.saturating_mul(MIN_AUTO_L1_ENTRIES)
             } else {
@@ -631,7 +634,9 @@ fn attach_l1(
             let desired = (u128::from(sizing.memory_budget_bytes as u64)
                 * u128::from(DEFAULT_L1_MEMORY_PERCENT)
                 / 100) as usize;
-            let available = spare_memory.saturating_sub(dynamic_headroom);
+            let available = spare_memory
+                .saturating_sub(dynamic_headroom)
+                .min(l1_storage_cap);
             (desired.min(available), min_admissible)
         }
     };
@@ -968,6 +973,25 @@ mod tests {
             let error = CacheConfig::plan(sizing.io_mode(IoMode::Buffered)).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::InvalidInput, "{sizing:?}");
             assert_eq!(error.operation(), ErrorOperation::BuildConfig, "{sizing:?}");
+        }
+    }
+
+    #[test]
+    fn unbounded_cgroup_memory_caps_planned_l1_to_storage_capacity() {
+        for sizing in [
+            SizingOptions::new(10 * GIB, usize::MAX).io_mode(IoMode::Buffered),
+            SizingOptions::new(10 * GIB, usize::MAX)
+                .l1_memory_percent(25)
+                .io_mode(IoMode::Buffered),
+        ] {
+            let config = CacheConfig::plan(sizing).unwrap();
+            assert_invariants(sizing, &config);
+            assert!(
+                (config.runtime().l1_capacity_bytes as u64) <= config.storage().capacity_bytes(),
+                "planned L1 capacity {} must not exceed storage capacity {}",
+                config.runtime().l1_capacity_bytes,
+                config.storage().capacity_bytes()
+            );
         }
     }
 }

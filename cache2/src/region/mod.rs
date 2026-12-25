@@ -284,10 +284,24 @@ pub enum ReinsertStageOutcome {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StagedTombstone {
+    pub shard_id: usize,
+    pub previous_entries: u32,
+    pub current_entries: u32,
+    pub previous_bytes: usize,
+    pub current_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeleteOutcome {
-    Deleted(u64),
+    Deleted {
+        seqno: u64,
+        staged_tombstone: Option<StagedTombstone>,
+    },
     Contended,
-    NeedsRotation { shard_id: usize },
+    NeedsRotation {
+        shard_id: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1381,18 +1395,21 @@ impl RegionStore {
                 return Ok(RegionStageReinsert::SkippedStale { index_removed });
             }
         }
-        let needs_seal = match staging.preflight_append(shard_id, record_bytes) {
-            Ok(StageAppend::Appended { .. }) => false,
-            Ok(StageAppend::NeedsSeal) => true,
-            Err(StagingError::WouldBlock) => {
-                return Ok(RegionStageReinsert::Value(RegionStageValue::Contended));
-            }
-            Err(error) => {
-                self.health.enter_miss_only();
-                staging.close();
-                return Err(staging_io_error(error));
-            }
-        };
+        let (needs_seal, preflight_footerless_full) =
+            match staging.preflight_append(shard_id, record_bytes) {
+                Ok(StageAppend::Appended {
+                    footerless_full, ..
+                }) => (false, footerless_full),
+                Ok(StageAppend::NeedsSeal) => (true, false),
+                Err(StagingError::WouldBlock) => {
+                    return Ok(RegionStageReinsert::Value(RegionStageValue::Contended));
+                }
+                Err(error) => {
+                    self.health.enter_miss_only();
+                    staging.close();
+                    return Err(staging_io_error(error));
+                }
+            };
         let receipt = {
             let Some(mut manager) = self.manager.try_lock()? else {
                 return Ok(RegionStageReinsert::Value(RegionStageValue::Contended));
@@ -1404,7 +1421,7 @@ impl RegionStore {
                 })?;
                 return Ok(RegionStageReinsert::Value(RegionStageValue::NeedsRotation));
             }
-            match manager.reserve_append(shard_id, record_bytes) {
+            let receipt = match manager.reserve_append(shard_id, record_bytes) {
                 Ok(receipt) => receipt,
                 Err(RegionMutationError::WouldBlock) => {
                     return Ok(RegionStageReinsert::Value(RegionStageValue::NeedsFlush));
@@ -1416,7 +1433,14 @@ impl RegionStore {
                     self.health.enter_miss_only();
                     return Err(region_mutation_io_error(error));
                 }
+            };
+            if preflight_footerless_full && manager.can_eager_rotate() {
+                manager.request_rotation(shard_id).map_err(|error| {
+                    self.health.enter_miss_only();
+                    region_mutation_io_error(error)
+                })?;
             }
+            receipt
         };
 
         let previous_location = reinsert.map(|(_, loc)| loc);
@@ -1519,9 +1543,21 @@ impl RegionStore {
             };
             (region_id, region_generation, seqno)
         };
-        let tombstone_state =
+        let staged_tombstone =
             match staging.append_tombstone(shard_id, hash, region_id, region_generation, seqno) {
-                Ok(state @ (TombstoneAppend::NotNeeded | TombstoneAppend::Appended)) => state,
+                Ok(TombstoneAppend::NotNeeded) => None,
+                Ok(TombstoneAppend::Appended {
+                    previous_entries,
+                    current_entries,
+                    previous_bytes,
+                    current_bytes,
+                }) => Some(StagedTombstone {
+                    shard_id,
+                    previous_entries,
+                    current_entries,
+                    previous_bytes,
+                    current_bytes,
+                }),
                 Ok(TombstoneAppend::NeedsSeal) => {
                     let Some(mut manager) = self.manager.try_lock()? else {
                         return Ok(DeleteOutcome::Contended);
@@ -1540,10 +1576,16 @@ impl RegionStore {
                 }
             };
         match self.index.try_delete(hash) {
-            Ok(_) => Ok(DeleteOutcome::Deleted(seqno)),
+            Ok(_) => Ok(DeleteOutcome::Deleted {
+                seqno,
+                staged_tombstone,
+            }),
             Err(IndexStorageError::PageBusy { .. } | IndexStorageError::PartitionBusy { .. }) => {
-                if tombstone_state == TombstoneAppend::Appended {
-                    return Ok(DeleteOutcome::Deleted(seqno));
+                if staged_tombstone.is_some() {
+                    return Ok(DeleteOutcome::Deleted {
+                        seqno,
+                        staged_tombstone,
+                    });
                 }
                 match staging.force_append_tombstone(
                     shard_id,
@@ -1552,7 +1594,21 @@ impl RegionStore {
                     region_generation,
                     seqno,
                 ) {
-                    Ok(TombstoneAppend::Appended) => Ok(DeleteOutcome::Deleted(seqno)),
+                    Ok(TombstoneAppend::Appended {
+                        previous_entries,
+                        current_entries,
+                        previous_bytes,
+                        current_bytes,
+                    }) => Ok(DeleteOutcome::Deleted {
+                        seqno,
+                        staged_tombstone: Some(StagedTombstone {
+                            shard_id,
+                            previous_entries,
+                            current_entries,
+                            previous_bytes,
+                            current_bytes,
+                        }),
+                    }),
                     Ok(TombstoneAppend::NeedsSeal) => {
                         let Some(mut manager) = self.manager.try_lock()? else {
                             return Ok(DeleteOutcome::Contended);
@@ -1737,9 +1793,10 @@ impl RegionStore {
             }
         };
 
-        // Synchronize footerless single-record publication with concurrent
-        // `delete()` calls on the same shard so a delete cannot race between
-        // `is_single_record_deleted()` and `index.upsert`.
+        // Synchronize footerless single-record publication and staging cursor
+        // advancement with concurrent `delete()` calls on the same shard so a
+        // delete cannot race between `is_single_record_deleted()`,
+        // `index.upsert`, and `finish_success`.
         let _footerless_publish_gate = if footerless_single.is_some() {
             Some(self.lock_shard_mutation(span.shard_id)?)
         } else {
@@ -1759,8 +1816,9 @@ impl RegionStore {
             return Err(error);
         }
         buffer.advance_flushed_entry_count(publish_end_entry);
+        let finish_result = staging.finish_success(span, buffer, tail_lease);
         drop(_footerless_publish_gate);
-        if let Err(error) = staging.finish_success(span, buffer, tail_lease) {
+        if let Err(error) = finish_result {
             self.health.enter_miss_only();
             return Err(staging_io_error(error));
         }

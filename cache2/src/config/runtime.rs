@@ -31,6 +31,7 @@ use crate::io::engine::io_uring_extra_memory_bytes;
 use crate::io::fill_control::FillController;
 use crate::managed_memory::BUFFER_ALIGNMENT;
 use crate::managed_memory::CACHE_THREAD_STACK_BYTES;
+use crate::memory::MEMORY_ENTRY_OVERHEAD_BYTES;
 use crate::memory::MemoryStore;
 use crate::region::recovery::DataGeometry;
 use crate::region::runtime_fixed_memory_bytes;
@@ -744,6 +745,13 @@ impl RuntimeOptions {
         if self.l1_shards == 0 || self.l1_shards > MAX_CONFIG_COUNT {
             return Err(invalid_config("L1 shards must be in 1..=65536"));
         }
+        if self.l1_capacity_bytes > 0
+            && self.l1_capacity_bytes < self.l1_shards.saturating_mul(MEMORY_ENTRY_OVERHEAD_BYTES)
+        {
+            return Err(invalid_config(
+                "nonzero L1 capacity must provide at least 64 bytes per L1 shard",
+            ));
+        }
         if self.write_flush_threshold_bytes == 0
             || self.write_flush_threshold_bytes > MAX_WRITE_FLUSH_THRESHOLD_BYTES
             || !self
@@ -1203,5 +1211,34 @@ mod tests {
             config.resolve().unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn nonzero_l1_capacity_below_minimum_per_shard_is_rejected() {
+        for (l1_capacity_bytes, l1_shards) in [(1, 1), (63, 1), (64, 2), (127, 2), (1023, 16)] {
+            let mut options = RuntimeOptions {
+                l1_capacity_bytes,
+                l1_shards,
+                ..RuntimeOptions::default()
+            };
+            assert_eq!(
+                options.resolve().unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "expected InvalidInput for l1_capacity_bytes={l1_capacity_bytes}, l1_shards={l1_shards}"
+            );
+        }
+
+        for (l1_capacity_bytes, l1_shards) in [(0, 16), (64, 1), (128, 2)] {
+            let mut options = RuntimeOptions {
+                l1_capacity_bytes,
+                l1_shards,
+                ..RuntimeOptions::default()
+            };
+            options.resolve().unwrap_or_else(|error| {
+                panic!(
+                    "expected valid L1 config for l1_capacity_bytes={l1_capacity_bytes}, l1_shards={l1_shards}: {error}"
+                )
+            });
+        }
     }
 }

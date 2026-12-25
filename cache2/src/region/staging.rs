@@ -106,7 +106,12 @@ pub enum StageAppend {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TombstoneAppend {
     NotNeeded,
-    Appended,
+    Appended {
+        previous_entries: u32,
+        current_entries: u32,
+        previous_bytes: usize,
+        current_bytes: usize,
+    },
     NeedsSeal,
 }
 
@@ -477,6 +482,11 @@ impl ActiveCursor {
 
     fn unflushed_bytes(&self) -> usize {
         self.data_end.saturating_sub(self.flushed_data_cursor) as usize
+    }
+
+    fn unflushed_bytes_with_footer(&self) -> usize {
+        self.unflushed_bytes()
+            .saturating_add((self.unflushed_entries() as usize).saturating_mul(FOOTER_ENTRY_SIZE))
     }
 
     fn has_unsealed_data_for_warm_close(&self) -> bool {
@@ -1267,28 +1277,71 @@ impl AppendStaging {
             return Err(StagingError::WouldBlock);
         };
         let active = &shard.slots[active_idx].buffer;
+        let inflight_partial_end = match state.in_flight {
+            Some(InFlightFlush {
+                mode:
+                    InFlightMode::Partial {
+                        snapshot_entry_count,
+                        ..
+                    },
+                ..
+            }) => snapshot_entry_count,
+            _ => 0,
+        };
         let cursor = &mut state.cursor;
         if cursor.footerless {
-            if active.single_record_hash.load(Ordering::Acquire) == hash {
-                active.single_record_deleted.store(true, Ordering::SeqCst);
-                return Ok(TombstoneAppend::Appended);
-            }
-            if !force && !flushing_active {
-                return Ok(TombstoneAppend::NotNeeded);
+            if cursor.flushed_entry_count == 0
+                && active.flushed_entry_count.load(Ordering::Acquire) == 0
+            {
+                if active.single_record_hash.load(Ordering::Acquire) == hash {
+                    active.single_record_deleted.store(true, Ordering::SeqCst);
+                    let unflushed = cursor.unflushed_bytes();
+                    return Ok(TombstoneAppend::Appended {
+                        previous_entries: 1,
+                        current_entries: 1,
+                        previous_bytes: unflushed,
+                        current_bytes: unflushed,
+                    });
+                }
+                if !force && !flushing_active {
+                    return Ok(TombstoneAppend::NotNeeded);
+                }
             }
             return Ok(TombstoneAppend::NeedsSeal);
+        }
+        let unsubmitted_cut = cursor
+            .flushed_entry_count
+            .max(active.flushed_entry_count.load(Ordering::Acquire))
+            .max(inflight_partial_end);
+        let bucket = active.bucket_index(hash);
+        let prev_idx = active.buckets[bucket].load(Ordering::Relaxed);
+        if prev_idx != FOOTER_NO_PREV
+            && prev_idx >= unsubmitted_cut
+            && let Some(head) = active.entry_at(self.chunk_bytes, prev_idx)
+            && head.key_hash == hash
+            && head.is_tombstone()
+        {
+            cursor.max_seqno = cursor.max_seqno.max(seqno);
+            let entries = cursor.unflushed_entries();
+            let bytes = cursor.unflushed_bytes_with_footer();
+            return Ok(TombstoneAppend::Appended {
+                previous_entries: entries,
+                current_entries: entries,
+                previous_bytes: bytes,
+                current_bytes: bytes,
+            });
         }
         if !cursor.can_fit_tombstone(self.region_size) {
             return Ok(TombstoneAppend::NeedsSeal);
         }
+        let previous_entries = cursor.unflushed_entries();
+        let previous_bytes = cursor.unflushed_bytes_with_footer();
         if cursor.is_empty() {
             cursor.region_id = region_id;
             cursor.region_generation = region_generation;
         }
         cursor.max_seqno = cursor.max_seqno.max(seqno);
         let entry_idx = cursor.entry_count;
-        let bucket = active.bucket_index(hash);
-        let prev_idx = active.buckets[bucket].load(Ordering::Relaxed);
         let tombstone = FooterEntry::new_tombstone(hash, prev_idx);
         let entry_offset = footer_entry_offset(self.chunk_bytes, entry_idx)
             .ok_or(StagingError::Invariant("tombstone entry offset underflow"))?;
@@ -1299,7 +1352,12 @@ impl AppendStaging {
         }
         cursor.entry_count = entry_idx + 1;
         active.buckets[bucket].store(entry_idx, Ordering::Release);
-        Ok(TombstoneAppend::Appended)
+        Ok(TombstoneAppend::Appended {
+            previous_entries,
+            current_entries: cursor.unflushed_entries(),
+            previous_bytes,
+            current_bytes: cursor.unflushed_bytes_with_footer(),
+        })
     }
 
     /// Snapshots a partial flush for `drain()` or periodic flush without
@@ -2205,10 +2263,10 @@ mod tests {
         );
 
         // Append tombstone; volatile lookup must return Deleted.
-        assert_eq!(
+        assert!(matches!(
             staging.append_tombstone(0, hash, 1, 1, 12).unwrap(),
-            TombstoneAppend::Appended
-        );
+            TombstoneAppend::Appended { .. }
+        ));
         assert_eq!(
             staging.lookup_volatile(0, hash, key, |v, s| (v.to_vec(), s)),
             VolatileLookup::Deleted
@@ -2350,10 +2408,10 @@ mod tests {
 
         // Delete lands while `flushing` is active, placing a tombstone in the
         // otherwise empty `active` MemTable (physical_record_count == 0).
-        assert_eq!(
+        assert!(matches!(
             staging.append_tombstone(0, hash, 2, 2, 11).unwrap(),
-            TombstoneAppend::Appended
-        );
+            TombstoneAppend::Appended { .. }
+        ));
         assert_eq!(
             staging.lookup_volatile(0, hash, key, |v, s| (v.to_vec(), s)),
             VolatileLookup::Deleted
@@ -3100,5 +3158,34 @@ mod tests {
         for reader in readers {
             reader.join().unwrap();
         }
+    }
+
+    #[test]
+    fn consecutive_same_hash_tombstones_coalesce_at_bucket_head() {
+        let region_bytes = 64 * 1024;
+        let managed = managed_memory(4 * 1024 * 1024);
+        let staging =
+            AppendStaging::try_new(1, region_bytes, region_bytes as u64, &managed).unwrap();
+        let hash = hash_key(1, b"coalesced-del");
+
+        for seqno in 1_u64..=200 {
+            let outcome = staging
+                .force_append_tombstone(0, hash, 1, 1, seqno)
+                .unwrap();
+            assert!(!matches!(
+                outcome,
+                TombstoneAppend::NotNeeded | TombstoneAppend::NeedsSeal
+            ));
+        }
+
+        let snap = staging.shard_fill_snapshot(0).unwrap().unwrap();
+        assert_eq!(
+            snap.records, 1,
+            "consecutive same-hash tombstones must coalesce in place at bucket head"
+        );
+        assert_eq!(
+            staging.lookup_volatile(0, hash, b"coalesced-del", |v, s| (v.to_vec(), s)),
+            VolatileLookup::Deleted
+        );
     }
 }
