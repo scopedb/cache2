@@ -1005,6 +1005,9 @@ impl MemoryStore {
             if let Some(index) = existing {
                 shard.remove_slot(index);
             }
+            shard.record_invalidation(hash, seqno);
+            drop(shard);
+            self.record_insert(MemoryInsertResult::bypassed(0));
             return false;
         }
         if charged_bytes > self.max_entry_bytes {
@@ -2086,6 +2089,37 @@ mod tests {
             one_slot_wrap.publish(hash, key, b"new-2k", 200),
             "fresh monotonic publish above floor must still succeed"
         );
+
+        // Case 8: A put that reserved `seqno = 100` before 65 unrelated deletes
+        // raised `evicted_invalidation_floor` to 102 must still record its
+        // invalidation on `publish` so a concurrent L2 read of `seqno = 50`
+        // (with a post-delete token) cannot resurrect into L1.
+        let store_p1 = store_with_policy(4096, 1, L1EvictionPolicy::default());
+        for i in 1_u64..=65 {
+            assert!(store_p1.delete(hash.wrapping_add(i), b"other", 100 + i));
+        }
+        let MemoryLookup::Miss(post_delete_token) = store_p1.lookup(hash, key) else {
+            panic!("key absent from L1 must miss");
+        };
+        assert!(!store_p1.publish(hash, key, b"new100", 100));
+        assert_eq!(store_p1.metrics_snapshot().bypasses, 1);
+        assert!(
+            store_p1
+                .promote(post_delete_token, hash, key, b"old-50", 50)
+                .is_none(),
+            "stale L2 promote must be blocked after publish rejected by evicted_invalidation_floor"
+        );
+        assert_miss(&store_p1, hash, key);
+        // Fresh lookup of `seqno = 100` after the bypassed publish can still promote.
+        let MemoryLookup::Miss(fresh_after_p1) = store_p1.lookup(hash, key) else {
+            panic!("bypassed key must still miss L1");
+        };
+        assert!(
+            store_p1
+                .promote(fresh_after_p1, hash, key, b"new100", 100)
+                .is_some(),
+            "fresh get of seqno 100 must still be allowed to promote into L1"
+        );
     }
 
     #[test]
@@ -2114,6 +2148,7 @@ mod tests {
                 let mut min_valid_seqno: [u64; KEY_COUNT] = [0; KEY_COUNT];
                 let mut delayed_promotes: Vec<(MemoryReadToken, usize, u64)> = Vec::new();
                 let mut preempted_publishes: Vec<(usize, u64)> = Vec::new();
+                let mut reserved_unencoded: Vec<(usize, u64)> = Vec::new();
                 let mut next_seqno = 1_u64;
                 let mut rng = 0x5eed_cafe_u64
                     ^ (policy_idx as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
@@ -2142,17 +2177,25 @@ mod tests {
                     let op = next_u64(&mut rng) % 100;
 
                     match op {
-                        // Fresh put (either immediate publish or preempted before touching L1).
+                        // Fresh put: immediate publish, preempted publish after L2
+                        // encode, or preempted between `reserve_append` and
+                        // `encode_reserved` (so concurrent reads can still see
+                        // the older L2 value after intervening ring wraps).
                         0..=29 => {
                             let seq = next_seqno;
                             next_seqno += 1;
-                            l2_latest[k] = Some(seq);
-                            if next_u64(&mut rng).is_multiple_of(3) {
-                                preempted_publishes.push((k, seq));
+                            let mode = next_u64(&mut rng) % 4;
+                            if mode == 0 {
+                                reserved_unencoded.push((k, seq));
                             } else {
-                                let val = seq.to_le_bytes();
-                                let _ = store.publish(hash, &key, &val, seq);
-                                min_valid_seqno[k] = min_valid_seqno[k].max(seq);
+                                l2_latest[k] = Some(seq);
+                                if mode == 1 {
+                                    preempted_publishes.push((k, seq));
+                                } else {
+                                    let val = seq.to_le_bytes();
+                                    let _ = store.publish(hash, &key, &val, seq);
+                                    min_valid_seqno[k] = min_valid_seqno[k].max(seq);
+                                }
                             }
                         }
                         // Fresh put_l2 (invalidate strictly older L1 entries).
@@ -2198,9 +2241,22 @@ mod tests {
                                 let _ = store.promote(token, phash, &pkey, &val, read_seq);
                             }
                         }
-                        // Drain one preempted publish.
+                        // Drain one preempted publish or finish one reserved-unencoded put.
                         _ => {
-                            if !preempted_publishes.is_empty() {
+                            if !reserved_unencoded.is_empty()
+                                && next_u64(&mut rng).is_multiple_of(2)
+                            {
+                                let idx = (next_u64(&mut rng) as usize) % reserved_unencoded.len();
+                                let (pk, staged_seq) = reserved_unencoded.swap_remove(idx);
+                                let pkey = (pk as u64).to_le_bytes();
+                                let phash = ((pk as u64 + 1) << 32) | (pk as u64 + 1);
+                                if l2_latest[pk].is_none_or(|cur| staged_seq > cur) {
+                                    l2_latest[pk] = Some(staged_seq);
+                                }
+                                let val = staged_seq.to_le_bytes();
+                                let _ = store.publish(phash, &pkey, &val, staged_seq);
+                                min_valid_seqno[pk] = min_valid_seqno[pk].max(staged_seq);
+                            } else if !preempted_publishes.is_empty() {
                                 let idx = (next_u64(&mut rng) as usize) % preempted_publishes.len();
                                 let (pk, staged_seq) = preempted_publishes.swap_remove(idx);
                                 let pkey = (pk as u64).to_le_bytes();
@@ -2215,8 +2271,18 @@ mod tests {
                     check_all_residents(&store, &min_valid_seqno, step);
                 }
 
-                // Drain every remaining delayed promote and preempted publish; none
-                // may ever resurrect a deleted or superseded entry.
+                // Drain every remaining reserved put, preempted publish, and delayed promote.
+                for (pk, staged_seq) in reserved_unencoded {
+                    let pkey = (pk as u64).to_le_bytes();
+                    let phash = ((pk as u64 + 1) << 32) | (pk as u64 + 1);
+                    if l2_latest[pk].is_none_or(|cur| staged_seq > cur) {
+                        l2_latest[pk] = Some(staged_seq);
+                    }
+                    let val = staged_seq.to_le_bytes();
+                    let _ = store.publish(phash, &pkey, &val, staged_seq);
+                    min_valid_seqno[pk] = min_valid_seqno[pk].max(staged_seq);
+                    check_all_residents(&store, &min_valid_seqno, STEPS);
+                }
                 for (pk, staged_seq) in preempted_publishes {
                     let pkey = (pk as u64).to_le_bytes();
                     let phash = ((pk as u64 + 1) << 32) | (pk as u64 + 1);
