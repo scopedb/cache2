@@ -460,6 +460,14 @@ impl RegionManager {
         Ok(())
     }
 
+    /// Returns true when eagerly rotating a full Active Region leaves at least
+    /// `ahead_watermark` Free Regions so the rotation does not immediately
+    /// trigger reclaim eviction of the just-written Region on minimal
+    /// (`append_shards + 1`) geometries.
+    pub fn can_eager_rotate(&self) -> bool {
+        self.free_regions.len() > self.ahead_watermark()
+    }
+
     /// Allocates one process-local ordering version. Sequence exhaustion is a
     /// terminal condition for the current cache identity; `u64::MAX` is never
     /// issued because clean metadata reserves it as invalid.

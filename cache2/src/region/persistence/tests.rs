@@ -2678,8 +2678,9 @@ fn guarded_canonical_reinsert_prevents_delete_resurrection_and_stale_put_l2_shad
             .unwrap()
             .is_none()
     );
-    let DeleteOutcome::Deleted(del_seq_1) =
-        regions.try_delete_value(&staging, hash_del_empty).unwrap()
+    let DeleteOutcome::Deleted {
+        seqno: del_seq_1, ..
+    } = regions.try_delete_value(&staging, hash_del_empty).unwrap()
     else {
         panic!("expected empty-active delete to succeed");
     };
@@ -2695,7 +2696,9 @@ fn guarded_canonical_reinsert_prevents_delete_resurrection_and_stale_put_l2_shad
         .storage()
         .write_hash_partition(hash_del_contended)
         .unwrap();
-    let DeleteOutcome::Deleted(del_seq_2) = regions
+    let DeleteOutcome::Deleted {
+        seqno: del_seq_2, ..
+    } = regions
         .try_delete_value(&staging, hash_del_contended)
         .unwrap()
     else {
@@ -2743,7 +2746,9 @@ fn guarded_canonical_reinsert_prevents_delete_resurrection_and_stale_put_l2_shad
             .unwrap()
             .is_some()
     );
-    let DeleteOutcome::Deleted(del_seq_3) = regions
+    let DeleteOutcome::Deleted {
+        seqno: del_seq_3, ..
+    } = regions
         .try_delete_value(&staging, hash_del_nonempty)
         .unwrap()
     else {
@@ -3747,6 +3752,135 @@ fn mixed_small_and_64k_records_reclaim_and_hot_reinsert() {
         hot_large_val.as_slice()
     );
     reopened.close_fast().unwrap();
+}
+
+#[test]
+fn footerless_single_delete_after_partial_flush_never_silently_drops_delete() {
+    use crate::region::DeleteOutcome;
+
+    let directory = TestDirectory::new("footerless-partial-delete-red");
+    let region_size = 4096_u64;
+    let data = DataSuperblock {
+        geometry: DataGeometry {
+            data_file_len: DataGeometry::expected_file_len(region_size, 4).unwrap(),
+            region_size,
+            region_count: 4,
+        },
+        ..test_data_superblock()
+    };
+    let (file, _) = FaultFile::open(&directory.paths.data).unwrap();
+    file.set_len(data.geometry.data_file_len).unwrap();
+    let engine = IoEngine::for_test(Arc::new(file), 1).unwrap();
+    let regions = RegionStore::from_recovery(
+        PartitionedIndexStorage::anonymous(64).unwrap(),
+        empty_region_metadata(data, 64, 1).unwrap(),
+    )
+    .unwrap();
+    let managed_memory = data_path_memory();
+    let staging =
+        AppendStaging::try_new(1, region_size as usize, region_size, &managed_memory).unwrap();
+
+    // Stage a FooterlessSingle record (`region_size - 32`).
+    let key = b"footerless-k";
+    let val = vec![0x42_u8; (region_size as usize) - 32 - RECORD_HEADER_SIZE - key.len()];
+    let rec_bytes = required_record_bytes(key.len(), val.len()).unwrap();
+    assert_eq!(u64::from(rec_bytes), region_size - 32);
+    let hash = hash_key(data.hash_seed, key);
+    assert!(matches!(
+        regions
+            .try_stage_value(&staging, 0, hash, rec_bytes, key, &val)
+            .unwrap(),
+        RegionStageValue::Staged {
+            footerless_full: true,
+            ..
+        }
+    ));
+
+    // Flush via Partial so `flushed_entry_count == 1` and `RegionIndex` holds `hash`.
+    let recovery = IoRecovery::new(None);
+    let attempt = BackgroundIoAttempt::new(&recovery, None);
+    let flushed = regions
+        .flush_staging_shard(&staging, &engine, 0, FlushMode::Partial, attempt)
+        .unwrap();
+    assert!(flushed.is_some());
+    assert!(regions.lookup_snapshot(hash).is_some());
+
+    // Under RegionIndex partition contention, `try_delete_value` MUST NOT set
+    // `single_record_deleted` and return `Deleted`; it must require rotation.
+    let held = regions.index.storage().write_hash_partition(hash).unwrap();
+    let outcome = regions.try_delete_value(&staging, hash).unwrap();
+    drop(held);
+    assert!(
+        matches!(
+            outcome,
+            DeleteOutcome::NeedsRotation { shard_id: 0 } | DeleteOutcome::Contended
+        ),
+        "contended delete after Partial flush of FooterlessSingle must not silently report Deleted: {outcome:?}"
+    );
+}
+
+#[test]
+fn contended_delete_tombstone_wakes_worker_and_flushes_without_drain() {
+    let directory = TestDirectory::new("contended-tombstone-wakes-worker");
+    let region_size = 64 * 1024_u64;
+    let data = DataSuperblock {
+        generation: 1,
+        cache_uuid: persistent_id(0xa1),
+        data_identity: persistent_id(0xa2),
+        hash_seed: 0x0f1e_2d3c_4b5a_6978,
+        geometry: DataGeometry {
+            data_file_len: DataGeometry::expected_file_len(region_size, 4).unwrap(),
+            region_size,
+            region_count: 4,
+        },
+        storage_fingerprint: 0xa1a2_0001,
+    };
+    let options = RuntimeOptions {
+        append_shards: 1,
+        l1_capacity_bytes: 0,
+        write_flush_threshold_bytes: 4096,
+        io_engine: IoEngineOptions::Posix(PosixIoOptions {
+            read_workers: 1,
+            write_workers: 1,
+            reclaim_workers: 1,
+            ..PosixIoOptions::default()
+        }),
+        ..RuntimeOptions::default()
+    };
+    let mut session =
+        CacheSession::for_test_with_options(directory.paths.clone(), data, 256, options).unwrap();
+
+    {
+        let runtime = session.runtime().unwrap().clone();
+        let key = b"wake-del-key";
+        let hash = hash_key(data.hash_seed, key);
+        eventually_admitted(|| runtime.put_l2(key, b"value"));
+        runtime.drain().unwrap();
+        assert!(runtime.regions().lookup_snapshot(hash).is_some());
+
+        // Hold partition write lock so delete stages a tombstone onto the idle shard.
+        let held = runtime
+            .regions()
+            .index
+            .storage()
+            .write_hash_partition(hash)
+            .unwrap();
+        runtime.delete(key).unwrap();
+        drop(held);
+
+        // Without calling `drain()` or any further `put()`, the background append
+        // worker MUST wake up and flush the staged tombstone to clear `RegionIndex`.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while runtime.regions().lookup_snapshot(hash).is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "staged PartitionBusy tombstone was never flushed by idle append worker"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    session.close_fast().unwrap();
 }
 
 #[cfg(feature = "test-utils")]

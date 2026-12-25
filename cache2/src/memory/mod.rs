@@ -71,6 +71,16 @@ const MAX_BUDGET_CAS_ATTEMPTS: usize = 8;
 /// Bridge a concurrent lookup's short critical section without waiting behind
 /// mutation work; exhausted attempts still fall through to L2 immediately.
 const DEFAULT_L1_LOOKUP_ATTEMPTS: usize = 4;
+/// Fixed per-shard ring tracking recent invalidations (`delete`, `put_l2`, and
+/// oversized L1 bypasses) so preempted publishes or delayed promotions cannot
+/// resurrect stale values into L1 (`64 * 16 B = 1 KiB/shard`).
+const RECENT_INVALIDATION_SLOTS: usize = 64;
+
+#[derive(Clone, Copy, Default)]
+struct InvalidationRecord {
+    hash: u64,
+    min_live_seqno: u64,
+}
 
 struct MemoryBudget {
     capacity_bytes: usize,
@@ -338,6 +348,11 @@ struct MemoryShard {
     free_head: u32,
     free_count: usize,
     resident_bytes: usize,
+    invalidation_epoch: u64,
+    ring_writes: u64,
+    evicted_invalidation_floor: u64,
+    recent_invalidations: Box<[InvalidationRecord]>,
+    recent_invalidation_cursor: usize,
 }
 
 impl MemoryShard {
@@ -371,6 +386,21 @@ impl MemoryShard {
             };
             *slot = PolicySlot::new_free(next);
         }
+        let recent_invalidation_len = if maximum_entries == 0 {
+            0
+        } else {
+            RECENT_INVALIDATION_SLOTS
+        };
+        let mut recent_invalidations = Vec::new();
+        recent_invalidations
+            .try_reserve_exact(recent_invalidation_len)
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    "cannot allocate L1 invalidation ring",
+                )
+            })?;
+        recent_invalidations.resize(recent_invalidation_len, InvalidationRecord::default());
         Ok(Self {
             budget,
             eviction: EvictionState::new(eviction_policy, capacity_bytes, maximum_entries)?,
@@ -384,7 +414,57 @@ impl MemoryShard {
             },
             free_count: maximum_entries,
             resident_bytes: 0,
+            invalidation_epoch: 0,
+            ring_writes: 0,
+            evicted_invalidation_floor: 0,
+            recent_invalidations: recent_invalidations.into_boxed_slice(),
+            recent_invalidation_cursor: 0,
         })
+    }
+
+    fn record_invalidation(&mut self, hash: u64, min_live_seqno: u64) {
+        self.invalidation_epoch = self.invalidation_epoch.wrapping_add(1);
+        self.record_hash_floor(hash, min_live_seqno);
+    }
+
+    /// Appends `(hash, min_live_seqno)` into the fixed FIFO invalidation ring
+    /// in O(1), advancing `evicted_invalidation_floor` whenever a populated
+    /// slot is overwritten.
+    ///
+    /// Pure FIFO ordering establishes two invariants:
+    /// 1. Any entry written at `ring_writes = t` remains in the ring while `shard.ring_writes - t <
+    ///    RECENT_INVALIDATION_SLOTS`, so `promote` need only check the ring plus `ring_writes -
+    ///    token.ring_writes < 64`.
+    /// 2. Any entry overwritten out of the ring raises `evicted_invalidation_floor`, so a preempted
+    ///    `publish` with an older `seqno` is always rejected even after arbitrarily many ring
+    ///    wraps.
+    fn record_hash_floor(&mut self, hash: u64, min_live_seqno: u64) {
+        if self.recent_invalidations.is_empty() || min_live_seqno == 0 {
+            return;
+        }
+        let cursor = self.recent_invalidation_cursor;
+        let overwritten = self.recent_invalidations[cursor];
+        if overwritten.min_live_seqno != 0 {
+            self.evicted_invalidation_floor = self
+                .evicted_invalidation_floor
+                .max(overwritten.min_live_seqno);
+        }
+        self.recent_invalidations[cursor] = InvalidationRecord {
+            hash,
+            min_live_seqno,
+        };
+        self.recent_invalidation_cursor = (cursor + 1) % self.recent_invalidations.len();
+        self.ring_writes = self.ring_writes.wrapping_add(1);
+    }
+
+    fn is_invalidated(&self, hash: u64, seqno: u64) -> bool {
+        self.recent_invalidations.iter().any(|record| {
+            record.min_live_seqno != 0 && record.hash == hash && seqno < record.min_live_seqno
+        })
+    }
+
+    fn is_publish_invalidated(&self, hash: u64, seqno: u64) -> bool {
+        seqno < self.evicted_invalidation_floor || self.is_invalidated(hash, seqno)
     }
 
     fn find(&self, hash: u64, key: &[u8]) -> Option<usize> {
@@ -525,6 +605,9 @@ impl MemoryShard {
         let value =
             self.remove_slot_after_policy(entry.index, entry.policy.hash(), entry.transfers_charge);
         if record_eviction {
+            if let Some(evicted) = &value {
+                self.record_hash_floor(entry.policy.hash(), evicted.seqno());
+            }
             self.eviction.commit_eviction(entry.policy);
         }
         value
@@ -740,6 +823,8 @@ impl MemoryInsertResult {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MemoryReadToken {
     shard_id: usize,
+    invalidation_epoch: Option<u64>,
+    ring_writes: u64,
 }
 
 pub enum MemoryLookup {
@@ -877,10 +962,18 @@ impl MemoryStore {
                 .ok_or_else(|| invalid_memory_layout("L1 slot memory layout overflow"))?;
             let directory = FixedPrehashedMap::allocation_bytes(shard_entries)?;
             let eviction = EvictionState::allocation_bytes(eviction_policy, shard_entries)?;
+            let invalidation_ring = if shard_entries == 0 {
+                0
+            } else {
+                RECENT_INVALIDATION_SLOTS
+                    .checked_mul(size_of::<InvalidationRecord>())
+                    .ok_or_else(|| invalid_memory_layout("L1 invalidation ring layout overflow"))?
+            };
             total = total
                 .checked_add(fixed_slots)
                 .and_then(|bytes| bytes.checked_add(directory))
                 .and_then(|bytes| bytes.checked_add(eviction))
+                .and_then(|bytes| bytes.checked_add(invalidation_ring))
                 .ok_or_else(|| invalid_memory_layout("L1 metadata memory layout overflow"))?;
         }
         Ok(total)
@@ -908,15 +1001,25 @@ impl MemoryStore {
         }) {
             return true;
         }
+        if shard.is_publish_invalidated(hash, seqno) {
+            if let Some(index) = existing {
+                shard.remove_slot(index);
+            }
+            return false;
+        }
         if charged_bytes > self.max_entry_bytes {
             if let Some(index) = existing {
                 shard.remove_slot(index);
             }
+            shard.record_invalidation(hash, seqno);
             drop(shard);
             self.record_insert(MemoryInsertResult::bypassed(0));
             return false;
         }
         let result = shard.insert(hash, key, value, seqno, charged_bytes, existing);
+        if !result.inserted() && existing.is_none() {
+            shard.record_invalidation(hash, seqno);
+        }
         drop(shard);
         self.record_insert(result);
         result.inserted()
@@ -933,6 +1036,7 @@ impl MemoryStore {
             self.record_insert(MemoryInsertResult::bypassed(0));
             return false;
         };
+        shard.record_invalidation(hash, seqno.saturating_add(1));
         let Some(index) = shard.find(hash, key) else {
             return true;
         };
@@ -946,10 +1050,56 @@ impl MemoryStore {
         true
     }
 
+    /// Best-effort exact-key cleanup for an L2-only write (`put_l2`) at
+    /// `seqno`. Evicts any strictly older resident entry and blocks stale
+    /// promotions/publishes (`< seqno`), while allowing a subsequent `get`
+    /// reading `seqno` itself to promote into L1.
+    pub fn invalidate_older(&self, hash: u64, key: &[u8], seqno: u64) -> bool {
+        if self.entry_capacity == 0 {
+            return true;
+        }
+        let shard_id = self.route(hash);
+        let Some(mut shard) = self.try_lock_shard(shard_id) else {
+            self.record_insert(MemoryInsertResult::bypassed(0));
+            return false;
+        };
+        shard.record_invalidation(hash, seqno);
+        let Some(index) = shard.find(hash, key) else {
+            return true;
+        };
+        if shard.slots[index]
+            .as_ref()
+            .is_some_and(|entry| entry.value.seqno() >= seqno)
+        {
+            return true;
+        }
+        shard.remove_slot(index);
+        true
+    }
+
+    #[cfg(all(test, feature = "test-utils"))]
+    pub fn evict_for_test(&self, hash: u64, key: &[u8]) -> bool {
+        if self.entry_capacity == 0 {
+            return true;
+        }
+        let shard_id = self.route(hash);
+        let Some(mut shard) = self.try_lock_shard(shard_id) else {
+            return false;
+        };
+        if let Some(index) = shard.find(hash, key) {
+            shard.remove_slot(index);
+        }
+        true
+    }
+
     pub fn lookup(&self, hash: u64, key: &[u8]) -> MemoryLookup {
         let shard_id = self.route(hash);
         if self.entry_capacity == 0 {
-            return MemoryLookup::Miss(MemoryReadToken { shard_id });
+            return MemoryLookup::Miss(MemoryReadToken {
+                shard_id,
+                invalidation_epoch: None,
+                ring_writes: 0,
+            });
         }
         let mut attempts = 1;
         let mut shard = loop {
@@ -960,12 +1110,20 @@ impl MemoryStore {
                     spin_loop();
                 }
                 Err(TryLockError::WouldBlock | TryLockError::Poisoned(_)) => {
-                    return MemoryLookup::Miss(MemoryReadToken { shard_id });
+                    return MemoryLookup::Miss(MemoryReadToken {
+                        shard_id,
+                        invalidation_epoch: None,
+                        ring_writes: 0,
+                    });
                 }
             }
         };
         let Some(index) = shard.find(hash, key) else {
-            return MemoryLookup::Miss(MemoryReadToken { shard_id });
+            return MemoryLookup::Miss(MemoryReadToken {
+                shard_id,
+                invalidation_epoch: Some(shard.invalidation_epoch),
+                ring_writes: shard.ring_writes,
+            });
         };
         let shard = &mut *shard;
         shard.eviction.record_hit(&mut shard.policy_slots, index);
@@ -1014,6 +1172,19 @@ impl MemoryStore {
                     .value
                     .clone(),
             );
+        }
+        if existing.is_none()
+            && (token.invalidation_epoch != Some(shard.invalidation_epoch)
+                || shard.ring_writes.wrapping_sub(token.ring_writes)
+                    >= RECENT_INVALIDATION_SLOTS as u64)
+        {
+            return None;
+        }
+        if shard.is_invalidated(hash, seqno) {
+            if let Some(index) = existing {
+                shard.remove_slot(index);
+            }
+            return None;
         }
         let result = shard.insert(hash, key, value, seqno, charged_bytes, existing);
         let promoted = result.slot.map(|packed_index| {
@@ -1762,5 +1933,319 @@ mod tests {
             s3fifo.metadata_bytes > clock.metadata_bytes,
             "S3-FIFO ghost and queue metadata must be included in the memory plan"
         );
+    }
+
+    #[test]
+    fn stale_promote_and_publish_cannot_resurrect_after_delete_or_oversized_bypass() {
+        let store = store(2 * DEFAULT_L1_ENTRY_LIMIT, 1);
+        let hash = 0x1234_5678_9abc_def0;
+        let key = b"race-key";
+
+        // Case 1: L1 miss captures token before delete(11); delayed L2 promote(10) must be
+        // rejected.
+        let MemoryLookup::Miss(stale_token) = store.lookup(hash, key) else {
+            panic!("empty L1 must miss");
+        };
+        assert!(store.delete(hash, key, 11));
+        assert!(
+            store
+                .promote(stale_token, hash, key, b"old-10", 10)
+                .is_none(),
+            "stale L2 promote after delete must not resurrect deleted key into L1"
+        );
+        assert_miss(&store, hash, key);
+
+        // Case 2: Epoch check still rejects stale token even after > 64 unrelated deletes wrap the
+        // ring.
+        let MemoryLookup::Miss(epoch_token) = store.lookup(hash, key) else {
+            panic!("deleted key must miss");
+        };
+        assert!(store.delete(hash, key, 20));
+        for other in 1_u64..=80 {
+            assert!(store.delete(hash.wrapping_add(other), b"other", 20 + other));
+        }
+        assert!(
+            store
+                .promote(epoch_token, hash, key, b"old-19", 19)
+                .is_none(),
+            "invalidation_epoch must still block stale promote after ring wrap"
+        );
+        assert_miss(&store, hash, key);
+
+        // Case 3: Preempted put(10) arriving at publish after delete(110) must not resurrect into
+        // L1.
+        assert!(store.delete(hash, key, 110));
+        assert!(
+            !store.publish(hash, key, b"preempted-109", 109),
+            "preempted publish older than recent delete must be rejected"
+        );
+        assert_miss(&store, hash, key);
+
+        // Newer publish(111) still succeeds.
+        assert!(store.publish(hash, key, b"fresh-111", 111));
+        assert!(matches!(
+            store.lookup(hash, key),
+            MemoryLookup::Hit(value) if value.as_ref() == b"fresh-111"
+        ));
+
+        // Case 4: Oversized publish(120) evicts resident entry and invalidates older
+        // promotes/publishes.
+        let oversized =
+            vec![0xab; DEFAULT_L1_ENTRY_LIMIT - MEMORY_ENTRY_OVERHEAD_BYTES - key.len() + 1];
+        assert!(!store.publish(hash, key, &oversized, 120));
+        assert_miss(&store, hash, key);
+        assert!(
+            !store.publish(hash, key, b"old-119", 119),
+            "publish older than oversized L1 bypass must be rejected"
+        );
+        assert_miss(&store, hash, key);
+
+        // Case 5: Normal capacity eviction records a per-hash seqno floor so an
+        // in-flight promote or preempted publish cannot resurrect a superseded value,
+        // while a fresh get of the evicted seqno can still re-promote.
+        let one_slot = MemoryStore::new(
+            MEMORY_ENTRY_OVERHEAD_BYTES + key.len() + 6,
+            1,
+            1,
+            L1EvictionPolicy::Clock,
+            true,
+        )
+        .unwrap();
+        let MemoryLookup::Miss(pre_evict_token) = one_slot.lookup(hash, key) else {
+            panic!("empty one-slot L1 must miss");
+        };
+        assert!(one_slot.publish(hash, key, b"new-20", 20));
+        assert!(one_slot.publish(hash.wrapping_add(1), b"other-k!", b"val-21", 21));
+        assert!(
+            one_slot
+                .promote(pre_evict_token, hash, key, b"old-10", 10)
+                .is_none(),
+            "stale promote older than evicted seqno must be rejected"
+        );
+        assert!(
+            !one_slot.publish(hash, key, b"old-10", 10),
+            "preempted publish older than evicted seqno must be rejected"
+        );
+        let MemoryLookup::Miss(fresh_token) = one_slot.lookup(hash, key) else {
+            panic!("evicted key must miss before re-promotion");
+        };
+        assert!(
+            one_slot
+                .promote(fresh_token, hash, key, b"new-20", 20)
+                .is_some(),
+            "fresh get of the evicted seqno must still be allowed to promote"
+        );
+
+        // Case 6: Ring wrap (> 64 evictions) still blocks a pre-eviction promote
+        // while allowing a fresh lookup of a cold L2 key (`seqno = 5`) to promote.
+        let one_slot_wrap = MemoryStore::new(
+            MEMORY_ENTRY_OVERHEAD_BYTES + key.len() + 6,
+            1,
+            1,
+            L1EvictionPolicy::Clock,
+            true,
+        )
+        .unwrap();
+        let MemoryLookup::Miss(old_wrap_token) = one_slot_wrap.lookup(hash, key) else {
+            panic!("empty L1 must miss");
+        };
+        assert!(one_slot_wrap.publish(hash, key, b"new-20", 20));
+        for i in 1_u64..=70 {
+            assert!(one_slot_wrap.publish(hash.wrapping_add(i), b"other-k!", b"val-xx", 20 + i));
+        }
+        assert!(
+            one_slot_wrap
+                .promote(old_wrap_token, hash, key, b"old-10", 10)
+                .is_none(),
+            "stale promote must remain blocked even after > 64 evictions wrap the ring"
+        );
+        // Fresh lookup of an older live cold key (`seqno = 5`) still promotes cleanly.
+        let cold_hash = hash.wrapping_add(999);
+        let MemoryLookup::Miss(cold_token) = one_slot_wrap.lookup(cold_hash, b"cold-key") else {
+            panic!("cold key must miss");
+        };
+        assert!(
+            one_slot_wrap
+                .promote(cold_token, cold_hash, b"cold-key", b"cold-5", 5)
+                .is_some(),
+            "fresh get of an old live L2 key must still promote after prior evictions"
+        );
+
+        // Case 7: Preempted publish arriving after delete + > 64 evictions/deletes
+        // wrap the ring is still blocked by `evicted_invalidation_floor`.
+        assert!(one_slot_wrap.delete(hash, key, 100));
+        for i in 1_u64..=70 {
+            assert!(one_slot_wrap.publish(hash.wrapping_add(i), b"other-k!", b"val-xx", 100 + i));
+        }
+        assert!(
+            !one_slot_wrap.publish(hash, key, b"old-99", 99),
+            "preempted publish older than overwritten ring tombstone must be rejected"
+        );
+        assert_miss(&one_slot_wrap, hash, key);
+        assert!(
+            one_slot_wrap.publish(hash, key, b"new-2k", 200),
+            "fresh monotonic publish above floor must still succeed"
+        );
+    }
+
+    #[test]
+    fn randomized_memory_store_never_resurrects_deleted_or_stale_values_across_ring_wraps() {
+        const KEY_COUNT: usize = 12;
+        const STEPS: usize = 1500;
+
+        fn next_u64(state: &mut u64) -> u64 {
+            let mut x = *state;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *state = x;
+            x
+        }
+
+        for (policy_idx, policy) in L1_EVICTION_POLICIES.into_iter().enumerate() {
+            // Test both a tiny 2-slot shard (constant eviction churn) and a
+            // roomy KEY_COUNT-slot shard (residents survive across 64-slot
+            // invalidation-ring wraps).
+            for slot_count in [2_usize, KEY_COUNT] {
+                let entry_bytes = MEMORY_ENTRY_OVERHEAD_BYTES + 8 + 8;
+                let store = MemoryStore::new(entry_bytes * slot_count, slot_count, 1, policy, true)
+                    .unwrap();
+                let mut l2_latest: [Option<u64>; KEY_COUNT] = [None; KEY_COUNT];
+                let mut min_valid_seqno: [u64; KEY_COUNT] = [0; KEY_COUNT];
+                let mut delayed_promotes: Vec<(MemoryReadToken, usize, u64)> = Vec::new();
+                let mut preempted_publishes: Vec<(usize, u64)> = Vec::new();
+                let mut next_seqno = 1_u64;
+                let mut rng = 0x5eed_cafe_u64
+                    ^ (policy_idx as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    ^ (slot_count as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+
+                let check_all_residents = |store: &MemoryStore,
+                                           min_valid: &[u64; KEY_COUNT],
+                                           step: usize| {
+                    for (check_k, &floor) in min_valid.iter().enumerate() {
+                        let ckey = (check_k as u64).to_le_bytes();
+                        let chash = ((check_k as u64 + 1) << 32) | (check_k as u64 + 1);
+                        if let MemoryLookup::Hit(hit) = store.lookup(chash, &ckey) {
+                            assert!(
+                                hit.seqno() >= floor,
+                                "policy={policy:?} step={step} key={check_k}: L1 resident {} fell below monotonic floor {floor}",
+                                hit.seqno()
+                            );
+                        }
+                    }
+                };
+
+                for step in 0..STEPS {
+                    let k = (next_u64(&mut rng) as usize) % KEY_COUNT;
+                    let key = (k as u64).to_le_bytes();
+                    let hash = ((k as u64 + 1) << 32) | (k as u64 + 1);
+                    let op = next_u64(&mut rng) % 100;
+
+                    match op {
+                        // Fresh put (either immediate publish or preempted before touching L1).
+                        0..=29 => {
+                            let seq = next_seqno;
+                            next_seqno += 1;
+                            l2_latest[k] = Some(seq);
+                            if next_u64(&mut rng).is_multiple_of(3) {
+                                preempted_publishes.push((k, seq));
+                            } else {
+                                let val = seq.to_le_bytes();
+                                let _ = store.publish(hash, &key, &val, seq);
+                                min_valid_seqno[k] = min_valid_seqno[k].max(seq);
+                            }
+                        }
+                        // Fresh put_l2 (invalidate strictly older L1 entries).
+                        30..=44 => {
+                            let seq = next_seqno;
+                            next_seqno += 1;
+                            l2_latest[k] = Some(seq);
+                            assert!(store.invalidate_older(hash, &key, seq));
+                            min_valid_seqno[k] = min_valid_seqno[k].max(seq);
+                        }
+                        // Fresh delete.
+                        45..=64 => {
+                            let seq = next_seqno;
+                            next_seqno += 1;
+                            l2_latest[k] = None;
+                            assert!(store.delete(hash, &key, seq));
+                            min_valid_seqno[k] = min_valid_seqno[k].max(seq + 1);
+                        }
+                        // Lookup (and enqueue delayed L2 promote on miss of a live key).
+                        65..=79 => match store.lookup(hash, &key) {
+                            MemoryLookup::Hit(hit) => {
+                                assert!(
+                                    hit.seqno() >= min_valid_seqno[k],
+                                    "policy={policy:?} step={step}: lookup returned stale/deleted value {} < {}",
+                                    hit.seqno(),
+                                    min_valid_seqno[k]
+                                );
+                            }
+                            MemoryLookup::Miss(token) => {
+                                if let Some(live_seq) = l2_latest[k] {
+                                    delayed_promotes.push((token, k, live_seq));
+                                }
+                            }
+                        },
+                        // Drain one delayed L2 promote.
+                        80..=89 => {
+                            if !delayed_promotes.is_empty() {
+                                let idx = (next_u64(&mut rng) as usize) % delayed_promotes.len();
+                                let (token, pk, read_seq) = delayed_promotes.swap_remove(idx);
+                                let pkey = (pk as u64).to_le_bytes();
+                                let phash = ((pk as u64 + 1) << 32) | (pk as u64 + 1);
+                                let val = read_seq.to_le_bytes();
+                                let _ = store.promote(token, phash, &pkey, &val, read_seq);
+                            }
+                        }
+                        // Drain one preempted publish.
+                        _ => {
+                            if !preempted_publishes.is_empty() {
+                                let idx = (next_u64(&mut rng) as usize) % preempted_publishes.len();
+                                let (pk, staged_seq) = preempted_publishes.swap_remove(idx);
+                                let pkey = (pk as u64).to_le_bytes();
+                                let phash = ((pk as u64 + 1) << 32) | (pk as u64 + 1);
+                                let val = staged_seq.to_le_bytes();
+                                let _ = store.publish(phash, &pkey, &val, staged_seq);
+                                min_valid_seqno[pk] = min_valid_seqno[pk].max(staged_seq);
+                            }
+                        }
+                    }
+
+                    check_all_residents(&store, &min_valid_seqno, step);
+                }
+
+                // Drain every remaining delayed promote and preempted publish; none
+                // may ever resurrect a deleted or superseded entry.
+                for (pk, staged_seq) in preempted_publishes {
+                    let pkey = (pk as u64).to_le_bytes();
+                    let phash = ((pk as u64 + 1) << 32) | (pk as u64 + 1);
+                    let val = staged_seq.to_le_bytes();
+                    let _ = store.publish(phash, &pkey, &val, staged_seq);
+                    min_valid_seqno[pk] = min_valid_seqno[pk].max(staged_seq);
+                    check_all_residents(&store, &min_valid_seqno, STEPS);
+                }
+                for (token, pk, read_seq) in delayed_promotes {
+                    let pkey = (pk as u64).to_le_bytes();
+                    let phash = ((pk as u64 + 1) << 32) | (pk as u64 + 1);
+                    let val = read_seq.to_le_bytes();
+                    let _ = store.promote(token, phash, &pkey, &val, read_seq);
+                    check_all_residents(&store, &min_valid_seqno, STEPS + 1);
+                }
+                for (check_k, expected_seq) in l2_latest.iter().enumerate() {
+                    let ckey = (check_k as u64).to_le_bytes();
+                    let chash = ((check_k as u64 + 1) << 32) | (check_k as u64 + 1);
+                    if let MemoryLookup::Hit(hit) = store.lookup(chash, &ckey) {
+                        assert_eq!(
+                            *expected_seq,
+                            Some(hit.seqno()),
+                            "policy={policy:?} slots={slot_count} final key={check_k}: resident {} != {:?}",
+                            hit.seqno(),
+                            expected_seq
+                        );
+                    }
+                }
+            }
+        }
     }
 }

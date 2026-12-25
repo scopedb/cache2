@@ -26,6 +26,7 @@ use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
 use std::sync::Barrier;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
@@ -1896,4 +1897,378 @@ async fn footerless_single_record_delete_during_flush_never_resurrects() {
     assert_eq!(reopened.startup_mode(), StartupMode::Warm);
     assert!(reopened.get(key).await.unwrap().is_none());
     reopened.close_fast().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_l2_get_vs_delete_and_put_l2_never_resurrects_into_l1() {
+    const KEYS: usize = 64;
+    let files = TestCache::new("l2-get-vs-delete-l1-resurrect");
+    let mut storage_options = StorageOptions::new(8 * 64 * 1024);
+    storage_options.region_size_bytes = 64 * 1024;
+    storage_options.expected_entries = Some(2048);
+    let storage = storage_options.build().unwrap();
+    let mut runtime = test_runtime_options(2, 2);
+    runtime.l1_capacity_bytes = 2 * 1024 * 1024;
+    runtime.l1_shards = 32;
+    let config = CacheConfig::new(storage, runtime).unwrap();
+
+    // Seed all keys into L2, warm-close, and warm-reopen so L1 starts completely empty.
+    let cache = Cache::open(&files.data, config.clone()).await.unwrap();
+    for i in 0..KEYS {
+        let key = format!("race-l1-{i:03}");
+        let val = vec![0x11_u8; 512];
+        eventually_admitted(|| cache.put_l2(&key, &val));
+    }
+    cache.close_warm().await.unwrap();
+
+    let cache = Arc::new(Cache::open(&files.data, config.clone()).await.unwrap());
+    assert_eq!(cache.startup_mode(), StartupMode::Warm);
+    let handle = Handle::current();
+    let start = Barrier::new(3);
+
+    thread::scope(|scope| {
+        let reader_a = Arc::clone(&cache);
+        let reader_b = Arc::clone(&cache);
+        let writer = Arc::clone(&cache);
+        let start_a = &start;
+        let start_b = &start;
+        let start_w = &start;
+        let h_a = handle.clone();
+        let h_b = handle.clone();
+
+        scope.spawn(move || {
+            start_a.wait();
+            for _ in 0..6 {
+                for i in 0..KEYS {
+                    let key = format!("race-l1-{i:03}");
+                    let _ = h_a.block_on(reader_a.get(&key)).unwrap();
+                }
+            }
+        });
+        scope.spawn(move || {
+            start_b.wait();
+            for _ in 0..6 {
+                for i in (0..KEYS).rev() {
+                    let key = format!("race-l1-{i:03}");
+                    let _ = h_b.block_on(reader_b.get(&key)).unwrap();
+                }
+            }
+        });
+        scope.spawn(move || {
+            start_w.wait();
+            for i in 0..KEYS {
+                let key = format!("race-l1-{i:03}");
+                if i.is_multiple_of(2) {
+                    eventually_admitted(|| writer.delete(&key));
+                } else {
+                    let new_val = vec![0x22_u8; 512];
+                    eventually_admitted(|| writer.put_l2(&key, &new_val));
+                }
+            }
+        });
+    });
+
+    cache.drain().await.unwrap();
+    let bypasses = cache.snapshot().unwrap().l1_bypasses;
+    if bypasses == 0 {
+        for i in 0..KEYS {
+            let key = format!("race-l1-{i:03}");
+            let observed = cache.get(&key).await.unwrap();
+            if i.is_multiple_of(2) {
+                assert!(
+                    observed.is_none(),
+                    "deleted key {key} must not resurrect in L1 after concurrent L2 get"
+                );
+            } else {
+                let value = observed.expect("put_l2 key must remain readable");
+                assert_eq!(
+                    value.as_ref(),
+                    &[0x22_u8; 512],
+                    "put_l2 key {key} must not be shadowed by stale L1 promotion"
+                );
+            }
+        }
+    }
+
+    cache.close_warm().await.unwrap();
+    let reopened = Cache::open(&files.data, config).await.unwrap();
+    assert_eq!(reopened.startup_mode(), StartupMode::Warm);
+    for i in 0..KEYS {
+        let key = format!("race-l1-{i:03}");
+        let observed = reopened.get(&key).await.unwrap();
+        if i.is_multiple_of(2) {
+            assert!(
+                observed.is_none(),
+                "deleted key {key} resurrected after warm reopen"
+            );
+        } else {
+            assert_eq!(observed.unwrap().as_ref(), &[0x22_u8; 512]);
+        }
+    }
+    reopened.close_fast().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn randomized_multithreaded_reference_map_linearizability_across_warm_reopens() {
+    const MAGIC: [u8; 4] = *b"C2RM";
+    const REGION_SIZE: u64 = 64 * 1024;
+    const KEY_COUNT: usize = 16;
+    const WORKERS: usize = 4;
+    const OPS_PER_WORKER: usize = 80;
+    const ROUNDS: usize = 3;
+
+    fn next_u64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    fn encode_ref_value(key_id: usize, version: u64, len: usize) -> Vec<u8> {
+        let total = len.max(16);
+        let mut buf = vec![((version.wrapping_mul(31) ^ (key_id as u64)) & 0xff) as u8; total];
+        buf[0..4].copy_from_slice(&MAGIC);
+        buf[4..8].copy_from_slice(&(key_id as u32).to_le_bytes());
+        buf[8..16].copy_from_slice(&version.to_le_bytes());
+        buf
+    }
+
+    fn validate_ref_value(key_id: usize, bytes: &[u8], max_version: u64) -> u64 {
+        assert!(bytes.len() >= 16, "value too short for key {key_id}");
+        assert_eq!(&bytes[0..4], &MAGIC, "corrupt value magic for key {key_id}");
+        let stored_key = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        assert_eq!(
+            stored_key, key_id,
+            "wrong-key hit: expected {key_id}, got {stored_key}"
+        );
+        let version = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        assert!(
+            version >= 1 && version <= max_version,
+            "impossible version {version} > {max_version} for key {key_id}"
+        );
+        let expected_fill = ((version.wrapping_mul(31) ^ (key_id as u64)) & 0xff) as u8;
+        assert!(
+            bytes[16..].iter().all(|&b| b == expected_fill),
+            "corrupt value payload bytes for key {key_id} version {version}"
+        );
+        version
+    }
+
+    let scenarios: [(&str, u32, usize, L1EvictionPolicy, u64); 3] = [
+        // Generous capacity (no reclaim): exact `Cache2 == ReferenceMap` for all live & deleted
+        // keys.
+        (
+            "l1-sieve-exact",
+            256,
+            2 * 1024 * 1024,
+            L1EvictionPolicy::Sieve,
+            0x5eed_0001,
+        ),
+        // L1-disabled volatile + L2 exact check across warm reopens.
+        (
+            "l2-only-exact",
+            256,
+            0,
+            L1EvictionPolicy::Clock,
+            0x5eed_0002,
+        ),
+        // Tight capacity forcing active reclaim alongside FooterlessSingle, L1 S3-FIFO, and warm
+        // reopens.
+        (
+            "l1-s3fifo-reclaim",
+            8,
+            2 * 1024 * 1024,
+            L1EvictionPolicy::S3Fifo,
+            0x5eed_0003,
+        ),
+    ];
+
+    let handle = Handle::current();
+    for (label, region_count, l1_capacity_bytes, policy, base_seed) in scenarios {
+        let files = TestCache::new(&format!("refmap-{label}"));
+        let mut storage_options = StorageOptions::new(u64::from(region_count) * REGION_SIZE);
+        storage_options.region_size_bytes = REGION_SIZE;
+        storage_options.expected_entries = Some(4096);
+        let storage = storage_options.build().unwrap();
+        let mut runtime = test_runtime_options(2, 2);
+        runtime.l1_capacity_bytes = l1_capacity_bytes;
+        runtime.l1_shards = 16;
+        runtime.l1_eviction_policy = policy;
+        runtime.write_flush_threshold_bytes = 16 * 1024;
+        let config = CacheConfig::new(storage, runtime).unwrap();
+
+        let keys: Vec<String> = (0..KEY_COUNT).map(|i| format!("rm-key-{i:02}")).collect();
+        let reference: Vec<Mutex<Option<Vec<u8>>>> =
+            (0..KEY_COUNT).map(|_| Mutex::new(None)).collect();
+        let next_version = AtomicU64::new(1);
+        let mut ever_reclaimed = false;
+
+        let mut cache = Arc::new(Cache::open(&files.data, config.clone()).await.unwrap());
+        for round in 0..ROUNDS {
+            let start = Barrier::new(WORKERS);
+            thread::scope(|scope| {
+                for worker_id in 0..WORKERS {
+                    let cache = Arc::clone(&cache);
+                    let keys = &keys;
+                    let reference = &reference;
+                    let next_version = &next_version;
+                    let start = &start;
+                    let handle = handle.clone();
+                    scope.spawn(move || {
+                        let mut rng = base_seed
+                            ^ ((round as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                            ^ ((worker_id as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+                        if rng == 0 {
+                            rng = 1;
+                        }
+                        start.wait();
+                        for _ in 0..OPS_PER_WORKER {
+                            let key_id = (next_u64(&mut rng) as usize) % KEY_COUNT;
+                            let key = &keys[key_id];
+                            let op = next_u64(&mut rng) % 100;
+                            match op {
+                                // Lock-free concurrent get racing against writers on the same key.
+                                0..=34 => {
+                                    if let Some(got) = handle.block_on(cache.get(key)).unwrap() {
+                                        let max_v = next_version.load(Ordering::Acquire);
+                                        let _ = validate_ref_value(key_id, got.as_ref(), max_v);
+                                    }
+                                }
+                                // Sequenced per-key put (small, medium, or FooterlessSingle).
+                                35..=59 => {
+                                    let mut slot = reference[key_id].lock().unwrap();
+                                    let version = next_version.fetch_add(1, Ordering::AcqRel);
+                                    let size_roll = next_u64(&mut rng) % 10;
+                                    let len = match size_roll {
+                                        0 => (REGION_SIZE as usize) - 32 - 48 - key.len(),
+                                        1 => (REGION_SIZE as usize) - 64 - 48 - key.len(),
+                                        2..=4 => 4096 + ((next_u64(&mut rng) as usize) % 4096),
+                                        _ => 16 + ((next_u64(&mut rng) as usize) % 256),
+                                    };
+                                    let value = encode_ref_value(key_id, version, len);
+                                    eventually_admitted(|| cache.put(key, &value));
+                                    *slot = Some(value);
+                                }
+                                // Sequenced per-key put_l2 (small or FooterlessSingle).
+                                60..=79 => {
+                                    let mut slot = reference[key_id].lock().unwrap();
+                                    let version = next_version.fetch_add(1, Ordering::AcqRel);
+                                    let len = if next_u64(&mut rng).is_multiple_of(8) {
+                                        (REGION_SIZE as usize) - 64 - 48 - key.len()
+                                    } else {
+                                        24 + ((next_u64(&mut rng) as usize) % 512)
+                                    };
+                                    let value = encode_ref_value(key_id, version, len);
+                                    eventually_admitted(|| cache.put_l2(key, &value));
+                                    *slot = Some(value);
+                                }
+                                // Sequenced per-key delete.
+                                _ => {
+                                    let mut slot = reference[key_id].lock().unwrap();
+                                    eventually_admitted(|| cache.delete(key));
+                                    *slot = None;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            cache.drain().await.unwrap();
+            let snap = cache.snapshot().unwrap();
+            if snap.reclaim.regions > 0 {
+                ever_reclaimed = true;
+            }
+            let max_v = next_version.load(Ordering::Acquire);
+
+            // Check live quiescent cache before close_warm (exact whenever no L1 contention bypass
+            // occurred).
+            if snap.l1_bypasses == 0 {
+                for (key_id, key) in keys.iter().enumerate() {
+                    let expected = reference[key_id].lock().unwrap().clone();
+                    let observed = cache.get(key).await.unwrap();
+                    match (expected, observed) {
+                        (None, None) => {}
+                        (None, Some(val)) => {
+                            let v = validate_ref_value(key_id, val.as_ref(), max_v);
+                            panic!(
+                                "[{label} round {round}] deleted key {key} resurrected before close_warm (version={v})"
+                            );
+                        }
+                        (Some(exp), Some(val)) => {
+                            assert_eq!(
+                                val.as_ref(),
+                                exp.as_slice(),
+                                "[{label} round {round}] stale/mismatched value for live key {key} before close_warm"
+                            );
+                        }
+                        (Some(_), None) => {
+                            assert!(
+                                ever_reclaimed,
+                                "[{label} round {round}] live key {key} vanished without reclaim before close_warm"
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Warm close and warm reopen: L1 starts empty, so `Cache2 == ReferenceMap`
+            // must hold unconditionally for every deleted key (0 resurrections) and
+            // every non-evicted live key (exact latest bytes).
+            let closing = Arc::try_unwrap(cache).expect("no worker references remain");
+            closing.close_warm().await.unwrap();
+            let reopened = Cache::open(&files.data, config.clone()).await.unwrap();
+            assert_eq!(
+                reopened.startup_mode(),
+                StartupMode::Warm,
+                "[{label} round {round}] expected warm recovery"
+            );
+            for (key_id, key) in keys.iter().enumerate() {
+                let expected = reference[key_id].lock().unwrap().clone();
+                let observed = reopened.get(key).await.unwrap();
+                match (expected, observed) {
+                    (None, None) => {}
+                    (None, Some(val)) => {
+                        let v = validate_ref_value(key_id, val.as_ref(), max_v);
+                        panic!(
+                            "[{label} round {round}] deleted key {key} resurrected after warm reopen (version={v})"
+                        );
+                    }
+                    (Some(exp), Some(val)) => {
+                        assert_eq!(
+                            val.as_ref(),
+                            exp.as_slice(),
+                            "[{label} round {round}] stale/mismatched value for live key {key} after warm reopen"
+                        );
+                    }
+                    (Some(_), None) => {
+                        assert!(
+                            ever_reclaimed,
+                            "[{label} round {round}] live key {key} vanished without reclaim after warm reopen"
+                        );
+                    }
+                }
+            }
+            cache = Arc::new(reopened);
+        }
+
+        if label == "l1-s3fifo-reclaim" {
+            assert!(
+                ever_reclaimed,
+                "reclaim scenario must exercise active Region reclamation"
+            );
+        } else {
+            assert!(
+                !ever_reclaimed,
+                "exact scenario {label} must not trigger reclaim so every live key matches ReferenceMap"
+            );
+        }
+        Arc::try_unwrap(cache)
+            .expect("no worker references remain")
+            .close_fast()
+            .await
+            .unwrap();
+    }
 }

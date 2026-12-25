@@ -979,17 +979,17 @@ impl CacheRuntime {
                     state.memory.publish(hash, key, value, seqno);
                 } else {
                     // Prevent an older exact-key L1 value from indefinitely
-                    // shadowing the prefetched L2 record. Contention remains a
-                    // valid best-effort stale outcome.
-                    state.memory.delete(hash, key, seqno);
+                    // shadowing the prefetched L2 record while still allowing
+                    // a subsequent `get` of `seqno` to promote into L1.
+                    state.memory.invalidate_older(hash, key, seqno);
                 }
-                if footerless_full
-                    || should_wake_write(
-                        previous_bytes,
-                        current_bytes,
-                        state.write_flush_threshold_bytes,
-                    )
-                {
+                if footerless_full {
+                    control.notify(WAKE_ROTATE | WAKE_DATA)?;
+                } else if should_wake_write(
+                    previous_bytes,
+                    current_bytes,
+                    state.write_flush_threshold_bytes,
+                ) {
                     control.notify(WAKE_DATA)?;
                 }
                 if let Some(activity) = activity {
@@ -1024,8 +1024,14 @@ impl CacheRuntime {
         let Some(operation) = state.operations.try_enter() else {
             return Err(state.reject_write());
         };
-        let seqno = match state.regions.try_delete_value(&state.staging, hash)? {
-            DeleteOutcome::Deleted(seqno) => seqno,
+        let (seqno, staged_tombstone) = match state
+            .regions
+            .try_delete_value(&state.staging, hash)?
+        {
+            DeleteOutcome::Deleted {
+                seqno,
+                staged_tombstone,
+            } => (seqno, staged_tombstone),
             DeleteOutcome::Contended => {
                 drop(operation);
                 return Err(state.reject_write());
@@ -1036,6 +1042,16 @@ impl CacheRuntime {
             }
         };
         state.memory.delete(hash, key, seqno);
+        if let Some(staged) = staged_tombstone
+            && ((staged.previous_entries == 0 && staged.current_entries > 0)
+                || should_wake_write(
+                    staged.previous_bytes,
+                    staged.current_bytes,
+                    state.write_flush_threshold_bytes,
+                ))
+        {
+            state.append_controls[staged.shard_id].notify(WAKE_DATA)?;
+        }
         if let Some(activity) = activity {
             RuntimeMetrics::increment(&activity.deletes);
         }
@@ -2220,13 +2236,14 @@ fn stage_hot_reinsert(
             ..
         }) => {
             touched_shards[canonical_shard] = true;
-            if footerless_full
-                || should_wake_write(
-                    previous_bytes,
-                    current_bytes,
-                    state.write_flush_threshold_bytes,
-                )
-            {
+            if footerless_full {
+                state.append_controls[canonical_shard]
+                    .notify_if_running(WAKE_ROTATE | WAKE_DATA)?;
+            } else if should_wake_write(
+                previous_bytes,
+                current_bytes,
+                state.write_flush_threshold_bytes,
+            ) {
                 state.append_controls[canonical_shard].notify_if_running(WAKE_DATA)?;
             }
             Ok(ReinsertStageOutcome::Staged)
@@ -2565,10 +2582,14 @@ fn append_worker_result(
         let draining = drain_generation != 0 || stop;
         let force_flush = flags & WAKE_URGENT != 0 || timed_out || draining || rotate_pending;
         let rotate = flags & WAKE_ROTATE != 0;
-        let need_rotation = if stop || (!rotate && !rotate_pending) {
+        let need_rotation = if stop {
             false
-        } else {
+        } else if rotate || rotate_pending {
             rotate_pending || state.regions.rotation_requested(shard_id)?
+        } else if draining {
+            state.regions.rotation_requested(shard_id)?
+        } else {
+            false
         };
 
         if need_rotation {
@@ -2635,15 +2656,18 @@ fn append_worker_result(
                     if deadline.is_none() {
                         deadline = Some(Instant::now() + WRITE_FLUSH_DELAY);
                     }
+                    let unflushed_bytes = fill
+                        .bytes
+                        .saturating_add(fill.records.saturating_mul(FOOTER_ENTRY_SIZE));
                     if force_flush
                         || fill.footerless_full
-                        || fill.bytes >= state.write_flush_threshold_bytes
+                        || unflushed_bytes >= state.write_flush_threshold_bytes
                     {
                         let essential = flags & (WAKE_URGENT | WAKE_ROTATE) != 0
                             || draining
                             || rotate_pending
                             || fill.footerless_full;
-                        let bytes = fill.bytes as u64;
+                        let bytes = unflushed_bytes as u64;
                         let records = u32::try_from(fill.records).unwrap_or(u32::MAX);
                         let charge = match &state.fill_control {
                             None => Some(FlushCharge {
@@ -2664,8 +2688,23 @@ fn append_worker_result(
                                 state.background_io_attempt(),
                             )? {
                                 Some(outcome) => {
-                                    deadline = None;
                                     state.write_rate.record_flushed_bytes(outcome.bytes_written);
+                                    deadline = match state.staging.shard_fill_snapshot(shard_id) {
+                                        Ok(Some(remaining)) if remaining.records > 0 => {
+                                            let remaining_bytes = remaining.bytes.saturating_add(
+                                                remaining.records.saturating_mul(FOOTER_ENTRY_SIZE),
+                                            );
+                                            if remaining.footerless_full
+                                                || remaining_bytes
+                                                    >= state.write_flush_threshold_bytes
+                                            {
+                                                Some(Instant::now())
+                                            } else {
+                                                Some(Instant::now() + WRITE_FLUSH_DELAY)
+                                            }
+                                        }
+                                        _ => None,
+                                    };
                                 }
                                 None => {
                                     if let Some(control) = &state.fill_control {
@@ -2931,7 +2970,7 @@ fn stop_workers(
             .state
             .engines()
             .any(|engine| engine.has_unfenced_writes());
-    let result = worker_error.map_or(Ok(()), Err).and(shutdown);
+    let mut result = worker_error.map_or(Ok(()), Err).and(shutdown);
     if skip_shutdown || unfenced {
         // A merely pending target gets a detached reaper: close returns now,
         // while eventual target completion still shuts the engine down and
@@ -2945,9 +2984,21 @@ fn stop_workers(
             for engine in workers.state.engines() {
                 if engine.in_flight() != 0 {
                     reap_engine_after_target_fence(engine);
-                } else {
-                    let _ = engine.shutdown();
+                } else if let Err(error) = engine.shutdown()
+                    && result.is_ok()
+                {
+                    result = Err(error);
                 }
+            }
+            if workers
+                .state
+                .engines()
+                .any(|engine| engine.has_unfenced_writes())
+            {
+                for engine in workers.state.engines() {
+                    mem::forget(Arc::clone(engine));
+                }
+                return Ok(ShutdownDisposition::UnfencedWrite);
             }
         }
         if writes_in_flight != 0 || unfenced {
