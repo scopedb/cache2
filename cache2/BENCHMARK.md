@@ -2,7 +2,7 @@
 
 Use this guide to qualify a configuration against a workload and device. Read [Configuration](CONFIGURATION.md) for sizing and [Operating a cache](OPERATIONS.md) for interpreting runtime metrics. Run the commands below from a repository checkout's workspace root; benchmark tooling is not part of the published library.
 
-Compare revisions only on the same host, filesystem, device, toolchain, and workload. Keep raw output with the tested commit; this repository intentionally does not publish machine-specific historical numbers.
+Compare revisions only on the same host, filesystem, device, toolchain, and workload, and keep raw output with the tested commit. For reference scale numbers with full hardware, revision, and workload parameters, see [Reference evaluation: AWS `i8g.4xlarge` local Nitro NVMe](#reference-evaluation-aws-i8g4xlarge-local-nitro-nvme).
 
 ## Ablation experiments
 
@@ -245,3 +245,38 @@ cargo test --package cache2 --lib property_tests::
 ```
 
 Treat any correctness failure, unexpected unbounded growth, missed required path, or recovery mismatch as a failed result regardless of throughput.
+
+## Reference evaluation: AWS `i8g.4xlarge` local Nitro NVMe
+
+The reference runs below document reproducible `v0.7.0` behavior on local cloud NVMe alongside two open-source hybrid caches under identical workload parameters. Always re-qualify on your target hardware and value distribution before sizing production deployments.
+
+### Environment and workload parameters
+
+- **Host and storage**: AWS `i8g.4xlarge` (`us-east-1a`, Graviton4 16 vCPU `aarch64`, 128 GiB RAM, `0` swap, Ubuntu 24.04, Linux `7.0.0-1021-aws`) with a single 3.75 TB Nitro SSD Gen 3 NVMe volume formatted with XFS.
+- **Workload**: 16 concurrent threads, `L1 = 4 GiB`, `32 MiB` Regions, `fill = 0.95` pre-fill so background reclaim runs continuously during steady state, followed by 120 s of `90% GET / 10% PUT` over a `1.25x` disk-capacity keyspace scrambled with a 6-round Feistel permutation before Zipf `s = 0.9` sampling. Every engine used `jemalloc`, Direct I/O, checksums enabled, and identical incompressible payloads carrying header and tail integrity frames (`0` corrupt payloads across every tier and phase). Cold-page-cache warm reopens executed `fdatasync` and `POSIX_FADV_DONTNEED` across all cache files before spawning a fresh process and validating 10,000 sampled keys.
+- **Tested revisions and engine settings**: `cache2 v0.7.0 @ 9ead3d49` (Format v2 two-ended MemTable, `CRFTR` Region footers, proactive reclaim, `GuardedCanonicalReinsert`, skip full-Region reset zeroing, `>= 64 KiB` 4 KiB page alignment); Meta `CacheLib @ 7f2d38e3` (`LruAllocator` 4 GiB POSIX shared-memory L1 counted in total RSS, Navy `BlockCache` with `BigHash = 0%`, `blockSize = 4096`, `regionSize = 32 MiB`, `dataChecksum = true`, `enableCachePersistence` + `usePosixForShm`, `cleanRegions = 4`, `cleanRegionThreads = 2`, `readerThreads = 32`, `writerThreads = 16`, `maxParcelMemoryMB = 1024`, `deviceMaxWriteSize = 1 MiB`); `foyer 0.22.6` (`WriteOnEviction`, `submit_queue = 64 MiB`, `flushers = 4`).
+
+### 1 TiB and 500 GiB three-way comparison
+
+| Tier             | Engine                    | Populate MiB/s (s) | Steady QPS | Hit Rate | L2 Hits | Steady L2 RA | GET p50 / p99 / p999 (µs) | VmRSS / VmHWM (MiB) | Warm Reopen (ms / Ret%) | Close (ms) | Corrupt |
+| ---------------- | ------------------------- | -----------------: | ---------: | -------: | ------: | -----------: | ------------------------: | ------------------: | ----------------------: | ---------: | ------: |
+| 1 TiB / 64 KiB   | `cache2 @ 9ead3d49`       |    3,028.6 (328.9) |    141,235 |   85.63% |   7.38M |       1.067x |             1 / 593 / 815 |   4,972.6 / 4,972.6 |           20.8 / 88.86% |      241.7 |       0 |
+| 1 TiB / 64 KiB   | Meta `CacheLib` (Navy BC) |    1,759.0 (566.3) |     98,358 |   85.26% |   5.40M |       1.310x |         214 / 840 / 1,375 |   4,896.9 / 5,718.9 |        8,111.1 / 92.60% |    2,764.4 |       0 |
+| 1 TiB / 64 KiB   | `foyer 0.22.6` (eviction) |    3,040.7 (327.6) |    136,433 |   86.02% |   7.36M |       1.063x |            10 / 500 / 684 |   7,386.2 / 8,095.9 |        3,353.4 / 41.22% |       99.4 |       0 |
+| 500 GiB / 64 KiB | `cache2 @ 9ead3d49`       |    3,037.4 (160.1) |    154,811 |   85.52% |   7.34M |       1.074x |             1 / 592 / 811 |   4,833.3 / 4,833.3 |           19.0 / 77.22% |      146.2 |       0 |
+| 500 GiB / 64 KiB | Meta `CacheLib` (Navy BC) |    1,789.2 (271.9) |    106,300 |   85.74% |   5.41M |       1.310x |           1 / 826 / 1,375 |   4,719.4 / 5,365.9 |        3,673.3 / 86.63% |    1,407.9 |       0 |
+| 500 GiB / 64 KiB | `foyer 0.22.6` (eviction) |    3,062.9 (158.8) |    148,156 |   86.58% |   7.39M |       1.063x |             3 / 452 / 589 |   6,575.9 / 7,620.5 |        1,355.2 / 41.14% |       90.4 |       0 |
+| 500 GiB / 16 KiB | `cache2 @ 9ead3d49`       |    3,215.0 (151.3) |    280,989 |   87.40% |  13.50M |       1.319x |             1 / 308 / 560 |   6,029.2 / 6,029.2 |           22.8 / 94.51% |      506.4 |       0 |
+| 500 GiB / 16 KiB | Meta `CacheLib` (Navy BC) |    1,771.8 (274.5) |    204,098 |   84.71% |   9.84M |       1.520x |             1 / 443 / 830 |   5,291.8 / 6,661.0 |       14,794.3 / 90.83% |    5,051.6 |       0 |
+| 500 GiB / 16 KiB | `foyer 0.22.6` (eviction) |    2,601.6 (187.0) |    286,246 |   80.78% |  11.92M |       1.250x |             2 / 255 / 427 |   6,788.4 / 8,657.5 |        2,361.8 / 20.35% |      281.1 |       0 |
+
+`cache2` warm reopens stay in `19.0–22.8 ms` (`68–80 MiB` post-reopen RSS) with `VmRSS == VmHWM` across all three tiers, while `SIGKILL` recovery intentionally starts cold in `20.0–24.0 ms` (`0` corrupt payloads). On 1 TiB / 64 KiB, `io_uring` Direct I/O measured `141,133 ops/s` vs `141,260 ops/s` for POSIX Direct I/O once device read bandwidth saturated.
+
+### Lock-free volatile MemTable microbenchmark (`fd7160ec`)
+
+Landed after the AWS three-way run above, commit `fd7160ec` replaced per-shard lookup mutexes and `Arc` clones with a packed atomic slot/epoch word, 64 cache-line-padded reader stripes, and asynchronous last-reader spare-buffer drain. Measured on a 16-vCPU `x86_64` Linux host (`--release`, `append_shards = 1`, `l1_capacity_bytes = 0`, 64 unflushed 64-byte keys, 16 concurrent reader threads, median of 3 rounds):
+
+| Benchmark                                         | Before (`cbdd8997`) | After (`fd7160ec`) | Speedup |
+| ------------------------------------------------- | ------------------: | -----------------: | ------: |
+| `AppendStaging::lookup_volatile` (8M ops/round)   |         6.51 Mops/s |       99.77 Mops/s |   15.3x |
+| `CacheRuntime::get` (`without_l1`, 4M ops/round)  |         3.60 Mops/s |        8.88 Mops/s |   2.47x |
