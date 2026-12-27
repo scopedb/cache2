@@ -41,6 +41,7 @@ use crate::memory::HIGH_HIT_RATE_L1_ENTRY_LIMIT;
 use crate::memory::MEMORY_ENTRY_OVERHEAD_BYTES;
 use crate::region::index::packed::MAX_PACKED_REGION_COUNT;
 use crate::region::index::packed::MAX_PACKED_REGION_SIZE;
+use crate::region::record::MAX_KEY_SIZE;
 
 const MIB: usize = 1024 * 1024;
 const TIB: u64 = 1024 * 1024 * 1024 * 1024;
@@ -81,7 +82,8 @@ pub struct SizingOptions {
     pub memory_budget_bytes: usize,
     /// Expected average key size in bytes (at most 4 KiB). Defaults to 32.
     pub avg_key_bytes: usize,
-    /// Expected average value size in bytes. Defaults to 16 KiB.
+    /// Expected average value size in bytes, used to estimate index density.
+    /// Defaults to 16 KiB. Larger records must still fit in one Region.
     pub avg_value_bytes: usize,
     /// Expected peak concurrent L2 operations. Defaults to 16.
     pub concurrency: usize,
@@ -313,13 +315,9 @@ fn search_candidates(
         write_workers,
         reclaim_workers: 1,
     };
-    let mut best: Option<CacheConfig> = None;
-    for region_size in REGION_SIZE_LADDER {
-        if region_size < record_bytes || region_size > max_region_size {
-            continue;
-        }
+    let build = |region_size| {
         let entries_per_region = estimate_region_entries(region_size, record_bytes, data_stride);
-        let Some(config) = try_build_candidate(
+        try_build_candidate(
             sizing,
             region_size,
             entries_per_region,
@@ -329,21 +327,42 @@ fn search_candidates(
             read_admission,
             tight_topology,
             storage_memory,
-        ) else {
+        )
+    };
+    let mut best: Option<CacheConfig> = None;
+    for region_size in REGION_SIZE_LADDER {
+        if region_size < record_bytes || region_size > max_region_size {
+            continue;
+        }
+        let Some(config) = build(region_size) else {
             continue;
         };
         let storage = config.storage();
-        // Prefer large Regions on ties. Once the disk cannot hold another
-        // Region there is no reason to shrink the layout just for rounding.
+        // Prefer large Regions on ties.
         if best
             .as_ref()
-            .is_none_or(|current| storage.capacity_bytes() > current.storage().capacity_bytes())
+            .is_some_and(|current| storage.capacity_bytes() <= current.storage().capacity_bytes())
         {
-            if disk_full(sizing, storage) {
-                return Some(config);
-            }
-            best = Some(config);
+            continue;
         }
+        if !disk_full(sizing, storage) {
+            best = Some(config);
+            continue;
+        }
+
+        // A disk-limited 8 MiB Region would reject an 8 MiB chunk. Use tail
+        // space for the key and header if we can keep every Region and shard.
+        let memory_cap = (storage_memory / REGION_BUDGET_DIVISOR) as u64;
+        if sizing.disk_budget_bytes < storage_memory as u64
+            && let Ok((_, padded)) = format_v2_record_stride(MAX_KEY_SIZE, region_size as usize)
+            && padded <= memory_cap.min(MAX_PACKED_REGION_SIZE)
+            && let Some(larger) = build(padded)
+            && larger.storage().region_count() == storage.region_count()
+            && larger.runtime().append_shards >= config.runtime().append_shards
+        {
+            return Some(larger);
+        }
+        return Some(config);
     }
     best
 }

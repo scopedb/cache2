@@ -1105,6 +1105,41 @@ async fn reported_peak_disk_bytes_covers_atomic_warm_publication() {
 }
 
 #[tokio::test]
+async fn planned_small_cache_can_store_a_large_chunk_among_small_values() {
+    const LARGE: usize = 8 * 1024 * 1024;
+    let files = TestCache::new("planned-mixed-values");
+    let sizing = SizingOptions::new(64 << 20, 128 << 20)
+        .avg_value_bytes((99 * 4096 + LARGE) / 100)
+        .without_l1()
+        .io_mode(IoMode::Buffered);
+    let config = CacheConfig::plan(sizing).unwrap();
+    assert!(config.storage().peak_disk_bytes() <= sizing.disk_budget_bytes);
+    assert!(config.minimum_memory_bytes() <= sizing.memory_budget_bytes);
+    // Keep seven chunks while leaving room for a maximum-length key.
+    assert!(config.storage().capacity_bytes() >= 7 * LARGE as u64);
+    assert!(config.storage().index_slots() >= 2 * 100);
+    let cache = Cache::open(&files.data, config).await.unwrap();
+    let small = [0x31; 4096];
+    let large = vec![0x72; LARGE];
+    let long_key = [0x42; 4096];
+    for key in 0_u64..99 {
+        eventually_admitted(|| cache.put_l2(key.to_le_bytes(), small.as_slice()));
+    }
+    cache.drain().await.unwrap();
+    let first = cache.get(0_u64.to_le_bytes()).await.unwrap().unwrap();
+    assert_eq!(first.as_ref(), small);
+    drop(first);
+
+    // The large chunk can rotate the shard and reclaim earlier records.
+    eventually_admitted(|| cache.put_l2(long_key.as_slice(), &large));
+    cache.drain().await.unwrap();
+    let chunk = cache.get(long_key.as_slice()).await.unwrap().unwrap();
+    assert_eq!(chunk.as_ref(), large);
+    drop(chunk);
+    cache.close_fast().await.unwrap();
+}
+
+#[tokio::test]
 async fn planned_config_respects_disk_budget_and_recovers_warm() {
     const MIB: usize = 1024 * 1024;
     let files = TestCache::new("planned-disk-budget");
