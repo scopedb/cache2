@@ -75,6 +75,7 @@ use crate::region::RegionStageValue;
 use crate::region::ReinsertStageOutcome;
 use crate::region::index::packed::IndexEntry;
 use crate::region::index::packed::PackedLocation;
+use crate::region::index::packed::index_partition_for;
 use crate::region::index::storage::IndexSlot;
 use crate::region::index::storage::IndexSlotState;
 use crate::region::index::storage::page_format::INDEX_IMAGE_SLOTS_PER_PAGE;
@@ -915,6 +916,121 @@ fn completed_record_publication_does_not_enter_region_manager() {
     publisher.join().unwrap();
     published.unwrap().unwrap();
     assert_eq!(regions.lookup_snapshot(7), Some(entry));
+}
+
+#[test]
+fn outgoing_region_stays_pinned_until_the_last_index_update() {
+    let data = test_data_superblock();
+    let slots = 2 * INDEX_IMAGE_SLOTS_PER_PAGE;
+    let regions = RegionStore::from_recovery(
+        PartitionedIndexStorage::anonymous(slots).unwrap(),
+        empty_region_metadata(data, slots, REGION_SHARDS).unwrap(),
+    )
+    .unwrap();
+    let staging = AppendStaging::try_new(
+        REGION_SHARDS as usize,
+        data.geometry.region_size as usize,
+        data.geometry.region_size,
+        &data_path_memory(),
+    )
+    .unwrap();
+    let directory = TestDirectory::new("seal-publication");
+    let (file, _) = FaultFile::open(&directory.paths.data).unwrap();
+    file.set_len(data.geometry.data_file_len).unwrap();
+    let engine = IoEngine::for_test(Arc::new(file), 1).unwrap();
+    let stage = |partition| {
+        let (key, hash) = (0..100)
+            .map(|i| key_for_shard(data, 0, i))
+            .map(|key| {
+                let hash = hash_key(data.hash_seed, &key);
+                (key, hash)
+            })
+            .find(|(_, hash)| index_partition_for(*hash, 2) == partition)
+            .unwrap();
+        let len = required_record_bytes(key.len(), 1).unwrap();
+        assert!(matches!(
+            regions
+                .try_stage_value(&staging, 0, hash, len, &key, b"v")
+                .unwrap(),
+            RegionStageValue::Staged { .. }
+        ));
+        hash
+    };
+    let first = stage(0);
+    let last = stage(1);
+    thread::scope(|scope| {
+        // Let the first mapping become visible, but block the last one.
+        let held = regions.index.storage().write_hash_partition(last).unwrap();
+        let flush = scope.spawn(|| {
+            regions.flush_staging_shard(
+                &staging,
+                &engine,
+                0,
+                FlushMode::FullSeal,
+                BackgroundIoAttempt::new(&IoRecovery::new(None), None),
+            )
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while regions.begin_point_read(first).is_none() {
+            assert!(!flush.is_finished() && std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        let early_victim = regions
+            .manager
+            .state
+            .try_lock()
+            .unwrap()
+            .begin_reclaim()
+            .unwrap();
+        drop(held);
+        let outcome = flush.join().unwrap().unwrap().unwrap();
+        assert!(early_victim.is_none(), "reclaim overtook index publication");
+        assert!(outcome.rotated && outcome.sealed_completed);
+        let victim = regions.begin_reclaim().unwrap().unwrap();
+        assert_eq!(victim.region_id, outcome.span.region_id);
+        for hash in [first, last] {
+            assert_eq!(
+                regions.lookup_snapshot(hash).unwrap().location.region_id(),
+                victim.region_id
+            );
+        }
+    });
+    engine.shutdown().unwrap();
+}
+
+#[test]
+fn failed_footerless_publication_does_not_enqueue_the_outgoing_region() {
+    let (data, regions, staging) = foreground_stage_fixture();
+    let directory = TestDirectory::new("failed-footerless-publication");
+    let (file, _) = FaultFile::open(&directory.paths.data).unwrap();
+    file.set_len(data.geometry.data_file_len).unwrap();
+    let engine = IoEngine::for_test(Arc::new(file), 1).unwrap();
+    let key = key_for_shard(data, 0, 0);
+    let hash = hash_key(data.hash_seed, &key);
+    let value = vec![1; data.geometry.region_size as usize - RECORD_HEADER_SIZE - key.len()];
+    let len = required_record_bytes(key.len(), value.len()).unwrap();
+    assert!(matches!(
+        regions
+            .try_stage_value(&staging, 0, hash, len, &key, &value)
+            .unwrap(),
+        RegionStageValue::Staged { .. }
+    ));
+    regions.index.storage().poison_hash_partition_for_test(hash);
+    regions
+        .flush_staging_shard(
+            &staging,
+            &engine,
+            0,
+            FlushMode::FullSeal,
+            BackgroundIoAttempt::new(&IoRecovery::new(None), None),
+        )
+        .unwrap_err();
+    assert!(!regions.is_healthy());
+    let mut manager = regions.manager.state.lock().unwrap();
+    assert_ne!(manager.active_regions()[0], 0);
+    assert!(manager.begin_reclaim().unwrap().is_none());
+    drop(manager);
+    engine.shutdown().unwrap();
 }
 
 #[test]

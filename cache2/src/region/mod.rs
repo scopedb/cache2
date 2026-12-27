@@ -1774,31 +1774,18 @@ impl RegionStore {
             return Err(error);
         }
 
-        let sealed_completed = {
-            let mut manager = match self.manager.lock() {
-                Ok(manager) => manager,
-                Err(error) => {
-                    self.fail_staged_span(staging, span, tail_lease);
-                    return Err(error);
-                }
-            };
-            match manager.complete_write_span(span) {
-                Ok(sealed_completed) => sealed_completed,
-                Err(error) => {
-                    self.health.enter_miss_only();
-                    drop(manager);
-                    self.fail_staged_span(staging, span, tail_lease);
-                    return Err(region_mutation_io_error(error));
-                }
-            }
-        };
-
         // Synchronize footerless single-record publication and staging cursor
         // advancement with concurrent `delete()` calls on the same shard so a
         // delete cannot race between `is_single_record_deleted()`,
         // `index.upsert`, and `finish_success`.
         let _footerless_publish_gate = if footerless_single.is_some() {
-            Some(self.lock_shard_mutation(span.shard_id)?)
+            match self.lock_shard_mutation(span.shard_id) {
+                Ok(gate) => Some(gate),
+                Err(error) => {
+                    self.fail_staged_span(staging, span, tail_lease);
+                    return Err(error);
+                }
+            }
         } else {
             None
         };
@@ -1822,6 +1809,17 @@ impl RegionStore {
             self.health.enter_miss_only();
             return Err(staging_io_error(error));
         }
+        // Completion makes an outgoing Region immediately eligible for reclaim,
+        // including from a worker woken by another shard. Publish and retire the
+        // entire batch first, without holding the shared manager lock.
+        let sealed_completed = self
+            .manager
+            .lock()?
+            .complete_write_span(span)
+            .map_err(|error| {
+                self.health.enter_miss_only();
+                region_mutation_io_error(error)
+            })?;
         attempt.finish();
         Ok(Some(FlushOutcome {
             span,
