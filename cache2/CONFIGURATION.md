@@ -211,6 +211,12 @@ Size POSIX workers from peak concurrent L2 reads, not total requests. For io_uri
 
 Direct I/O expands reads to 4 KiB boundaries within the selected Region. Small or unaligned records therefore need more buffer and device bytes than their payload size suggests. Include that amplification when setting memory headroom and read concurrency.
 
+### Optional background pacing for active reads
+
+`RuntimeOptions::background_io_yield_at_reads` defaults to `None`. Set it to an occupied foreground slot count from one through total read capacity. For example, `Some(3)` starts pacing at three concurrent device-bound reads in a four-worker POSIX pool. Choose a threshold from observed concurrency. The read pool depth on io_uring may greatly exceed the number of active clients.
+
+At or above the threshold, ordinary partial flushes defer once for up to one additional millisecond and ahead reclaim uses the existing 25 ms maximum pacing interval. Worker notifications can end either wait early. Urgent flushes, rotation, footerless full records, drain, close and urgent reclaim bypass this pacing. Existing fill budgets and device timeouts still apply independently. Longer staging residence can increase batch sizes and buffer pressure. Check write rejections and free Regions alongside batch completion latency.
+
 ### Append shards, write execution, and flush threshold
 
 The write pipeline is:
@@ -273,6 +279,8 @@ During tuning, compare `managed_memory_peak_bytes` with the configured limit. If
 ### I/O engine and mode
 
 Buffered POSIX I/O is the portable production baseline. It benefits from the kernel page cache, so cache-owned memory metrics do not describe all memory used by the workload. Benchmark with a dataset larger than host RAM when the goal is device behavior rather than page-cache behavior.
+
+Large Direct reads and writes use sequential submissions of at most 512 KiB. This can reduce small-read tail latency under mixed loads at the cost of more file operations and potentially lower throughput for large values. A large read still holds its execution slot and full buffer until completion.
 
 Direct mode is Linux-only and requires `O_DIRECT` for aligned record I/O. It reduces page-cache duplication but can amplify small reads and exposes aligned I/O failures instead of silently falling back. Control and recovery operations remain buffered. Necessarily unaligned runtime remainders use the buffered compatibility path.
 

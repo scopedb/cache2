@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### New features
+
+- Sample foreground read, write, and reclaim slot occupancy and queued reads with `Cache::io_pressure()`, even with statistics disabled. Set `RuntimeOptions::background_io_yield_at_reads` to let ordinary flushes and ahead reclaim yield briefly to active reads without changing foreground admission.
+
+### Performance improvements
+
+- Limit each Linux Direct I/O submission to 512 KiB while retaining one logical request and deadline. In a mixed POSIX workload with 4 KiB and 4 MiB reads and concurrent writes on local NVMe, this reduced small-read tail latency at the cost of higher median small-read latency and lower aggregate byte throughput.
+
 ## v0.7.0
 
 ### Notable changes

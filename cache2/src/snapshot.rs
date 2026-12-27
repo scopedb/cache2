@@ -151,6 +151,41 @@ pub struct CacheSnapshot {
     pub io: CacheIoSnapshot,
 }
 
+/// Logical execution slots in one I/O pool, summed across its lanes.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct IoPoolPressure {
+    /// Slots reserved or held until actual completion.
+    pub in_flight: usize,
+    /// Configured execution slots across all lanes.
+    pub capacity: usize,
+}
+
+/// Current I/O occupancy and cumulative background scheduling decisions.
+///
+/// Available without statistics collection. The pools are sampled independently.
+/// Occupancy describes this cache, not physical device queue depth or bandwidth.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct IoPressureSnapshot {
+    /// Foreground L2 read slots.
+    pub read: IoPoolPressure,
+    /// Append worker write slots.
+    pub write: IoPoolPressure,
+    /// Reclaim read slots.
+    pub reclaim: IoPoolPressure,
+    /// Foreground reads holding a wait queue permit.
+    pub read_waiters: usize,
+    /// Maximum queued reads, zero for immediate admission.
+    pub read_wait_capacity: usize,
+    /// Configured foreground read threshold for background pacing.
+    pub background_io_yield_at_reads: Option<usize>,
+    /// Ordinary flushes deferred for reads since open.
+    pub flush_deferrals: u64,
+    /// Ahead reclaim waits extended for reads since open.
+    pub reclaim_deferrals: u64,
+}
+
 /// Cumulative I/O statistics split by direction.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -199,8 +234,8 @@ pub struct CacheIoDirectionSnapshot {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CacheIoPathSnapshot {
-    /// Positive runtime file operations. Short I/O can produce more than one
-    /// operation for one engine request.
+    /// Positive runtime file operations. Direct I/O segmentation and short
+    /// transfers can produce multiple operations for one engine request.
     pub operations: u64,
     /// Bytes transferred by positive runtime file operations.
     pub bytes: u64,

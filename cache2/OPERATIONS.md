@@ -42,9 +42,12 @@ Choose the snapshot API according to the information and collection cost:
 
 | API                        | Information                                                                                                      | Collection policy                                                                                  |
 | -------------------------- | ---------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `Cache::io_pressure`       | Foreground read, write and reclaim occupancy, queued reads and background deferral counts.                       | Always available while open. Cost scales with the number of I/O lanes.                             |
 | `Cache::snapshot`          | Health and resource gauges; cumulative activity and I/O counters when enabled.                                   | Gauges are always available; enable `RuntimeOptions::stats.activity_counters` for activity series. |
 | `Cache::stats_snapshot`    | The summary plus optional public request outcomes and request/I/O latency histograms, without scanning metadata. | Configure `StatsOptions` before opening; repeated readers do not reset counters.                   |
 | `Cache::detailed_snapshot` | L1, index, write-buffer pressure, I/O, and Region metadata in addition to the summary.                           | Use for periodic diagnostics; it scans metadata and should stay off the request path.              |
+
+For client batch admission, sample `Cache::io_pressure()` once per scheduling decision. `read.capacity - read.in_flight` estimates unused execution slots. Check `read_waiters` for queued demand. The sample reserves no capacity and does not measure device bandwidth or queue delay. Use changes in `flush_deferrals` and `reclaim_deferrals` to count scheduling decisions since the previous sample, even if another wake shortened a wait.
 
 `StatsOptions` independently enables request outcomes, L1-hit, L2-lookup and mutation latency (`Off`, `Full`, or `Sampled`), and full I/O latency by read/write/reclaim role. Structured request rows include their timing scope and collection mode. Full timing avoids sampling work; sampled histograms retain actual sample counts and cannot guarantee observation of rare tail events. Recorder storage is preallocated, bounded, and charged to managed memory.
 

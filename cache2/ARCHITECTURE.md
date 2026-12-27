@@ -145,7 +145,15 @@ The source Region stays pinned until every touched append shard finishes writing
 
 Reads and writes use independent bounded engine pools. Reclaim has separate read lanes. POSIX uses positioned worker I/O; optional io_uring uses fixed-depth rings. Ring count and in-flight depth are independent: extra rings split the same admission bound and do not add slots. Buffered I/O is the default. Direct mode aligns runtime record I/O and keeps control, recovery, and unavoidable remainder operations buffered. SQPOLL and IOPOLL are advanced per-pool opt-ins with different requirements; they stay off until selected explicitly. Locks cover bounded in-memory work and release before device I/O.
 
+For Direct I/O, both drivers submit up to 512 KiB at a time per request. The next segment uses the same buffer at the completed byte offset. The engine holds one slot through the final completion and keeps the original deadline. This bounds how much one request submits at once without reserving slots for small reads or imposing a device-wide rate limit.
+
 Each lane uses one concrete `IoEngine` for admission, submission, cancellation, statistics, and shutdown. Driver-specific constructors start POSIX workers or an io_uring driver behind the same bounded command and completion protocol. Callers share the engine through `Arc`; its final owner joins the workers. Submitted requests retain their buffers and capacity until actual completion, independently of the caller's wait deadline.
+
+### Foreground read pressure
+
+The caller samples existing lane slot counters and read wait permits through `Cache::io_pressure()`. This takes work proportional to the number of lanes and adds no sampling to foreground requests. Reclaim reads occupy a separate pool and never count toward foreground pressure.
+
+With `background_io_yield_at_reads` enabled, workers check foreground occupancy at ordinary flush and ahead reclaim scheduling points. A flush can yield once before acquiring credits or starting its I/O timeout. Subsequent retries retain that decision until the batch completes or the shard rotates or empties. Workers reuse their wakeable waits so progress does not depend on another read completing. No request is reordered by size.
 
 ### Pre-timeout fill pressure
 

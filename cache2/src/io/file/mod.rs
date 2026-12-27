@@ -43,12 +43,25 @@ pub use self::platform::is_lock_contention;
 pub use self::platform::is_read_resource_exhaustion;
 
 pub const DIRECT_IO_ALIGNMENT: usize = 4096;
+pub const DIRECT_IO_QUANTUM: usize = 512 * 1024;
 pub const MAX_INTERRUPTED_RETRIES: usize = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FileIoPath {
     Buffered,
     Direct,
+}
+
+impl FileIoPath {
+    // Both drivers advance the original request after a short transfer. Keep
+    // only one direct segment outstanding per request, leaving the buffered
+    // path (including unaligned remainders) to the kernel's page cache.
+    pub fn submission_len(self, remaining: usize) -> usize {
+        match self {
+            Self::Direct => remaining.min(DIRECT_IO_QUANTUM),
+            Self::Buffered => remaining,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -481,7 +494,9 @@ impl PositionedIo for CacheFile {
 impl PositionedIo for DataFileHandles {
     fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
         let path = self.select_path(buffer.as_ptr(), buffer.len(), offset, true);
-        let result = platform::read_data_file_at(self.data_file_for(path), buffer, offset);
+        let length = path.submission_len(buffer.len());
+        let result =
+            platform::read_data_file_at(self.data_file_for(path), &mut buffer[..length], offset);
         if let Ok(bytes) = result
             && bytes != 0
         {
@@ -500,7 +515,12 @@ impl PositionedIo for DataFileHandles {
         // SAFETY: the caller supplies a writable destination for `length`
         // bytes; the selected descriptor is held by `self` for this call.
         let result = unsafe {
-            platform::read_data_file_at_uninit(self.data_file_for(path), buffer, length, offset)
+            platform::read_data_file_at_uninit(
+                self.data_file_for(path),
+                buffer,
+                path.submission_len(length),
+                offset,
+            )
         };
         if let Ok(bytes) = result
             && bytes != 0
@@ -517,7 +537,9 @@ impl PositionedIo for DataFileHandles {
             offset,
             point == WritePoint::Record,
         );
-        let result = platform::write_data_file_at(self.data_file_for(path), buffer, offset);
+        let length = path.submission_len(buffer.len());
+        let result =
+            platform::write_data_file_at(self.data_file_for(path), &buffer[..length], offset);
         if let Ok(bytes) = result
             && bytes != 0
         {

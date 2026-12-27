@@ -134,6 +134,7 @@
 //!
 //! # Monitoring
 //!
+//! - [`Cache::io_pressure`] reports execution slots and waiting reads without enabling statistics.
 //! - [`Cache::snapshot`] provides health and resource gauges; enable
 //!   [`StatsOptions::activity_counters`] for cumulative activity and I/O counts.
 //! - [`Cache::stats_snapshot`] adds request outcomes and latency histograms enabled through
@@ -205,6 +206,8 @@ pub use self::snapshot::CacheSnapshot;
 pub use self::snapshot::DetailedCacheSnapshot;
 pub use self::snapshot::FillControlSnapshot;
 pub use self::snapshot::FillPressure;
+pub use self::snapshot::IoPoolPressure;
+pub use self::snapshot::IoPressureSnapshot;
 pub use self::snapshot::RegionSnapshot;
 pub use self::snapshot::StartupMode;
 
