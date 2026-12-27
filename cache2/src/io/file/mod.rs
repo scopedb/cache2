@@ -571,15 +571,24 @@ fn transfer_exact(
     zero_kind: io::ErrorKind,
     zero_message: &'static str,
     exceeds_message: &'static str,
+    cancelled: impl Fn() -> bool,
     mut step: impl FnMut(usize, usize, u64) -> io::Result<usize>,
 ) -> (io::Result<()>, usize) {
     let mut transferred = 0_usize;
     let mut cursor = offset;
     while transferred < length {
         let remaining = length - transferred;
-        let done = match retry_interrupted(|| step(transferred, remaining, cursor)) {
+        // Check before each submission, including retries of an interrupted
+        // syscall. Keep cancellation outside the EINTR retry budget.
+        let done = match retry_interrupted(|| {
+            if cancelled() {
+                return Ok(None);
+            }
+            step(transferred, remaining, cursor).map(Some)
+        }) {
             Err(error) => return (Err(error), transferred),
-            Ok(done) => done,
+            Ok(None) => return (Err(io::ErrorKind::Interrupted.into()), transferred),
+            Ok(Some(done)) => done,
         };
         if done == 0 {
             return (Err(io::Error::new(zero_kind, zero_message)), transferred);
@@ -618,6 +627,7 @@ fn read_exact_at_with_progress(
         io::ErrorKind::UnexpectedEof,
         "short positioned read",
         "positioned read exceeds the supplied buffer",
+        || false,
         |transferred, _, cursor| io.read_at(&mut buffer[transferred..], cursor),
     )
 }
@@ -627,6 +637,7 @@ pub fn read_exact_at_uninit_with_progress(
     buffer: *mut u8,
     length: usize,
     offset: u64,
+    cancelled: impl Fn() -> bool,
 ) -> (io::Result<()>, usize) {
     transfer_exact(
         length,
@@ -634,6 +645,7 @@ pub fn read_exact_at_uninit_with_progress(
         io::ErrorKind::UnexpectedEof,
         "short positioned read",
         "positioned read exceeds the supplied buffer",
+        cancelled,
         |transferred, remaining, cursor| {
             // SAFETY: the caller owns a destination valid for `length` bytes,
             // and the unchanged suffix bounds remain valid across retries.
@@ -650,6 +662,7 @@ pub fn read_exact_file_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Re
         io::ErrorKind::UnexpectedEof,
         "short positioned read",
         "positioned read exceeds the supplied buffer",
+        || false,
         |transferred, _, cursor| platform::read_file_at(file, &mut buffer[transferred..], cursor),
     )
     .0
@@ -663,6 +676,7 @@ pub fn write_all_file_at(file: &File, buffer: &[u8], offset: u64) -> io::Result<
         io::ErrorKind::WriteZero,
         "short positioned write",
         "positioned write exceeds the supplied buffer",
+        || false,
         |transferred, _, cursor| platform::write_file_at(file, &buffer[transferred..], cursor),
     )
     .0
@@ -689,6 +703,7 @@ pub fn write_all_at_with_progress(
         io::ErrorKind::WriteZero,
         "short positioned write",
         "positioned write exceeds the supplied buffer",
+        || false,
         |transferred, _, cursor| io.write_at(point, &buffer[transferred..], cursor),
     )
 }
@@ -1034,6 +1049,19 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_read_skips_interrupted_syscall_retry() {
+        let mut byte = MaybeUninit::<u8>::uninit();
+        let io = InterruptedIo::default();
+        let (result, transferred) =
+            read_exact_at_uninit_with_progress(&io, byte.as_mut_ptr(), 1, 0, || {
+                io.calls.load(Ordering::Relaxed) != 0
+            });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(transferred, 0);
+        assert_eq!(io.calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn exact_io_stops_after_the_interrupted_retry_budget() {
         let mut initialized = [0_u8; 1];
         let io = InterruptedIo::default();
@@ -1048,7 +1076,7 @@ mod tests {
         let mut uninitialized = MaybeUninit::<u8>::uninit();
         let io = InterruptedIo::default();
         let (result, transferred) =
-            read_exact_at_uninit_with_progress(&io, uninitialized.as_mut_ptr(), 1, 0);
+            read_exact_at_uninit_with_progress(&io, uninitialized.as_mut_ptr(), 1, 0, || false);
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
         assert_eq!(transferred, 0);
         assert_eq!(

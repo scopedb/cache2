@@ -26,6 +26,7 @@ use crate::io::engine::DriverCommand;
 use crate::io::engine::EngineState;
 use crate::io::engine::IoEngine;
 use crate::io::engine::IoOperation;
+use crate::io::engine::Task;
 use crate::io::engine::lock_unpoisoned;
 use crate::io::file::DataFileHandles;
 use crate::io::file::FileIoStatsHandle;
@@ -140,7 +141,7 @@ fn posix_worker(
                     continue;
                 }
                 let (status, transferred) = panic::catch_unwind(AssertUnwindSafe(|| {
-                    execute_operation(io.as_ref(), &mut task.operation)
+                    execute_operation(io.as_ref(), &mut task)
                 }))
                 .unwrap_or_else(|_| {
                     (
@@ -161,16 +162,27 @@ fn posix_worker(
     Ok(())
 }
 
-fn execute_operation(
-    io: &dyn PositionedIo,
-    operation: &mut IoOperation,
-) -> (CompletionStatus, usize) {
-    match operation {
+fn execute_operation(io: &dyn PositionedIo, task: &mut Task) -> (CompletionStatus, usize) {
+    match &mut task.operation {
         IoOperation::Read { buffer, offset } => {
-            let (result, transferred) =
-                read_exact_at_uninit_with_progress(io, buffer.read_target(), buffer.len(), *offset);
+            let cancelled = || task.completion.cancel_requested.load(Ordering::Acquire);
+            let (result, transferred) = read_exact_at_uninit_with_progress(
+                io,
+                buffer.read_target(),
+                buffer.len(),
+                *offset,
+                cancelled,
+            );
+            if result
+                .as_ref()
+                .is_err_and(|error| error.kind() == io::ErrorKind::Interrupted)
+                && cancelled()
+            {
+                return (CompletionStatus::Cancelled, transferred);
+            }
             completion_result(result, transferred)
         }
+        // Once a write has started, finish its full extent even if the caller leaves.
         IoOperation::Write {
             point,
             buffer,
