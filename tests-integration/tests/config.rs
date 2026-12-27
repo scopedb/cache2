@@ -384,6 +384,25 @@ fn storage_with_entry_size_uses_format_v2_physical_density() {
 }
 
 #[test]
+fn default_index_scales_with_regions_smaller_than_the_default_entry() {
+    for region_size in [4096, 8192, 12288, 16384, 20480] {
+        let mut options = StorageOptions::new(64 * region_size);
+        options.region_size_bytes = region_size;
+        let layout = options.clone().build().unwrap();
+        assert_eq!(layout.index_slots(), layout.region_count() as usize * 2);
+
+        options.avg_key_bytes = Some(32);
+        if region_size <= 16384 {
+            let error = options.clone().build().unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert_eq!(error.operation(), ErrorOperation::BuildStorage);
+        }
+        options.expected_entries = Some(100);
+        assert_eq!(options.build().unwrap().index_slots(), 200);
+    }
+}
+
+#[test]
 fn config_plan_satisfies_budgets_across_small_and_multi_tb_matrix() {
     const MIB: usize = 1024 * 1024;
     const GIB: u64 = 1024 * 1024 * 1024;

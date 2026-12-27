@@ -394,6 +394,37 @@ async fn l2_only_put_best_effort_invalidates_an_older_l1_value() {
 }
 
 #[tokio::test]
+async fn small_regions_retain_distinct_l2_entries_with_implicit_index_sizing() {
+    let files = TestCache::new("small-region-default-index");
+    let mut storage = StorageOptions::new(15 * 1024 * 1024);
+    storage.region_size_bytes = 16 * 1024;
+    let mut runtime = test_runtime_options(1, 1);
+    runtime.l1_capacity_bytes = 0;
+    let config = CacheConfig::new(storage.build().unwrap(), runtime).unwrap();
+    let cache = Cache::open(&files.data, config.clone()).await.unwrap();
+    for key in 0..512_u64 {
+        let mut value = [0; 1024];
+        value[..8].copy_from_slice(&key.to_le_bytes());
+        eventually_admitted(|| cache.put_l2(key.to_le_bytes(), value));
+    }
+    cache.drain().await.unwrap();
+    assert_eq!(cache.snapshot().unwrap().reclaim.regions, 0);
+    assert_eq!(
+        cache.detailed_snapshot().unwrap().index.overflow_evictions,
+        0
+    );
+    cache.close_warm().await.unwrap();
+
+    let reopened = Cache::open(&files.data, config).await.unwrap();
+    assert_eq!(reopened.startup_mode(), StartupMode::Warm);
+    for key in 0..512_u64 {
+        let hit = reopened.get(key.to_le_bytes()).await.unwrap().unwrap();
+        assert_eq!(&hit[..8], &key.to_le_bytes());
+    }
+    reopened.close_fast().await.unwrap();
+}
+
+#[tokio::test]
 async fn l2_only_put_survives_warm_recovery() {
     let files = TestCache::new("l2-only-warm-recovery");
     let cache = Cache::open(&files.data, test_config(2)).await.unwrap();

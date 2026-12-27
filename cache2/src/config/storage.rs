@@ -122,7 +122,8 @@ pub struct StorageOptions {
     /// with a minimum of eight slots. When `None`, [`Self::build`] estimates the
     /// physical Format v2 entry density from [`Self::avg_key_bytes`],
     /// [`Self::avg_value_bytes`], [`Self::region_size_bytes`], and
-    /// [`Self::capacity_bytes`].
+    /// [`Self::capacity_bytes`]. If both size hints are omitted and the
+    /// default record exceeds a Region, the estimate is one entry per Region.
     pub expected_entries: Option<usize>,
     /// Optional expected average key size in bytes (at most 4 KiB) used when
     /// [`Self::expected_entries`] is `None`. Defaults to 32 bytes when `None`.
@@ -188,7 +189,7 @@ impl StorageOptions {
                         return Err(invalid_config("average encoded record exceeds Region size"));
                     }
                     let total = u64::from(region_count)
-                        .checked_mul(per_region)
+                        .checked_mul(per_region.max(1))
                         .ok_or_else(|| invalid_config("expected entries overflow"))?;
                     usize::try_from(total)
                         .map_err(|_| invalid_config("expected entries do not fit usize"))?
