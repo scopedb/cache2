@@ -32,6 +32,7 @@ use crate::io::background::BackgroundIoAttempt;
 use crate::io::background::IoRecovery;
 use crate::io::file::DIRECT_IO_QUANTUM;
 use crate::io::file::PositionedIo;
+use crate::io::file::read_exact_file_at;
 use crate::io::fill_control::FillController;
 use crate::managed_memory::ManagedMemory;
 use crate::managed_memory::ManagedMemoryLimits;
@@ -148,6 +149,23 @@ impl PositionedIo for BlockingIo {
     fn write_at(&self, _point: WritePoint, buffer: &[u8], _offset: u64) -> io::Result<usize> {
         self.enter_and_wait();
         Ok(buffer.len())
+    }
+}
+
+struct GatedDirectIo {
+    gate: BlockingIo,
+    data: DataFileHandles,
+}
+
+impl PositionedIo for GatedDirectIo {
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+        self.gate.enter_and_wait();
+        self.data.read_at(buffer, offset)
+    }
+
+    fn write_at(&self, point: WritePoint, buffer: &[u8], offset: u64) -> io::Result<usize> {
+        self.gate.enter_and_wait();
+        self.data.write_at(point, buffer, offset)
     }
 }
 
@@ -1438,5 +1456,70 @@ fn direct_segments_keep_one_logical_request_and_preserve_the_tail() {
     );
     assert_eq!(truncated.bytes_transferred, DIRECT_IO_QUANTUM);
     assert_eq!(engine.stats().requests.requests_failed, 1);
+    engine.shutdown().unwrap();
+}
+
+#[test]
+fn cancelled_read_stops_at_next_direct_submission_boundary() {
+    let file = TestFile::new("cancel-read-segments");
+    let len = DIRECT_IO_QUANTUM + BUFFER_ALIGNMENT;
+    file.open().set_len(len as u64).unwrap();
+    let io = Arc::new(GatedDirectIo {
+        gate: BlockingIo::default(),
+        data: DataFileHandles::new(file.open(), Some(file.open())),
+    });
+    let engine = IoEngine::for_test(io.clone(), 1).unwrap();
+    let memory = managed_memory();
+    let request = engine.read_exact_at(read_buffer(&memory, len), 0).unwrap();
+
+    // Cancel inside the first call. Only its return can release the slot.
+    let entered = io.gate.wait_for_entered(1);
+    let cancel = engine.cancel(request.request_id, &request.completion);
+    let in_flight = engine.in_flight();
+    let charged = memory.snapshot().current_bytes;
+    io.gate.release();
+    let completion = request.wait();
+    assert!(entered);
+    cancel.unwrap();
+    assert_eq!(in_flight, 1);
+    assert_eq!(charged, len);
+    assert_eq!(lock_unpoisoned(&io.gate.state).entered, 1);
+    assert!(matches!(completion.status, CompletionStatus::Cancelled));
+    assert_eq!(completion.bytes_transferred, DIRECT_IO_QUANTUM);
+    assert!(completion.buffer.unwrap().as_slice().is_err());
+    assert_eq!(engine.in_flight(), 0);
+    assert_eq!(memory.snapshot().current_bytes, 0);
+    assert_eq!(engine.stats().requests.requests_cancelled, 1);
+    engine.shutdown().unwrap();
+}
+
+#[test]
+fn cancellation_does_not_truncate_an_issued_segmented_write() {
+    let file = TestFile::new("cancel-write-segments");
+    let io = Arc::new(GatedDirectIo {
+        gate: BlockingIo::default(),
+        data: DataFileHandles::new(file.open(), Some(file.open())),
+    });
+    let engine = IoEngine::for_test(io.clone(), 1).unwrap();
+    let bytes = vec![0x5a; DIRECT_IO_QUANTUM + BUFFER_ALIGNMENT];
+    let request = engine
+        .write_all_at(
+            WritePoint::Record,
+            write_buffer(&managed_memory(), &bytes),
+            0,
+        )
+        .unwrap();
+    let entered = io.gate.wait_for_entered(1);
+    let cancel = engine.cancel(request.request_id, &request.completion);
+    io.gate.release();
+    let completion = request.wait();
+    assert!(entered);
+    cancel.unwrap();
+    assert!(matches!(completion.status, CompletionStatus::Completed));
+    assert_eq!(completion.bytes_transferred, bytes.len());
+    assert_eq!(lock_unpoisoned(&io.gate.state).entered, 2);
+    let mut stored = vec![0; bytes.len()];
+    read_exact_file_at(&file.open(), &mut stored, 0).unwrap();
+    assert_eq!(stored, bytes);
     engine.shutdown().unwrap();
 }
