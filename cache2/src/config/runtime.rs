@@ -468,6 +468,12 @@ pub struct RuntimeOptions {
     /// `Adaptive` paces background flush and pauses new fills when outstanding
     /// work is old.
     pub fill_control: FillControlOptions,
+    /// Occupied foreground read slots at which ordinary flush and ahead reclaim
+    /// workers yield briefly. Defaults to disabled. A threshold must be between
+    /// one and the aggregate read capacity, inclusive.
+    ///
+    /// Urgent work, drains, and close bypass the delay. Read admission is unchanged.
+    pub background_io_yield_at_reads: Option<usize>,
     /// Hash-routed append paths, from 1 through 256 (default 4).
     ///
     /// Each shard needs one Active Region, two Region-sized buffers, and a
@@ -514,6 +520,7 @@ impl Default for RuntimeOptions {
             reclaim_io_timeout: Duration::from_secs(5),
             io_recovery_timeout: None,
             fill_control: FillControlOptions::Disabled,
+            background_io_yield_at_reads: None,
             append_shards: DEFAULT_APPEND_SHARDS,
             l1_capacity_bytes: DEFAULT_L1_CAPACITY_BYTES,
             l1_eviction_policy: L1EvictionPolicy::default(),
@@ -712,6 +719,13 @@ impl RuntimeOptions {
                     return Err(invalid_config("io_uring IOPOLL requires direct I/O mode"));
                 }
             }
+        }
+        if let Some(threshold) = self.background_io_yield_at_reads
+            && !(1..=read_topology.max_in_flight()).contains(&threshold)
+        {
+            return Err(invalid_config(
+                "background I/O yield threshold must fit the read pool",
+            ));
         }
         if reclaim_topology.max_in_flight() > self.append_shards as usize {
             return Err(invalid_config(

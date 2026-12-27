@@ -28,6 +28,7 @@ use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::atomic::AtomicU8;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -110,6 +111,8 @@ use crate::snapshot::CacheIoDirectionSnapshot;
 use crate::snapshot::CacheIoSnapshot;
 use crate::snapshot::CacheSnapshot;
 use crate::snapshot::DetailedCacheSnapshot;
+use crate::snapshot::IoPoolPressure;
+use crate::snapshot::IoPressureSnapshot;
 use crate::stats::recording::Recorder;
 use crate::stats::recording::RequestGuard;
 
@@ -447,6 +450,10 @@ struct RuntimeState {
     read_engines: Box<[Arc<IoEngine>]>,
     read_lane_cursor: AtomicUsize,
     read_waiters: Option<Arc<Semaphore>>,
+    read_wait_capacity: usize,
+    background_io_yield_at_reads: Option<usize>,
+    flush_deferrals: AtomicU64,
+    reclaim_deferrals: AtomicU64,
     read_wait_timeout: Duration,
     write_engines: Box<[Arc<IoEngine>]>,
     reclaim_engines: Box<[Arc<IoEngine>]>,
@@ -617,7 +624,21 @@ impl WriteRateTracker {
     }
 }
 
+fn pool_pressure(engines: &[Arc<IoEngine>]) -> IoPoolPressure {
+    let mut pool = IoPoolPressure::default();
+    for engine in engines {
+        pool.capacity += engine.capacity();
+        pool.in_flight += engine.in_flight();
+    }
+    pool
+}
+
 impl RuntimeState {
+    fn yield_to_reads(&self) -> bool {
+        self.background_io_yield_at_reads
+            .is_some_and(|threshold| pool_pressure(&self.read_engines).in_flight >= threshold)
+    }
+
     fn background_io_attempt(&self) -> BackgroundIoAttempt<'_> {
         BackgroundIoAttempt::new(&self.io_recovery, self.fill_control.as_ref())
     }
@@ -1537,6 +1558,24 @@ impl CacheRuntime {
         drain_shards_async(state).await
     }
 
+    pub fn io_pressure(&self) -> IoPressureSnapshot {
+        let state = &self.state;
+        IoPressureSnapshot {
+            read: pool_pressure(&state.read_engines),
+            write: pool_pressure(&state.write_engines),
+            reclaim: pool_pressure(&state.reclaim_engines),
+            read_waiters: state.read_waiters.as_ref().map_or(0, |queue| {
+                state
+                    .read_wait_capacity
+                    .saturating_sub(queue.available_permits())
+            }),
+            read_wait_capacity: state.read_wait_capacity,
+            background_io_yield_at_reads: state.background_io_yield_at_reads,
+            flush_deferrals: state.flush_deferrals.load(Ordering::Relaxed),
+            reclaim_deferrals: state.reclaim_deferrals.load(Ordering::Relaxed),
+        }
+    }
+
     pub fn detailed_snapshot(&self) -> io::Result<DetailedCacheSnapshot> {
         let state = &self.state;
         Ok(DetailedCacheSnapshot {
@@ -1816,6 +1855,10 @@ fn start_workers(
         read_engines,
         read_lane_cursor: AtomicUsize::new(0),
         read_waiters,
+        read_wait_capacity: read_io_wait_capacity(options),
+        background_io_yield_at_reads: options.background_io_yield_at_reads,
+        flush_deferrals: AtomicU64::new(0),
+        reclaim_deferrals: AtomicU64::new(0),
         read_wait_timeout,
         write_engines,
         reclaim_engines,
@@ -2040,7 +2083,11 @@ fn maybe_pace_reclaim(
     if state.reclaim_control.is_stopped()? || state.regions.is_reclaim_urgent()? {
         return Ok(());
     }
-    let delay = state.write_rate.pace_delay(read_bytes);
+    let mut delay = state.write_rate.pace_delay(read_bytes);
+    if delay < AHEAD_PACE_MAX_DELAY && state.yield_to_reads() {
+        state.reclaim_deferrals.fetch_add(1, Ordering::Relaxed);
+        delay = AHEAD_PACE_MAX_DELAY;
+    }
     let _ = state
         .reclaim_control
         .wait_paced(delay, observed_generation)?;
@@ -2576,6 +2623,7 @@ fn append_worker_result(
 ) -> io::Result<()> {
     let mut deadline = None;
     let mut rotate_pending = false;
+    let mut deferred_for_reads = false;
     loop {
         let (flags, drain_generation, stop, stop_seal, timed_out) =
             wait_for_shard_work(control, deadline)?;
@@ -2593,6 +2641,7 @@ fn append_worker_result(
         };
 
         if need_rotation {
+            deferred_for_reads = false;
             let try_direct_rotate = match state.staging.shard_fill_snapshot(shard_id) {
                 Ok(Some(fill)) if fill.has_cursor_entries => {
                     let engine = state.write_engine_for(shard_id as u64);
@@ -2667,6 +2716,14 @@ fn append_worker_result(
                             || draining
                             || rotate_pending
                             || fill.footerless_full;
+                        // Yield once before taking credits or starting the I/O timeout.
+                        // A wake can shorten the wait. Retries must not renew it.
+                        if !essential && !deferred_for_reads && state.yield_to_reads() {
+                            state.flush_deferrals.fetch_add(1, Ordering::Relaxed);
+                            deferred_for_reads = true;
+                            deadline = Some(Instant::now() + WRITE_FLUSH_DELAY);
+                            continue;
+                        }
                         let bytes = unflushed_bytes as u64;
                         let records = u32::try_from(fill.records).unwrap_or(u32::MAX);
                         let charge = match &state.fill_control {
@@ -2688,6 +2745,7 @@ fn append_worker_result(
                                 state.background_io_attempt(),
                             )? {
                                 Some(outcome) => {
+                                    deferred_for_reads = false;
                                     state.write_rate.record_flushed_bytes(outcome.bytes_written);
                                     deadline = match state.staging.shard_fill_snapshot(shard_id) {
                                         Ok(Some(remaining)) if remaining.records > 0 => {
@@ -2719,6 +2777,7 @@ fn append_worker_result(
                     }
                 }
                 Ok(_) => {
+                    deferred_for_reads = false;
                     deadline = None;
                 }
                 Err(StagingError::WouldBlock) => {
@@ -3188,6 +3247,82 @@ mod tests {
         (store, directory)
     }
 
+    #[test]
+    fn background_workers_yield_without_starving_publication() {
+        let (mut store, _directory) = runtime_store(
+            16384,
+            RuntimeOptions {
+                append_shards: 1,
+                l1_capacity_bytes: 0,
+                background_io_yield_at_reads: Some(2),
+                ..RuntimeOptions::default()
+            },
+        );
+        let runtime = store.runtime().unwrap();
+        let state = &runtime.state;
+        let first = runtime.reserve_read_slot_for_test();
+        assert!(!state.yield_to_reads());
+        let second = runtime.reserve_read_slot_for_test();
+        assert!(state.yield_to_reads());
+        assert_eq!(runtime.io_pressure().read.in_flight, 2);
+        // Force the paced wait to return via a pending wake instead of sleeping.
+        let mut generation = 0;
+        state.reclaim_control.notify().unwrap();
+        maybe_pace_reclaim(state, 4096, &mut generation).unwrap();
+        assert_eq!(runtime.io_pressure().reclaim_deferrals, 1);
+
+        let key = b"publish-under-pressure";
+        eventually_admitted(|| runtime.put_l2(key, b"data"));
+        let hash = hash_key(runtime.data.hash_seed, key);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while runtime.regions().begin_point_read(hash).is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "read pressure starved publication"
+            );
+            thread::yield_now();
+        }
+        assert_eq!(runtime.io_pressure().flush_deferrals, 1);
+        drop(second);
+        assert!(!state.yield_to_reads());
+        state.reclaim_control.notify().unwrap();
+        maybe_pace_reclaim(state, 4096, &mut generation).unwrap();
+        assert_eq!(runtime.io_pressure().reclaim_deferrals, 1);
+        drop(first);
+        assert_eq!(runtime.io_pressure().read.in_flight, 0);
+        store.close_warm().unwrap();
+    }
+
+    #[test]
+    fn drain_bypasses_read_pressure_on_a_pending_batch() {
+        let (mut store, _directory) = runtime_store(
+            16384,
+            RuntimeOptions {
+                append_shards: 1,
+                background_io_yield_at_reads: Some(1),
+                ..RuntimeOptions::default()
+            },
+        );
+        let runtime = store.runtime().unwrap();
+        let held = runtime.reserve_read_slot_for_test();
+        let key = b"drain";
+        let hash = hash_key(runtime.data.hash_seed, key);
+        // Stage without waking the append worker so drain is the first wake.
+        let value = vec![7; 4096 - RECORD_HEADER_SIZE - key.len()];
+        assert!(matches!(
+            runtime
+                .regions()
+                .try_stage_value(&runtime.state.staging, 0, hash, 4096, key, &value)
+                .unwrap(),
+            RegionStageValue::Staged { .. }
+        ));
+        runtime.drain().unwrap();
+        assert!(runtime.regions().begin_point_read(hash).is_some());
+        assert_eq!(runtime.io_pressure().flush_deferrals, 0);
+        drop(held);
+        store.close_warm().unwrap();
+    }
+
     #[tokio::test]
     async fn recycled_region_retry_cannot_queue_for_a_second_read_slot() {
         let (mut store, _directory) = runtime_store(
@@ -3221,8 +3356,10 @@ mod tests {
         let PreparedGet::Waiting(waiting) = runtime.prepare_get(key, None).unwrap() else {
             panic!("the first read must queue for the only slot");
         };
+        assert_eq!(runtime.io_pressure().read_waiters, 1);
         drop(held);
         let reserved = waiting.reserve_async(&Handle::current()).await.unwrap();
+        assert_eq!(runtime.io_pressure().read_waiters, 0);
 
         // Reuse the candidate's Region before submitting the reserved read.
         for version in 1..=6 {

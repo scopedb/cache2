@@ -60,6 +60,7 @@ use crate::region::recovery::RECOVERY_IMAGE_INDEX_OFFSET;
 use crate::region::recovery::recovery_image_index_len;
 use crate::snapshot::CacheSnapshot;
 use crate::snapshot::DetailedCacheSnapshot;
+use crate::snapshot::IoPressureSnapshot;
 use crate::snapshot::StartupMode;
 
 pub mod runtime;
@@ -428,6 +429,19 @@ impl Cache {
     pub async fn drain(&self) -> Result<(), Error> {
         self.ensure_open(ErrorOperation::Drain)?;
         public_result(ErrorOperation::Drain, self.runtime.drain_async().await)
+    }
+
+    /// Samples logical pool occupancy and waiting reads without scanning cache metadata.
+    ///
+    /// Callers can sample this before admitting a batch. The result does not reserve
+    /// slots or guarantee that the next read can acquire one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Unavailable`](crate::ErrorKind::Unavailable) after close starts.
+    pub fn io_pressure(&self) -> Result<IoPressureSnapshot, Error> {
+        self.ensure_open(ErrorOperation::Snapshot)?;
+        Ok(self.runtime.io_pressure())
     }
 
     /// Returns a point-in-time operational snapshot.

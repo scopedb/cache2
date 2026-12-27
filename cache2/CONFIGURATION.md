@@ -211,6 +211,12 @@ Size POSIX workers from peak concurrent L2 reads, not total requests. For io_uri
 
 Direct I/O expands reads to 4 KiB boundaries within the selected Region. Small or unaligned records therefore need more buffer and device bytes than their payload size suggests. Include that amplification when setting memory headroom and read concurrency.
 
+### Optional background pacing for active reads
+
+`RuntimeOptions::background_io_yield_at_reads` defaults to `None`. Set it to an occupied foreground slot count from one through total read capacity. For example, `Some(3)` starts pacing at three concurrent device-bound reads in a four-worker POSIX pool. Choose a threshold from observed concurrency. The read pool depth on io_uring may greatly exceed the number of active clients.
+
+At or above the threshold, ordinary partial flushes defer once for up to one additional millisecond and ahead reclaim uses the existing 25 ms maximum pacing interval. Worker notifications can end either wait early. Urgent flushes, rotation, footerless full records, drain, close and urgent reclaim bypass this pacing. Existing fill budgets and device timeouts still apply independently. Longer staging residence can increase batch sizes and buffer pressure. Check write rejections and free Regions alongside batch completion latency.
+
 ### Append shards, write execution, and flush threshold
 
 The write pipeline is:

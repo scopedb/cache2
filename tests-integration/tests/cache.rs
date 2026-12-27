@@ -156,6 +156,38 @@ fn eventually_admitted<T>(mut put: impl FnMut() -> Result<T, Error>) -> T {
     }
 }
 
+#[tokio::test]
+async fn io_pressure_uses_configured_pool_bounds_without_activity_counters() {
+    let files = TestCache::new("io-pressure");
+    let mut options = test_runtime_options(3, 2);
+    options.stats.activity_counters = false;
+    assert!(options.background_io_yield_at_reads.is_none());
+    for threshold in [0, 4] {
+        options.background_io_yield_at_reads = Some(threshold);
+        assert!(CacheConfig::new(test_storage(), options.clone()).is_err());
+    }
+    options.background_io_yield_at_reads = Some(3);
+    options.read_admission = ReadAdmission::Wait {
+        timeout: Duration::from_secs(1),
+        max_waiters: Some(7),
+    };
+    let config = CacheConfig::new(test_storage(), options).unwrap();
+    let cache = Cache::open(&files.data, config).await.unwrap();
+    let pressure = cache.io_pressure().unwrap();
+    assert_eq!(pressure.read.capacity, 3);
+    assert_eq!(pressure.read.in_flight, 0);
+    assert_eq!(pressure.write.capacity, 3);
+    assert_eq!(pressure.reclaim.capacity, 1);
+    assert_eq!(pressure.read_wait_capacity, 7);
+    assert_eq!(pressure.read_waiters, 0);
+    assert_eq!(pressure.background_io_yield_at_reads, Some(3));
+    cache.close_fast().await.unwrap();
+    assert_eq!(
+        cache.io_pressure().unwrap_err().kind(),
+        ErrorKind::Unavailable
+    );
+}
+
 #[test]
 fn explicit_tokio_handle_works_from_a_runtime_without_time_enabled() {
     let files = TestCache::new("explicit-tokio-handle");

@@ -1457,6 +1457,10 @@ impl IoEngine {
         );
     }
 
+    pub fn capacity(&self) -> usize {
+        self.state.max_in_flight
+    }
+
     pub fn in_flight(&self) -> usize {
         self.state.total_in_flight()
     }

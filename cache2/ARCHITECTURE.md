@@ -149,6 +149,12 @@ For Direct I/O, both drivers submit up to 512 KiB at a time per request. The nex
 
 Each lane uses one concrete `IoEngine` for admission, submission, cancellation, statistics, and shutdown. Driver-specific constructors start POSIX workers or an io_uring driver behind the same bounded command and completion protocol. Callers share the engine through `Arc`; its final owner joins the workers. Submitted requests retain their buffers and capacity until actual completion, independently of the caller's wait deadline.
 
+### Foreground read pressure
+
+The caller samples existing lane slot counters and read wait permits through `Cache::io_pressure()`. This takes work proportional to the number of lanes and adds no sampling to foreground requests. Reclaim reads occupy a separate pool and never count toward foreground pressure.
+
+With `background_io_yield_at_reads` enabled, workers check foreground occupancy at ordinary flush and ahead reclaim scheduling points. A flush can yield once before acquiring credits or starting its I/O timeout. Subsequent retries retain that decision until the batch completes or the shard rotates or empties. Workers reuse their wakeable waits so progress does not depend on another read completing. No request is reordered by size.
+
 ### Pre-timeout fill pressure
 
 `io::fill_control` owns optional background observations and adaptive fill admission. `Disabled` retains the existing path. Enabled modes preallocate a fixed observation table sized by append and reclaim worker counts. Background workers register before engine admission and retain their observations through completion validation and publication. A full table skips that request and counts `dropped_observations` instead of failing I/O. Workers checkpoint at one quarter of the I/O deadline, capped at 500 ms, and pause new fills without entering timeout recovery. Aggregate validated throughput provides an approximate drain estimate for snapshots and does not drive pause decisions. Pressure is `Healthy` or `Paused` and does not change terminal health or prove a device fault.
