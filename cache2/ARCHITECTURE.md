@@ -191,7 +191,9 @@ Recovery restores the L2 index and Region ownership, queue, generation, and writ
 
 ### Open state machine
 
-Open first acquires exclusive ownership of the data and state files, then inspects the data superblock and the two state slots without scanning Region extents (on Unix, warm recovery also avoids scanning the complete index; on Windows, warm recovery reads the complete index image eagerly into private heap storage). If the data file is non-empty, not all-zero, and does not carry the C² data magic, open rejects it with `ErrorKind::InvalidInput` without modifying or truncating the file. Recognized C² files with an older format version or an unsupported future format version are silently dropped and reformatted cold:
+Open locks and checks the data file before creating any sidecar. If the first page is all zero, open checks the remaining bytes in bounded chunks to distinguish an interrupted preallocation from a foreign file. A file without the C² data magic that contains any nonzero byte is rejected with `ErrorKind::InvalidInput` and left untouched.
+
+For recognized data files, open locks the state file and checks both state slots without scanning Region extents. On Unix, warm recovery also avoids scanning the complete index. On Windows, warm recovery reads the complete index image eagerly into private heap storage. Recognized C² files with an older format version or an unsupported future format version are silently dropped and reformatted cold:
 
 | Latest usable state                                     | Open result                                                                                  |
 | ------------------------------------------------------- | -------------------------------------------------------------------------------------------- |

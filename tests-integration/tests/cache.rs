@@ -1552,6 +1552,8 @@ async fn foreign_non_cache2_data_file_is_rejected_without_truncation() {
             b"#!/bin/sh\necho important user file\n".to_vec(),
         ),
         ("large-foreign", vec![0x42_u8; 8192]),
+        ("zero-prefix", [vec![0; 4096], vec![42; 4096]].concat()),
+        ("nonzero-last-byte", [vec![0; 256 * 1024], vec![1]].concat()),
     ] {
         let files = TestCache::new(label);
         let temporary = files.sidecar(".image.next");
@@ -1576,6 +1578,27 @@ async fn foreign_non_cache2_data_file_is_rejected_without_truncation() {
             "foreign file rejection must not create a .state sidecar ({label})"
         );
     }
+}
+
+#[tokio::test]
+async fn interrupted_zero_filled_preallocation_can_be_initialized() {
+    let files = TestCache::new("zero-filled-preallocation");
+    let cache = Cache::open(&files.data, test_config(1)).await.unwrap();
+    cache.close_fast().await.unwrap();
+    let len = fs::metadata(&files.data).unwrap().len();
+    fs::File::create(&files.data).unwrap().set_len(len).unwrap();
+
+    let cache = Cache::open(&files.data, test_config(1)).await.unwrap();
+    assert_eq!(cache.startup_mode(), StartupMode::Cold);
+    cache.put("fresh", "value").unwrap();
+    cache.close_warm().await.unwrap();
+    let reopened = Cache::open(&files.data, test_config(1)).await.unwrap();
+    assert_eq!(reopened.startup_mode(), StartupMode::Warm);
+    assert_eq!(
+        reopened.get("fresh").await.unwrap().unwrap().as_ref(),
+        b"value"
+    );
+    reopened.close_fast().await.unwrap();
 }
 
 #[tokio::test]
