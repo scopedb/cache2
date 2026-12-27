@@ -215,6 +215,8 @@ Before workers start or the cache becomes observable, every successful open publ
 
 For a warm open, the state, data superblock, image header, image length, index layout, and Region metadata must describe one identity and generation. The checks include the cache UUID, data and image identities, generations, hash seed, storage-layout fingerprint, and expected geometry. A mismatch, unsupported format, missing/truncated image, invalid Region metadata, failed append-shard rebind, or unavailable private mapping rejects the complete image and starts cold.
 
+Recovery reads each Active Region's footer and partial data page directly into its reserved MemTable before workers start. This keeps the staging allocation within the same managed-memory reservation used during normal operation. If any footer fails validation, recovery drops all partially restored MemTables and releases their reservation before allocating empty ones for a cold start.
+
 On Unix (`Linux` and `macOS`), the index image is mapped writable and private (`MAP_PRIVATE`), so runtime mutations use copy-on-write pages and never modify the immutable clean image, and warm startup performs no O(slot-count) index read. On Windows, warm recovery instead reads the complete index image eagerly into a private heap buffer in MiB batches during open, incurring O(slot-count) upfront I/O (which can be material for multi-GiB indexes) before the cache starts serving requests. On all platforms, index pages are validated lazily on first read or mutation, while the header and Region metadata are validated eagerly. A page CRC, identity, layout, or slot-semantics failure makes the shared image unusable and moves safe reads to miss-only rather than returning unvalidated data.
 
 ### Warm close publication

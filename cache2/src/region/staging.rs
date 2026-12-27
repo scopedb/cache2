@@ -144,21 +144,6 @@ pub struct FooterlessSinglePublish {
     pub previous_location: Option<PackedLocation>,
 }
 
-/// Restored state for a partially-filled Active Region reopened from a warm
-/// `close_warm()` footer.
-#[derive(Clone, Debug)]
-pub struct RestoredActiveMemTable {
-    pub shard_id: usize,
-    pub region_id: u32,
-    pub region_generation: u64,
-    pub data_end: u32,
-    pub physical_record_count: u32,
-    pub tail_offset: u32,
-    pub tail_bytes: Vec<u8>,
-    pub entries_bytes: Vec<u8>,
-    pub entry_count: u32,
-}
-
 pub struct IoWriteSegment {
     pub start_offset: u64,
     pub end_offset: u64,
@@ -850,71 +835,60 @@ impl AppendStaging {
         self.chunk_bytes
     }
 
-    /// Restores a partially-filled Active Region's tail bytes and footer entries
-    /// after warm recovery so new writes append contiguously without losing
-    /// prior footer entries.
-    pub fn restore_active(&self, restored: RestoredActiveMemTable) -> Result<(), StagingError> {
+    /// Gives recovery exclusive access to the final, already charged MemTable.
+    pub fn recovery_buffer(&mut self, shard_id: usize) -> Result<&mut [u8], StagingError> {
         let shard = self
             .shards
-            .get(restored.shard_id)
+            .get_mut(shard_id)
             .ok_or(StagingError::InvalidShard)?;
-        let mut state = lock_unpoisoned(&shard.state);
-        ensure_open(&state)?;
+        let state = shard.state.get_mut().map_err(|_| StagingError::Failed)?;
+        ensure_open(state)?;
         if !state.cursor.is_empty() || state.in_flight.is_some() {
             return Err(StagingError::Invariant(
                 "cannot restore onto a non-empty staging shard",
             ));
         }
-        let entries_len = restored.entries_bytes.len();
-        if entries_len != restored.entry_count as usize * FOOTER_ENTRY_SIZE {
-            return Err(StagingError::Invariant(
-                "restored footer entry byte length mismatch",
-            ));
-        }
-        let footer_start = self
-            .chunk_bytes
-            .checked_sub(FOOTER_TRAILER_SIZE)
-            .and_then(|end| end.checked_sub(entries_len))
-            .ok_or(StagingError::Invariant("restored footer exceeds Region"))?;
-        if (restored.data_end as usize) > footer_start {
-            return Err(StagingError::Invariant(
-                "restored Active Region data overlaps footer",
-            ));
-        }
-        let tail_start = restored.tail_offset as usize;
-        let tail_end = tail_start
-            .checked_add(restored.tail_bytes.len())
-            .ok_or(StagingError::Invariant("restored tail range overflow"))?;
-        if tail_end > restored.data_end as usize {
-            return Err(StagingError::Invariant(
-                "restored tail bytes exceed data_end",
-            ));
-        }
-        let active_idx = state
+        let idx = state
             .active_slot
             .ok_or(StagingError::Invariant("staging lost active buffer"))?;
-        let active = &shard.slots[active_idx].buffer;
-        // SAFETY: startup restore runs before any worker or reader starts.
-        unsafe {
-            if !restored.tail_bytes.is_empty() {
-                active.data.write_bytes_at(tail_start, &restored.tail_bytes);
-            }
-            if !restored.entries_bytes.is_empty() {
-                active
-                    .data
-                    .write_bytes_at(footer_start, &restored.entries_bytes);
-            }
-        }
-        active.advance_flushed_entry_count(restored.entry_count);
-        state.cursor.region_id = restored.region_id;
-        state.cursor.region_generation = restored.region_generation;
-        state.cursor.data_end = restored.data_end;
-        state.cursor.flushed_data_cursor = restored.data_end;
-        state.cursor.entry_count = restored.entry_count;
-        state.cursor.flushed_entry_count = restored.entry_count;
-        state.cursor.physical_record_count = restored.physical_record_count;
-        state.cursor.flushed_physical_record_count = restored.physical_record_count;
-        state.cursor.max_seqno = restored.region_generation;
+        let active = Arc::get_mut(&mut shard.slots[idx].buffer)
+            .ok_or(StagingError::Invariant("shared MemTable during recovery"))?;
+        let data = Arc::get_mut(&mut active.data).ok_or(StagingError::Invariant(
+            "shared MemTable data during recovery",
+        ))?;
+        Ok(data.as_mut_slice())
+    }
+
+    /// Commits the validated footer and partial page loaded into the active buffer.
+    pub fn restore_active(
+        &mut self,
+        shard_id: usize,
+        region_id: u32,
+        trailer: FooterTrailer,
+    ) -> Result<(), StagingError> {
+        let shard = self
+            .shards
+            .get_mut(shard_id)
+            .ok_or(StagingError::InvalidShard)?;
+        let state = shard.state.get_mut().map_err(|_| StagingError::Failed)?;
+        let idx = state
+            .active_slot
+            .ok_or(StagingError::Invariant("staging lost active buffer"))?;
+        shard.slots[idx]
+            .buffer
+            .advance_flushed_entry_count(trailer.entry_count);
+        state.cursor = ActiveCursor {
+            region_id,
+            region_generation: trailer.region_generation,
+            data_end: trailer.data_end_offset,
+            flushed_data_cursor: trailer.data_end_offset,
+            entry_count: trailer.entry_count,
+            flushed_entry_count: trailer.entry_count,
+            physical_record_count: trailer.physical_record_count,
+            flushed_physical_record_count: trailer.physical_record_count,
+            max_seqno: trailer.region_generation,
+            ..ActiveCursor::default()
+        };
         Ok(())
     }
 

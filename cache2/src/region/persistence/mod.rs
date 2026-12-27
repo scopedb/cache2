@@ -36,6 +36,7 @@ use crate::io::file::write_all_at;
 use crate::io::fs::FileSystem;
 use crate::io::fs::OsFileSystem;
 use crate::io::fs::parent_directory;
+use crate::managed_memory::ManagedMemory;
 use crate::region::FrozenRegionStore;
 use crate::region::RegionHealthLatch;
 use crate::region::RegionStore;
@@ -55,6 +56,7 @@ use crate::region::index::storage::canonical_index_partition_ranges;
 use crate::region::index_storage_io_error;
 use crate::region::metadata_partition_stats;
 use crate::region::metadata_partition_stats_match;
+use crate::region::record::MIN_ENCODED_RECORD_SIZE;
 use crate::region::recovery::DATA_MAGIC;
 use crate::region::recovery::DataSuperblock;
 use crate::region::recovery::DataSuperblockProbe;
@@ -86,7 +88,9 @@ use crate::region::recovery::prepare_next_state;
 use crate::region::recovery::prepare_running_barrier;
 use crate::region::recovery::recovery_image_index_len;
 use crate::region::region_metadata_io_error;
-use crate::region::staging::RestoredActiveMemTable;
+use crate::region::region_mutation_io_error;
+use crate::region::staging::AppendStaging;
+use crate::region::staging_io_error;
 use crate::snapshot::StartupMode;
 
 #[cfg(test)]
@@ -327,29 +331,45 @@ impl<F: FileSystem> RegionPersistence<F> {
         &mut self,
         index_slots: usize,
         append_shards: u32,
-    ) -> io::Result<(RegionStore, Vec<RestoredActiveMemTable>, StartupMode)> {
-        match self.inspect_recovery(index_slots)? {
-            InspectOutcome::FreshCold => Ok((
-                self.cold_regions(index_slots, append_shards, false)?,
-                Vec::new(),
-                StartupMode::Cold,
-            )),
-            InspectOutcome::ExistingCold => Ok((
-                self.cold_regions(index_slots, append_shards, true)?,
-                Vec::new(),
-                StartupMode::Cold,
-            )),
+        managed_memory: &ManagedMemory,
+    ) -> io::Result<(RegionStore, AppendStaging, StartupMode)> {
+        let outcome = self.inspect_recovery(index_slots)?;
+        let data = self.data_superblock()?;
+        let region_bytes = usize::try_from(data.geometry.region_size)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Region size is too large"))?;
+        let new_staging = || {
+            AppendStaging::try_new(
+                append_shards as usize,
+                region_bytes,
+                data.geometry.region_size,
+                managed_memory,
+            )
+        };
+        let reset_files = match outcome {
+            InspectOutcome::FreshCold => false,
+            InspectOutcome::ExistingCold => true,
             InspectOutcome::Warm(image) => {
-                match self.recover_regions(*image, index_slots, append_shards)? {
-                    Some((regions, restored)) => Ok((regions, restored, StartupMode::Warm)),
-                    None => Ok((
-                        self.cold_regions(index_slots, append_shards, true)?,
-                        Vec::new(),
-                        StartupMode::Cold,
-                    )),
+                if let Some(mut regions) =
+                    self.recover_regions(*image, index_slots, append_shards)?
+                {
+                    let mut staging = new_staging()?;
+                    if restore_active_memtables(
+                        &self.files()?.data,
+                        data,
+                        &mut regions,
+                        &mut staging,
+                    )? {
+                        return Ok((regions, staging, StartupMode::Warm));
+                    }
+                    self.log_cold_recovery("active_region_footer_invalid");
+                    // Drop every partially restored shard and its reservation before
+                    // allocating the empty cache, even at the minimum memory limit.
                 }
+                true
             }
-        }
+        };
+        let regions = self.cold_regions(index_slots, append_shards, reset_files)?;
+        Ok((regions, new_staging()?, StartupMode::Cold))
     }
 
     /// Return an eligible clean image or select a cold start without scanning
@@ -570,7 +590,7 @@ impl<F: FileSystem> RegionPersistence<F> {
         mut image: RecoveryImage,
         index_slots: usize,
         append_shards: u32,
-    ) -> io::Result<Option<(RegionStore, Vec<RestoredActiveMemTable>)>> {
+    ) -> io::Result<Option<RegionStore>> {
         let previous_append_shards = image.metadata.root.shard_count;
         if previous_append_shards != append_shards {
             let added_shards = append_shards.saturating_sub(previous_append_shards);
@@ -584,15 +604,6 @@ impl<F: FileSystem> RegionPersistence<F> {
             }
             self.log_append_shards_rebind_planned(previous_append_shards, append_shards);
         }
-        let data = self.data_superblock()?;
-        let restored =
-            match load_restored_active_memtables(&self.files()?.data, data, &image.metadata)? {
-                Some(restored) => restored,
-                None => {
-                    self.log_cold_recovery("active_region_footer_invalid");
-                    return Ok(None);
-                }
-            };
         let partition_stats = metadata_partition_stats(&image.metadata)?;
         let binding = index_image_binding(image.header);
         let index_mapping_bytes = if INDEX_COPY_ON_WRITE {
@@ -622,7 +633,7 @@ impl<F: FileSystem> RegionPersistence<F> {
             }
         };
         let regions = RegionStore::from_recovery(index, image.metadata)?;
-        Ok(Some((regions, restored)))
+        Ok(Some(regions))
     }
 
     /// Replace both state slots with durable `RUNNING` generations so a torn
@@ -942,117 +953,92 @@ fn inspect_or_format_data<D: StorageFile>(
     }
 }
 
-/// Validates and loads the sealed footers of any partially-filled Active
-/// Regions so they can resume appending in place after a warm reopen.
-fn load_restored_active_memtables<D>(
-    data_file: &D,
+/// Restores each Active Region directly into its reserved MemTable. Nothing
+/// is shared with workers until all footers and partial pages have validated.
+fn restore_active_memtables(
+    data_file: &dyn PositionedIo,
     data: DataSuperblock,
-    metadata: &RegionMetadata,
-) -> io::Result<Option<Vec<RestoredActiveMemTable>>>
-where
-    D: PositionedIo,
-{
-    let mut restored = Vec::new();
-    for (region_id, record) in metadata.regions.iter().copied().enumerate() {
-        if record.state != RegionState::Active
-            || record.durable_used_offset == 0
-            || record.footer_len == 0
-        {
+    regions: &mut RegionStore,
+    staging: &mut AppendStaging,
+) -> io::Result<bool> {
+    let manager = regions.manager.state.get_mut().expect("new Region manager");
+    for shard_id in 0..manager.active_regions().len() {
+        let region_id = manager.active_regions()[shard_id];
+        let record = manager.regions()[region_id as usize];
+        if record.completed_used == 0 || record.footer_len == 0 {
             continue;
         }
-        let region_id_u32 = u32::try_from(region_id)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Region id overflow"))?;
-        let footer_len = usize::try_from(record.footer_len).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "footer length exceeds usize")
-        })?;
-        let Some(footer_start) = record.durable_used_offset.checked_sub(footer_len as u64) else {
-            return Ok(None);
+        let footer_len = u64::from(record.footer_len);
+        let Some(footer_start) = record.completed_used.checked_sub(footer_len) else {
+            return Ok(false);
         };
-        let Some(footer_abs) =
-            data.geometry
-                .span_offset(region_id_u32, footer_start, footer_len as u64)
+        let Some(footer_abs) = data
+            .geometry
+            .span_offset(region_id, footer_start, footer_len)
         else {
-            return Ok(None);
+            return Ok(false);
         };
-        let mut footer_bytes = Vec::new();
-        footer_bytes.try_reserve_exact(footer_len).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                "cannot allocate active Region footer buffer",
-            )
-        })?;
-        footer_bytes.resize(footer_len, 0);
-        if let Err(error) = read_exact_at(data_file, &mut footer_bytes, footer_abs) {
+        let buffer = staging
+            .recovery_buffer(shard_id)
+            .map_err(staging_io_error)?;
+        // A compact warm-close footer may be before the end of its extent.
+        // In memory the entries always grow down from the end of the Region.
+        let Some(offset) = buffer.len().checked_sub(record.footer_len as usize) else {
+            return Ok(false);
+        };
+        let footer = &mut buffer[offset..];
+        if let Err(error) = read_exact_at(data_file, footer, footer_abs) {
             if error.kind() == io::ErrorKind::UnexpectedEof {
-                return Ok(None);
+                return Ok(false);
             }
             return Err(error);
         }
-        let Some(trailer_slice) = footer_bytes.get(footer_len - FOOTER_TRAILER_SIZE..) else {
-            return Ok(None);
+        let Some((entries, trailer_bytes)) = footer.split_last_chunk::<FOOTER_TRAILER_SIZE>()
+        else {
+            return Ok(false);
         };
-        let Some(trailer) = FooterTrailer::decode(trailer_slice) else {
-            return Ok(None);
+        let Some(trailer) = FooterTrailer::decode(trailer_bytes) else {
+            return Ok(false);
         };
-        let entries_len = footer_len - FOOTER_TRAILER_SIZE;
-        let entries_bytes = &footer_bytes[..entries_len];
         if trailer.region_generation != record.created_seqno
             || u64::from(trailer.footer_start_offset) != footer_start
-            || trailer.entry_count as usize * FOOTER_ENTRY_SIZE != entries_len
+            || trailer.footer_len() != Some(record.footer_len)
             || u64::from(trailer.physical_record_count) != record.physical_record_count
-            || crc32c(&[entries_bytes]) != trailer.entries_crc32c
+            || crc32c(&[entries]) != trailer.entries_crc32c
         {
-            return Ok(None);
+            return Ok(false);
         }
-        // Only reopen in place if at least one minimal 64-byte record plus one
-        // 16-byte footer entry still fits in this Region; otherwise leave it
-        // finalized so it rotates into Sealed on first write.
-        let required_for_next = u64::from(trailer.data_end_offset)
-            .saturating_add(64)
-            .saturating_add(footer_len as u64)
-            .saturating_add(FOOTER_ENTRY_SIZE as u64);
-        if required_for_next > data.geometry.region_size {
+        // Leave a full Region finalized so it rotates on the first append.
+        let data_end = u64::from(trailer.data_end_offset);
+        if data_end + MIN_ENCODED_RECORD_SIZE + footer_len + FOOTER_ENTRY_SIZE as u64
+            > data.geometry.region_size
+        {
             continue;
         }
-        let align = DIRECT_IO_ALIGNMENT as u32;
-        let tail_offset = trailer.data_end_offset & !(align - 1);
-        let tail_len = (trailer.data_end_offset - tail_offset) as usize;
-        let mut tail_bytes = Vec::new();
-        if tail_len > 0 {
+        let tail_start = trailer.data_end_offset as usize & !(DIRECT_IO_ALIGNMENT - 1);
+        let tail = &mut buffer[tail_start..trailer.data_end_offset as usize];
+        if !tail.is_empty() {
             let Some(tail_abs) =
                 data.geometry
-                    .span_offset(region_id_u32, u64::from(tail_offset), tail_len as u64)
+                    .span_offset(region_id, tail_start as u64, tail.len() as u64)
             else {
-                return Ok(None);
+                return Ok(false);
             };
-            tail_bytes.try_reserve_exact(tail_len).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    "cannot allocate active Region tail buffer",
-                )
-            })?;
-            tail_bytes.resize(tail_len, 0);
-            if let Err(error) = read_exact_at(data_file, &mut tail_bytes, tail_abs) {
+            if let Err(error) = read_exact_at(data_file, tail, tail_abs) {
                 if error.kind() == io::ErrorKind::UnexpectedEof {
-                    return Ok(None);
+                    return Ok(false);
                 }
                 return Err(error);
             }
         }
-        footer_bytes.truncate(entries_len);
-        restored.push(RestoredActiveMemTable {
-            shard_id: record.queue_ordinal as usize,
-            region_id: region_id_u32,
-            region_generation: record.created_seqno,
-            data_end: trailer.data_end_offset,
-            physical_record_count: trailer.physical_record_count,
-            tail_offset,
-            tail_bytes,
-            entries_bytes: footer_bytes,
-            entry_count: trailer.entry_count,
-        });
+        staging
+            .restore_active(shard_id, region_id, trailer)
+            .map_err(staging_io_error)?;
+        manager
+            .reopen_active_region(shard_id, region_id, data_end)
+            .map_err(region_mutation_io_error)?;
     }
-    Ok(Some(restored))
+    Ok(true)
 }
 
 /// Invalidates every old recovery authority before discarding Region bytes.

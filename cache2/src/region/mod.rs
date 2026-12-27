@@ -478,18 +478,6 @@ impl RegionStore {
         self.region_generations.len()
     }
 
-    pub fn reopen_active_region(
-        &self,
-        shard_id: usize,
-        region_id: u32,
-        data_end: u64,
-    ) -> io::Result<()> {
-        self.manager
-            .lock()?
-            .reopen_active_region(shard_id, region_id, data_end)
-            .map_err(|error| region_mutation_context("reopen active Region", error))
-    }
-
     pub fn is_reclaim_urgent(&self) -> io::Result<bool> {
         Ok(self.manager.lock()?.is_reclaim_urgent())
     }

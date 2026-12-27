@@ -39,6 +39,7 @@ use crate::region::index::storage::canonical_index_partition_ranges;
 use crate::region::index::storage::page_format::INDEX_IMAGE_PAGE_SIZE;
 use crate::region::index::storage::page_format::INDEX_IMAGE_SLOTS_PER_PAGE;
 use crate::region::index::storage::validated_index_partition_ranges;
+use crate::region::record::MIN_ENCODED_RECORD_SIZE;
 use crate::region::recovery::DataSuperblock;
 use crate::region::recovery::PersistentId;
 use crate::region::recovery::RECOVERY_PAGE_SIZE;
@@ -56,7 +57,6 @@ const REGION_METADATA_PARTITIONS_PER_PAGE: usize =
 
 const PAGE_MAGIC: [u8; 8] = *b"CRRMD\0\0\0";
 pub const FORMAT_VERSION: u16 = 2;
-const MIN_ENCODED_RECORD_SIZE: u64 = 64;
 const MAX_SHARDS: usize = 256;
 
 pub const fn is_legacy_metadata_version(version: u16) -> bool {

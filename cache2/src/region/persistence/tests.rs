@@ -47,6 +47,7 @@ use crate::config::runtime::CachePolicy;
 use crate::config::runtime::PosixIoOptions;
 use crate::config::runtime::ReadAdmission;
 use crate::config::runtime::RuntimeOptions;
+use crate::config::storage::cache_config;
 use crate::error::from_io;
 use crate::fixtures::TestDirectory;
 use crate::fixtures::assert_pending;
@@ -1931,6 +1932,144 @@ fn complete_warm_image_maps_without_rebuilding_index_slots() {
             .unwrap(),
         value
     );
+    recovered.close_fast().unwrap();
+}
+
+#[test]
+fn warm_footer_and_tail_reads_use_only_reserved_memtables() {
+    struct MemTableReads<'a> {
+        file: &'a dyn PositionedIo,
+        buffers: Vec<std::ops::Range<usize>>,
+    }
+
+    impl PositionedIo for MemTableReads<'_> {
+        fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+            let start = buffer.as_ptr().addr();
+            assert!(
+                self.buffers
+                    .iter()
+                    .any(|range| { start >= range.start && start + buffer.len() <= range.end }),
+                "recovery read used an extra allocation"
+            );
+            self.file.read_at(buffer, offset)
+        }
+
+        fn write_at(&self, _: WritePoint, _: &[u8], _: u64) -> io::Result<usize> {
+            panic!("restoring MemTables must not write the data file")
+        }
+    }
+
+    let directory = TestDirectory::new("in-place-recovery");
+    let data = production_data_superblock(64 * 1024);
+    let mut first = CacheSession::for_test(directory.paths.clone(), data, 64).unwrap();
+    for shard in 0..REGION_SHARDS {
+        let key = key_for_shard(data, u64::from(shard), 0);
+        // Build a multi-page footer in every shard, ending with a partial data page.
+        for _ in 0..=RECOVERY_PAGE_SIZE / FOOTER_ENTRY_SIZE {
+            eventually_admitted(|| first.put_value(&key, b"unaligned"));
+        }
+    }
+    first.close_warm().unwrap();
+
+    let mut persistence = RegionPersistence::new(directory.paths.clone(), data, OsFileSystem);
+    persistence.acquire_exclusive(IoMode::Buffered).unwrap();
+    let InspectOutcome::Warm(image) = persistence.inspect_recovery(64).unwrap() else {
+        panic!("expected a warm image");
+    };
+    let mut regions = persistence
+        .recover_regions(*image, 64, REGION_SHARDS)
+        .unwrap()
+        .unwrap();
+    let shards = REGION_SHARDS as usize;
+    for record in &regions.manager.lock().unwrap().regions()[..shards] {
+        assert!(record.footer_len as usize > RECOVERY_PAGE_SIZE);
+    }
+    let size = data.geometry.region_size as usize;
+    let limit = AppendStaging::reservation_bytes(shards, size).unwrap();
+    let memory = ManagedMemory::try_new(ManagedMemoryLimits {
+        memory_limit_bytes: limit,
+        reserved_memory_bytes: 0,
+    })
+    .unwrap();
+    let mut staging =
+        AppendStaging::try_new(shards, size, data.geometry.region_size, &memory).unwrap();
+    let reads = MemTableReads {
+        file: &persistence.files().unwrap().data,
+        buffers: (0..shards)
+            .map(|id| {
+                let start = staging.recovery_buffer(id).unwrap().as_ptr().addr();
+                start..start + size
+            })
+            .collect(),
+    };
+    assert!(restore_active_memtables(&reads, data, &mut regions, &mut staging).unwrap());
+    for record in &regions.manager.lock().unwrap().regions()[..shards] {
+        assert_eq!(record.footer_len, 0);
+        assert!(
+            !record
+                .completed_used
+                .is_multiple_of(RECOVERY_PAGE_SIZE as u64)
+        );
+    }
+    assert_eq!(memory.snapshot().peak_bytes, limit);
+    persistence.release_exclusive().unwrap();
+}
+
+#[test]
+fn invalid_last_footer_discards_all_restored_shards_at_the_memory_floor() {
+    let directory = TestDirectory::new("discard-partial-recovery");
+    let data = test_data_superblock();
+    let mut options = RuntimeOptions {
+        append_shards: REGION_SHARDS,
+        l1_capacity_bytes: 0,
+        ..RuntimeOptions::default()
+    };
+    options.managed_memory_limit_bytes =
+        cache_config(data.geometry, 64, options.clone()).minimum_memory_bytes();
+    let open = || {
+        CacheSession::for_test_with_options(directory.paths.clone(), data, 64, options.clone())
+            .unwrap()
+    };
+    let mut first = open();
+    let keys: Vec<_> = (0..REGION_SHARDS)
+        .map(|shard| key_for_shard(data, u64::from(shard), 0))
+        .collect();
+    for key in &keys {
+        eventually_admitted(|| first.put_value(key, b"old"));
+    }
+    first.close_warm().unwrap();
+
+    let file = File::options()
+        .write(true)
+        .open(&directory.paths.data)
+        .unwrap();
+    let offset = data
+        .geometry
+        .span_offset(REGION_SHARDS - 1, 0, data.geometry.region_size)
+        .unwrap();
+    write_all_file_at(&file, &vec![0; data.geometry.region_size as usize], offset).unwrap();
+    file.sync_data().unwrap();
+    drop(file);
+
+    let mut cold = open();
+    assert_eq!(cold.startup(), StartupMode::Cold);
+    assert_eq!(
+        cold.detailed_snapshot()
+            .unwrap()
+            .region
+            .physical_record_count,
+        0
+    );
+    for key in &keys {
+        assert!(cold.get_value(key).unwrap().is_none());
+        eventually_admitted(|| cold.put_value(key, b"new"));
+    }
+    cold.close_warm().unwrap();
+    let mut recovered = open();
+    assert_eq!(recovered.startup(), StartupMode::Warm);
+    for key in &keys {
+        assert_eq!(recovered.get_value(key).unwrap().unwrap().value(), b"new");
+    }
     recovered.close_fast().unwrap();
 }
 

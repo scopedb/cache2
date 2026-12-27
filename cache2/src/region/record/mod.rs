@@ -32,6 +32,8 @@ pub const RECORD_FORMAT_VERSION: u16 = 1;
 
 pub const RECORD_HEADER_SIZE: usize = 48;
 pub const RECORD_ALIGNMENT: u32 = 32;
+pub const MIN_ENCODED_RECORD_SIZE: u64 =
+    RECORD_HEADER_SIZE.next_multiple_of(RECORD_ALIGNMENT as usize) as u64;
 pub const PAGE_ALIGN_RECORD_THRESHOLD: u32 = 64 * 1024;
 
 /// Returns the aligned start offset for appending a `record_bytes`-byte record

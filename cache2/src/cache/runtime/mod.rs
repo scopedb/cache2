@@ -71,7 +71,6 @@ use crate::io::fill_control::FlushCharge;
 use crate::managed_memory::BufferLease;
 use crate::managed_memory::CACHE_THREAD_STACK_BYTES;
 use crate::managed_memory::ManagedMemory;
-use crate::managed_memory::ManagedMemoryLimits;
 use crate::memory::MemoryLookup;
 use crate::memory::MemoryReadToken;
 use crate::memory::MemoryStore;
@@ -103,7 +102,6 @@ use crate::region::record::codec::hash_key;
 use crate::region::record::codec::required_record_bytes;
 use crate::region::recovery::DataSuperblock;
 use crate::region::staging::AppendStaging;
-use crate::region::staging::RestoredActiveMemTable;
 use crate::region::staging::StagingError;
 use crate::region::staging::VolatileLookup;
 use crate::snapshot::CacheHealth;
@@ -896,7 +894,8 @@ impl CacheRuntime {
         data: DataSuperblock,
         handles: DataFileHandles,
         config: CacheConfig,
-        restored_active: Vec<RestoredActiveMemTable>,
+        managed_memory: ManagedMemory,
+        staging: AppendStaging,
     ) -> io::Result<Self> {
         // Recovery supplies independently validated metadata. It must still
         // match the configuration selected for this open.
@@ -915,21 +914,14 @@ impl CacheRuntime {
         let reclaim_worker_count = IoPoolTopology::reclaim(options.io_engine).max_in_flight();
         regions.configure_reclaim_workers(reclaim_worker_count)?;
         regions.set_index_activity_counters_enabled(options.stats.activity_counters);
-        let metrics = Arc::new(RuntimeMetrics::new(
-            regions.shard_count(),
-            options.stats,
-            config.storage().peak_disk_bytes(),
-        )?);
-        let operations = Arc::new(MutationGate::new());
         let workers = start_workers(
             regions,
             data,
             handles,
             config,
-            metrics,
-            operations,
+            managed_memory,
+            staging,
             reclaim_worker_count,
-            restored_active,
         )?;
         let state = Arc::clone(&workers.state);
         Ok(Self {
@@ -1731,46 +1723,27 @@ fn abort_worker_start(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "startup bundles validated handles, config, recovery state, and worker topology"
-)]
 fn start_workers(
     regions: Arc<RegionStore>,
     data: DataSuperblock,
     handles: DataFileHandles,
     config: CacheConfig,
-    metrics: Arc<RuntimeMetrics>,
-    operations: Arc<MutationGate>,
+    managed_memory: ManagedMemory,
+    staging: AppendStaging,
     reclaim_worker_count: usize,
-    restored_active: Vec<RestoredActiveMemTable>,
 ) -> io::Result<RuntimeWorkers> {
     let shard_count = regions.shard_count();
     let options = config.runtime();
     let l1_entry_capacity = config.l1_entry_capacity();
-    let memory_limit = options.managed_memory_limit_bytes;
-    let managed_memory = Arc::new(ManagedMemory::try_new(ManagedMemoryLimits {
-        memory_limit_bytes: memory_limit,
-        reserved_memory_bytes: config.reserved_memory_bytes(),
-    })?);
-    let region_bytes = usize::try_from(data.geometry.region_size)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Region size is too large"))?;
-    let staging = Arc::new(AppendStaging::try_new(
-        shard_count,
-        region_bytes,
-        data.geometry.region_size,
-        &managed_memory,
+    let metrics = Arc::new(RuntimeMetrics::new(
+        regions.shard_count(),
+        options.stats,
+        config.storage().peak_disk_bytes(),
     )?);
-    for restored in restored_active {
-        regions.reopen_active_region(
-            restored.shard_id,
-            restored.region_id,
-            u64::from(restored.data_end),
-        )?;
-        staging
-            .restore_active(restored)
-            .map_err(staging_runtime_error)?;
-    }
+    let operations = Arc::new(MutationGate::new());
+    let managed_memory = Arc::new(managed_memory);
+    let staging = Arc::new(staging);
+    let region_bytes = staging.chunk_bytes();
     let memory = Arc::new(MemoryStore::for_runtime(options, l1_entry_capacity)?);
     let reclaim_buffer_bytes = region_bytes.min(RECLAIM_BUFFER_MAX_BYTES);
     let mut reclaim_buffers = Vec::new();
