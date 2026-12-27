@@ -410,6 +410,13 @@ pub struct IoObservation<'a> {
 }
 
 impl IoObservation<'_> {
+    pub fn add_segment(&mut self, bytes: u64) {
+        let slot = &self.control.slots[self.index];
+        // The observation owns this slot until drop. Snapshots only read it.
+        let total = slot.bytes.load(Ordering::Relaxed).saturating_add(bytes);
+        slot.bytes.store(total, Ordering::Relaxed);
+    }
+
     pub fn note_slow(&mut self) {
         if self.slow {
             return;
@@ -454,6 +461,8 @@ mod tests {
     use std::thread;
 
     use super::*;
+    use crate::io::background::BackgroundIoAttempt;
+    use crate::io::background::IoRecovery;
     use crate::simulation::Simulation;
     use crate::simulation::for_each_seed;
 
@@ -651,6 +660,58 @@ mod tests {
             }
         });
         assert_eq!(accepted.load(Ordering::Relaxed), 10);
+    }
+
+    #[test]
+    fn partial_flush_counts_both_segments_only_after_publication() {
+        for success in [false, true] {
+            let fill = control(false);
+            let recovery = IoRecovery::new(None);
+            let mut attempt = BackgroundIoAttempt::new(&recovery, Some(&fill));
+            attempt.start(8192, Duration::from_secs(1));
+            attempt.clear_slow();
+            attempt.start(4096, Duration::from_secs(1));
+            let pending = fill.snapshot();
+            assert_eq!(pending.outstanding_operations, 1);
+            assert_eq!(pending.outstanding_bytes, 12288);
+            assert_eq!(fill.completed_bytes.load(Ordering::Relaxed), 0);
+            if success {
+                attempt.finish();
+            } else {
+                drop(attempt);
+            }
+            assert_eq!(fill.snapshot().outstanding_operations, 0);
+            assert_eq!(
+                fill.completed_bytes.load(Ordering::Relaxed),
+                if success { 12288 } else { 0 }
+            );
+        }
+    }
+
+    #[test]
+    fn partial_flush_observes_slow_tail_while_reclaim_occupies_other_slot() {
+        let fill = FillController::new(
+            FillControlOptions::Adaptive(FillLimits::new(64_000, 100)),
+            2,
+            16384,
+        )
+        .unwrap()
+        .unwrap();
+        let _reclaim = fill.observe_io(4096).unwrap();
+        let recovery = IoRecovery::new(None);
+        let mut attempt = BackgroundIoAttempt::new(&recovery, Some(&fill));
+        attempt.start(8192, Duration::from_secs(1));
+        attempt.clear_slow();
+        attempt.start(4096, Duration::from_secs(1));
+        attempt.note_slow();
+        assert_eq!(fill.snapshot().pressure, FillPressure::Paused);
+        assert_eq!(fill.snapshot().dropped_observations, 0);
+        assert!(!fill.try_admit_fill());
+        attempt.clear_slow();
+        assert!(fill.try_admit_fill());
+        attempt.finish();
+        assert_eq!(fill.snapshot().outstanding_operations, 1);
+        assert_eq!(fill.completed_bytes.load(Ordering::Relaxed), 12288);
     }
 
     #[test]

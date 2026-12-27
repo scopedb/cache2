@@ -102,7 +102,11 @@ impl<'a> BackgroundIoAttempt<'a> {
     pub fn start(&mut self, bytes: u64, timeout: Duration) {
         self.started = Some(Instant::now());
         self.io_timeout = timeout;
-        if let Some(fill) = self.fill_control {
+        // Partial flushes submit full pages and a tail separately, but
+        // validation and publication cover both segments together.
+        if let Some(observation) = &mut self.observation {
+            observation.add_segment(bytes);
+        } else if let Some(fill) = self.fill_control {
             self.observation = fill.observe_io(bytes);
         }
     }
