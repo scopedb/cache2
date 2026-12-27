@@ -1278,6 +1278,54 @@ async fn planned_reopen_rejects_incompatible_inputs_without_losing_the_clean_ima
 }
 
 #[tokio::test]
+async fn planned_max_value_sizes_regions_without_sacrificing_small_value_index_density() {
+    const LARGE: usize = 8 << 20;
+    let sizing = SizingOptions::new(48 << 20, 64 << 20)
+        .avg_value_bytes(4096)
+        .io_mode(IoMode::Buffered);
+    let small = CacheConfig::plan(sizing).unwrap();
+    let mixed = CacheConfig::plan(sizing.max_value_bytes(LARGE)).unwrap();
+    assert!(small.storage().region_size_bytes() < LARGE as u64);
+    let storage = mixed.storage();
+    assert!(storage.peak_disk_bytes() <= sizing.disk_budget_bytes);
+    assert!(mixed.minimum_memory_bytes() <= sizing.memory_budget_bytes);
+    let mut expected = StorageOptions::with_entry_size(
+        storage.capacity_bytes(),
+        sizing.avg_key_bytes,
+        sizing.avg_value_bytes,
+    );
+    expected.region_size_bytes = storage.region_size_bytes();
+    assert_eq!(storage, &expected.build().unwrap());
+
+    let files = TestCache::new("planned-max-value");
+    let cache = Cache::open(&files.data, small.clone()).await.unwrap();
+    cache.put_l2(b"saved", b"small").unwrap();
+    cache.close_warm().await.unwrap();
+    let error = Cache::open(&files.data, mixed.clone()).await.unwrap_err();
+    assert_eq!(error.operation(), ErrorOperation::Open);
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    let cache = Cache::open(&files.data, small.clone()).await.unwrap();
+    assert_eq!(
+        cache.get(b"saved").await.unwrap().unwrap().as_ref(),
+        b"small"
+    );
+    cache.close_fast().await.unwrap();
+
+    let key = [0x55; 4096];
+    let value = vec![0x19; LARGE];
+    let cache = Cache::open(&files.data, mixed).await.unwrap();
+    cache.put_l2(key.as_slice(), &value).unwrap();
+    cache.close_warm().await.unwrap();
+    let cache = Cache::open(&files.data, small).await.unwrap();
+    assert_eq!(cache.startup_mode(), StartupMode::Warm);
+    assert_eq!(
+        cache.get(key.as_slice()).await.unwrap().unwrap().as_ref(),
+        value
+    );
+    cache.close_fast().await.unwrap();
+}
+
+#[tokio::test]
 async fn planned_small_cache_can_store_a_large_chunk_among_small_values() {
     const LARGE: usize = 8 * 1024 * 1024;
     let files = TestCache::new("planned-mixed-values");

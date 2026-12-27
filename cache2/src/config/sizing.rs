@@ -43,6 +43,7 @@ use crate::memory::MEMORY_ENTRY_OVERHEAD_BYTES;
 use crate::region::index::packed::MAX_PACKED_REGION_COUNT;
 use crate::region::index::packed::MAX_PACKED_REGION_SIZE;
 use crate::region::record::MAX_KEY_SIZE;
+use crate::region::record::codec::required_record_bytes;
 
 const MIB: usize = 1024 * 1024;
 const TIB: u64 = 1024 * 1024 * 1024 * 1024;
@@ -58,12 +59,13 @@ const MIN_AUTO_L1_ENTRIES: usize = 16;
 const PLANNED_READ_WAIT_TIMEOUT: Duration = Duration::from_millis(2);
 const PLANNED_READ_MAX_WAITERS: usize = 16;
 
+const MIN_PLANNED_REGION_SIZE: u64 = DEFAULT_REGION_SIZE / 16;
 const REGION_SIZE_LADDER: [u64; 5] = [
     DEFAULT_REGION_SIZE,
     DEFAULT_REGION_SIZE / 2,
     DEFAULT_REGION_SIZE / 4,
     DEFAULT_REGION_SIZE / 8,
-    DEFAULT_REGION_SIZE / 16,
+    MIN_PLANNED_REGION_SIZE,
 ];
 
 /// Explicit resource budgets and workload parameters for [`CacheConfig::plan`].
@@ -86,6 +88,10 @@ pub struct SizingOptions {
     /// Expected average value size in bytes, used to estimate index density.
     /// Defaults to 16 KiB. Larger records must still fit in one Region.
     pub avg_value_bytes: usize,
+    /// Largest value that must fit with any valid key. Defaults to `None`.
+    /// This sizes Regions without imposing a write limit. The planner caps
+    /// the estimated average at this size when it is smaller.
+    pub max_value_bytes: Option<usize>,
     /// Expected peak concurrent L2 operations. Defaults to 16.
     pub concurrency: usize,
     /// Record I/O mode. Defaults to [`IoMode::Direct`] on Linux and
@@ -108,6 +114,7 @@ impl SizingOptions {
             memory_budget_bytes,
             avg_key_bytes: DEFAULT_AVG_KEY_BYTES,
             avg_value_bytes: DEFAULT_AVG_VALUE_BYTES,
+            max_value_bytes: None,
             concurrency: DEFAULT_CONCURRENCY,
             io_mode: default_sizing_io_mode(),
             l1_memory_percent: None,
@@ -123,6 +130,15 @@ impl SizingOptions {
     /// Sets the expected average value size in bytes.
     pub const fn avg_value_bytes(mut self, bytes: usize) -> Self {
         self.avg_value_bytes = bytes;
+        self
+    }
+
+    /// Reserves room for a value of this size and a maximum-length key.
+    ///
+    /// Use this for occasional large values while keeping the average size
+    /// representative of the records that occupy index slots.
+    pub const fn max_value_bytes(mut self, bytes: usize) -> Self {
+        self.max_value_bytes = Some(bytes);
         self
     }
 
@@ -153,6 +169,15 @@ impl SizingOptions {
     pub const fn l1_memory_percent(mut self, percent: u8) -> Self {
         self.l1_memory_percent = Some(percent);
         self
+    }
+
+    fn max_record_bytes(self) -> io::Result<u64> {
+        let Some(bytes) = self.max_value_bytes else {
+            return Ok(0);
+        };
+        required_record_bytes(MAX_KEY_SIZE, bytes)
+            .map(u64::from)
+            .map_err(|_| invalid_config("maximum value and key exceed the 32 MiB Region limit"))
     }
 }
 
@@ -202,7 +227,10 @@ impl CacheConfig {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn plan(sizing: SizingOptions) -> Result<Self, Error> {
+    pub fn plan(mut sizing: SizingOptions) -> Result<Self, Error> {
+        if let Some(max) = sizing.max_value_bytes {
+            sizing.avg_value_bytes = sizing.avg_value_bytes.min(max);
+        }
         let mut config =
             plan_inner(sizing).map_err(|error| from_io(ErrorOperation::BuildConfig, error))?;
         config.sizing = Some(sizing);
@@ -243,12 +271,13 @@ fn fit_runtime(
     }
     let (record_bytes, data_stride) =
         format_v2_record_stride(sizing.avg_key_bytes, sizing.avg_value_bytes)?;
+    let required_bytes = record_bytes.max(sizing.max_record_bytes()?);
     let region_size = storage.region_size_bytes();
-    if record_bytes > region_size {
+    if required_bytes > region_size {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "average encoded record requires {record_bytes} bytes, existing Region size is {region_size} bytes"
+                "encoded record requires {required_bytes} bytes, existing Region size is {region_size} bytes"
             ),
         ));
     }
@@ -313,6 +342,10 @@ fn plan_inner(sizing: SizingOptions) -> io::Result<CacheConfig> {
         ));
     }
 
+    let min_region = sizing
+        .max_record_bytes()?
+        .next_multiple_of(BUFFER_ALIGNMENT as u64)
+        .max(MIN_PLANNED_REGION_SIZE);
     let preferred_min_region = if data_stride.saturating_mul(2) <= MAX_PACKED_REGION_SIZE {
         data_stride.saturating_mul(2)
     } else {
@@ -322,7 +355,8 @@ fn plan_inner(sizing: SizingOptions) -> io::Result<CacheConfig> {
         .into_iter()
         .rev()
         .find(|&size| size >= preferred_min_region)
-        .unwrap_or(MAX_PACKED_REGION_SIZE);
+        .unwrap_or(MAX_PACKED_REGION_SIZE)
+        .max(min_region);
     let search = |compact: bool, memory: usize| {
         let max_region = ((memory as u64).min(sizing.disk_budget_bytes)
             / REGION_BUDGET_DIVISOR as u64)
@@ -331,6 +365,7 @@ fn plan_inner(sizing: SizingOptions) -> io::Result<CacheConfig> {
             sizing,
             record_bytes,
             data_stride,
+            min_region,
             max_region,
             compact,
             memory,
@@ -432,6 +467,7 @@ fn search_candidates(
     sizing: SizingOptions,
     record_bytes: u64,
     data_stride: u64,
+    min_region_size: u64,
     max_region_size: u64,
     tight_topology: bool,
     storage_memory: usize,
@@ -449,7 +485,13 @@ fn search_candidates(
         )
     };
     let mut best: Option<CacheConfig> = None;
-    for region_size in REGION_SIZE_LADDER {
+    // A value just over a power of two including its key and header should
+    // not force the next power of two's worth of staging buffers.
+    for region_size in REGION_SIZE_LADDER
+        .into_iter()
+        .take_while(|&size| size > min_region_size)
+        .chain([min_region_size])
+    {
         if region_size < record_bytes || region_size > max_region_size {
             continue;
         }
@@ -472,7 +514,8 @@ fn search_candidates(
         // A disk-limited 8 MiB Region would reject an 8 MiB chunk. Use tail
         // space for the key and header if we can keep every Region and shard.
         let memory_cap = (storage_memory / REGION_BUDGET_DIVISOR) as u64;
-        if sizing.disk_budget_bytes < storage_memory as u64
+        if sizing.max_value_bytes.is_none()
+            && sizing.disk_budget_bytes < storage_memory as u64
             && let Ok((_, padded)) = format_v2_record_stride(MAX_KEY_SIZE, region_size as usize)
             && padded <= memory_cap.min(MAX_PACKED_REGION_SIZE)
             && let Some(larger) = build(padded)
@@ -835,6 +878,7 @@ const fn prev_power_of_two(value: usize) -> usize {
 mod tests {
     use super::*;
     use crate::ErrorKind;
+    use crate::region::record::RECORD_HEADER_SIZE;
 
     const GIB: u64 = 1024 * 1024 * 1024;
     const GIB_USIZE: usize = 1024 * 1024 * 1024;
@@ -1177,6 +1221,24 @@ mod tests {
     }
 
     #[test]
+    fn maximum_value_accounts_for_the_key_and_caps_the_default_average() {
+        let sizing = SizingOptions::new(GIB, 512 * MIB).io_mode(IoMode::Buffered);
+        let largest = MAX_PACKED_REGION_SIZE as usize - MAX_KEY_SIZE - RECORD_HEADER_SIZE;
+        let config = CacheConfig::plan(sizing.max_value_bytes(largest)).unwrap();
+        assert_eq!(config.storage().region_size_bytes(), MAX_PACKED_REGION_SIZE);
+        for too_large in [largest + 1, usize::MAX] {
+            let error = CacheConfig::plan(sizing.max_value_bytes(too_large)).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert_eq!(error.operation(), ErrorOperation::BuildConfig);
+        }
+
+        let small = sizing.max_value_bytes(4096);
+        let implicit = CacheConfig::plan(small).unwrap();
+        let explicit = CacheConfig::plan(small.avg_value_bytes(4096)).unwrap();
+        assert_eq!(implicit.storage(), explicit.storage());
+    }
+
+    #[test]
     fn budgets_below_physical_floor_return_invalid_input() {
         let invalid_cases = [
             SizingOptions::new(0, 64 * MIB),
@@ -1187,6 +1249,7 @@ mod tests {
             SizingOptions::new(512 * 1024 * 1024, 64 * MIB).concurrency(0),
             SizingOptions::new(512 * 1024 * 1024, 64 * MIB).avg_key_bytes(4097),
             SizingOptions::new(512 * 1024 * 1024, 64 * MIB).avg_value_bytes(32 * 1024 * 1024),
+            SizingOptions::new(16 * 1024 * 1024, 64 * MIB).max_value_bytes(8 * MIB),
             SizingOptions::new(512 * 1024 * 1024, 64 * MIB).l1_memory_percent(81),
         ];
         for sizing in invalid_cases {

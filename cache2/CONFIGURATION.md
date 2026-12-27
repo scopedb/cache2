@@ -27,7 +27,7 @@ let cache = Cache::open("cache.data", config).await?;
 
 The plan describes a new cache. On a clean restart, `Cache::open` reuses the saved Region size, Region count, and index slots. Changing the memory budget, concurrency, or average sizes adjusts runtime settings. Increasing the disk budget leaves the existing layout in place. Use `cache.config()` to inspect the effective layout, memory floor, and worker counts.
 
-If resources are tight, open can reduce L1, use fewer append shards, or switch to smaller I/O pools. Shard growth leaves the last Free Region available for rotation. If the saved layout still exceeds either budget or cannot hold the expected average record, open returns `ErrorKind::InvalidInput` before publishing `RUNNING`. Retry with suitable inputs to recover the same clean image.
+If resources are tight, open can reduce L1, use fewer append shards, or switch to smaller I/O pools. Shard growth leaves the last Free Region available for rotation. If the saved layout still exceeds either budget or cannot hold the requested record sizes, open returns `ErrorKind::InvalidInput` before publishing `RUNNING`. Retry with suitable inputs to recover the same clean image.
 
 To deliberately replace a layout, pass `CacheConfig::new(config.storage().clone(), config.runtime().clone())?` with the desired configuration. An incompatible layout starts empty and discards the old contents. Use a separate path to keep both caches.
 
@@ -35,7 +35,7 @@ To deliberately replace a layout, pass `CacheConfig::new(config.storage().clone(
 
 If you know the average bytes per cached value, set `avg_value_bytes`. Using the largest value as the average can leave too few index slots for small values. The planner estimates the number of records per Region and reserves two index slots per estimated record. Partition count follows automatically from the number of full index pages. It is independent of the append shard count.
 
-For mixed sizes, also check that the largest encoded record fits in `cache.config().storage().region_size_bytes()`. Include the 48-byte header and key, then round up to 32 bytes. When a small disk limits the Region size, the planner can use spare space for the header and key without giving up a Region or an append shard. An average alone cannot guarantee that every outlier fits.
+For mixed sizes, use `.avg_value_bytes(4096).max_value_bytes(8 << 20)` when values average 4 KiB and can reach 8 MiB. The planner sizes the index from the average and leaves room in a Region for the largest value, a 4 KiB key, and record overhead. The maximum caps the average estimate when it is smaller than the supplied or default average. It applies only during sizing. Writes can still store larger values if the encoded record fits in a Region.
 
 The planner compares Region sizes from 32 MiB down to 2 MiB. For each size it finds the largest L2 layout that fits the disk budget, the full index, and the required read buffers. It adds append shards and reclaim workers only if they fit without shrinking that layout. A memory-limited cache may have one append shard even with many read workers. At 3 TiB and above the planner tries to fit two reclaim workers. Disk capacity is allocated in whole Regions, so changing the Region size can change the unused space at the end of the disk budget.
 

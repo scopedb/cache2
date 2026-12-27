@@ -110,6 +110,8 @@
 //! resources to the new budgets. If the layout cannot fit, open returns
 //! [`ErrorKind::InvalidInput`] and leaves the clean image available for retry.
 //! Use [`Cache::config`] to inspect the effective configuration.
+//! For mixed sizes, [`SizingOptions::avg_value_bytes`] guides index density
+//! and [`SizingOptions::max_value_bytes`] ensures that larger values fit.
 //!
 //! For manual control, [`StorageOptions`] selects
 //! persistent capacity, Region size, and index size, and its
