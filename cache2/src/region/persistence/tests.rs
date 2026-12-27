@@ -169,13 +169,15 @@ impl FaultFileSystem {
 impl FileSystem for FaultFileSystem {
     type File = FaultFile;
 
-    fn open(&self, path: &Path, create: bool, mode: IoMode) -> io::Result<Self::File> {
-        let file = OsFileSystem.open(path, create, mode)?;
-        Ok(FaultFile::with_handle(file, self.io.clone()))
+    fn open_existing(&self, path: &Path, mode: IoMode) -> io::Result<Option<Self::File>> {
+        Ok(OsFileSystem
+            .open_existing(path, mode)?
+            .map(|file| FaultFile::with_handle(file, self.io.clone())))
     }
 
-    fn create_new(&self, path: &Path) -> io::Result<Self::File> {
-        FaultFile::create_new_buffered_with_handle(path, self.io.clone())
+    fn create_new(&self, path: &Path, mode: IoMode) -> io::Result<Self::File> {
+        let file = OsFileSystem.create_new(path, mode)?;
+        Ok(FaultFile::with_handle(file, self.io.clone()))
     }
 
     fn remove_file(&self, path: &Path) -> io::Result<()> {
@@ -190,9 +192,9 @@ impl FileSystem for FaultFileSystem {
         OsFileSystem.remove_file(path)
     }
 
-    fn rename(&self, source: &Path, destination: &Path) -> io::Result<()> {
+    fn install(&self, source: &Path, destination: &Path, replace: bool) -> io::Result<()> {
         self.io.inject(FaultEvent::Rename, || {
-            OsFileSystem.rename(source, destination)
+            OsFileSystem.install(source, destination, replace)
         })
     }
 
@@ -2294,6 +2296,83 @@ fn clean_failure_preserves_the_original_error_and_reopens_only_an_intact_image()
             StartupMode::Warm => assert_eq!(value.unwrap().value(), b"value"),
         }
         reopened.close_fast().unwrap();
+    }
+}
+
+#[test]
+fn failed_publication_cleanup_preserves_a_replacement_at_the_same_path() {
+    let directory = TestDirectory::new("replaced-cleanup-target");
+    let path = recovery_temporary_path(&directory.paths.image);
+    let original = OsFileSystem.create_locked(&path, IoMode::Buffered).unwrap();
+    fs::rename(&path, &directory.paths.image).unwrap();
+    let marker = b"new owner";
+    fs::write(&path, marker).unwrap();
+    let error = OsFileSystem.remove_owned(&path, &original).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(path).unwrap(), marker);
+}
+
+#[test]
+fn either_clean_slot_survives_a_torn_peer_and_interrupted_image_creation() {
+    let directory = TestDirectory::new("torn-sidecars");
+    let open =
+        || CacheSession::for_test(directory.paths.clone(), test_data_superblock(), 64).unwrap();
+    let mut first = open();
+    first.put_value(b"kept", b"warm").unwrap();
+    first.close_warm().unwrap();
+    let temporary = recovery_temporary_path(&directory.paths.image);
+    for slot in 0..STATE_SLOT_COUNT {
+        let state = fs::read(&directory.paths.state).unwrap();
+        let clean = state
+            .as_chunks::<RECOVERY_PAGE_SIZE>()
+            .0
+            .iter()
+            .find(|&page| {
+                StateRecord::decode(page).is_some_and(|record| record.state == SessionState::Clean)
+            })
+            .unwrap();
+        let mut torn = vec![0x55; STATE_FILE_SIZE];
+        let offset = slot * RECOVERY_PAGE_SIZE;
+        torn[offset..offset + RECOVERY_PAGE_SIZE].copy_from_slice(clean);
+        fs::write(&directory.paths.state, torn).unwrap();
+        if slot == 0 {
+            fs::write(&temporary, vec![0; 3 * RECOVERY_PAGE_SIZE]).unwrap();
+        } else {
+            fs::write(&temporary, IMAGE_MAGIC).unwrap();
+        }
+
+        let mut recovered = open();
+        assert_eq!(recovered.startup(), StartupMode::Warm);
+        assert!(!temporary.exists());
+        assert_eq!(
+            recovered.get_value(b"kept").unwrap().unwrap().value(),
+            b"warm"
+        );
+        recovered.close_warm().unwrap();
+    }
+}
+
+#[test]
+fn recognized_torn_image_and_corrupt_state_still_fall_back_cold() {
+    for corrupt_state in [false, true] {
+        let directory = TestDirectory::new("damaged-sidecars");
+        let open =
+            || CacheSession::for_test(directory.paths.clone(), test_data_superblock(), 64).unwrap();
+        let mut first = open();
+        first.close_warm().unwrap();
+        if corrupt_state {
+            let mut state = fs::read(&directory.paths.state).unwrap();
+            for page in state.as_chunks_mut::<RECOVERY_PAGE_SIZE>().0 {
+                page[RECOVERY_PAGE_SIZE - 1] ^= 1;
+            }
+            fs::write(&directory.paths.state, state).unwrap();
+        } else {
+            fs::write(&directory.paths.image, IMAGE_MAGIC).unwrap();
+        }
+        let mut recovered = open();
+        assert_eq!(recovered.startup(), StartupMode::Cold);
+        assert!(!directory.paths.image.exists());
+        recovered.close_fast().unwrap();
     }
 }
 

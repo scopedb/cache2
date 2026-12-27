@@ -27,7 +27,7 @@ use crate::io::file::is_read_resource_exhaustion;
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ErrorKind {
-    /// A storage option, runtime option, key, or value is invalid.
+    /// A storage option, runtime option, file path, key, or value is invalid.
     InvalidInput,
     /// The selected engine, I/O mode, or platform capability is unsupported.
     Unsupported,
@@ -226,12 +226,11 @@ fn classify(operation: ErrorOperation, source: &io::Error) -> ErrorKind {
         io::ErrorKind::InvalidInput if accepts_caller_input(operation) => ErrorKind::InvalidInput,
         io::ErrorKind::InvalidInput => ErrorKind::Internal,
         io::ErrorKind::Unsupported => ErrorKind::Unsupported,
-        io::ErrorKind::WouldBlock | io::ErrorKind::AlreadyExists
-            if operation == ErrorOperation::Open =>
+        _ if matches!(operation, ErrorOperation::Open | ErrorOperation::CloseWarm)
+            && is_lock_contention(source) =>
         {
             ErrorKind::Busy
         }
-        _ if operation == ErrorOperation::Open && is_lock_contention(source) => ErrorKind::Busy,
         io::ErrorKind::WouldBlock if source.raw_os_error().is_some() => ErrorKind::Io,
         io::ErrorKind::WouldBlock if has_bounded_admission(operation) => ErrorKind::Overloaded,
         io::ErrorKind::WouldBlock | io::ErrorKind::AlreadyExists => ErrorKind::Internal,

@@ -21,19 +21,49 @@ use std::path::Path;
 use crate::config::runtime::IoMode;
 use crate::io::file::CacheFile;
 use crate::io::file::StorageFile;
-use crate::io::file::replace_file;
+use crate::io::file::install_file;
 use crate::io::file::sync_parent_dir;
 
 pub trait FileSystem {
     type File: StorageFile;
 
-    fn open(&self, path: &Path, create: bool, mode: IoMode) -> io::Result<Self::File>;
+    fn open_existing(&self, path: &Path, mode: IoMode) -> io::Result<Option<Self::File>>;
 
-    fn create_new(&self, path: &Path) -> io::Result<Self::File>;
+    fn create_new(&self, path: &Path, mode: IoMode) -> io::Result<Self::File>;
+
+    fn create_locked(&self, path: &Path, mode: IoMode) -> io::Result<Self::File> {
+        let file = self.create_new(path, mode)?;
+        file.try_lock_exclusive()?;
+        if file.len()? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "cache file changed before it could be locked",
+            ));
+        }
+        Ok(file)
+    }
 
     fn remove_file(&self, path: &Path) -> io::Result<()>;
 
-    fn rename(&self, source: &Path, destination: &Path) -> io::Result<()>;
+    /// Checks the directory entry against the handle retained under the cache lock.
+    fn require_same_file(&self, path: &Path, owner: &Self::File) -> io::Result<()> {
+        if let Some(file) = self.open_existing(path, IoMode::Buffered)?
+            && owner.is_same_file(&file)?
+        {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("cache file was moved or replaced: {}", path.display()),
+        ))
+    }
+
+    fn remove_owned(&self, path: &Path, owner: &Self::File) -> io::Result<()> {
+        self.require_same_file(path, owner)?;
+        self.remove_file(path)
+    }
+
+    fn install(&self, source: &Path, destination: &Path, replace: bool) -> io::Result<()>;
 
     fn sync_parent(&self, path: &Path) -> io::Result<()>;
 }
@@ -44,12 +74,16 @@ pub struct OsFileSystem;
 impl FileSystem for OsFileSystem {
     type File = CacheFile;
 
-    fn open(&self, path: &Path, create: bool, mode: IoMode) -> io::Result<Self::File> {
-        CacheFile::open_with_mode(path, mode, create)
+    fn open_existing(&self, path: &Path, mode: IoMode) -> io::Result<Option<Self::File>> {
+        match CacheFile::open_with_mode(path, mode, false) {
+            Ok(file) => Ok(Some(file)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
-    fn create_new(&self, path: &Path) -> io::Result<Self::File> {
-        CacheFile::create_new_buffered(path)
+    fn create_new(&self, path: &Path, mode: IoMode) -> io::Result<Self::File> {
+        CacheFile::create_new(path, mode)
     }
 
     fn remove_file(&self, path: &Path) -> io::Result<()> {
@@ -60,8 +94,8 @@ impl FileSystem for OsFileSystem {
         }
     }
 
-    fn rename(&self, source: &Path, destination: &Path) -> io::Result<()> {
-        replace_file(source, destination)
+    fn install(&self, source: &Path, destination: &Path, replace: bool) -> io::Result<()> {
+        install_file(source, destination, replace)
     }
 
     fn sync_parent(&self, path: &Path) -> io::Result<()> {

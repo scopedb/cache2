@@ -199,14 +199,14 @@ Recovery restores the L2 index and Region ownership, queue, generation, and writ
 
 ### Open state machine
 
-Open locks and checks the data file before creating any sidecar. If the first page is all zero, open checks the remaining bytes in bounded chunks to distinguish an interrupted preallocation from a foreign file. A file without the C² data magic that contains any nonzero byte is rejected with `ErrorKind::InvalidInput` and left untouched.
+Before creating, truncating, or removing files, open locks and checks the existing data, state, image, and temporary image paths. Nonzero files must carry the magic for their role. The data file starts with `CRDATA`, either of the two state slots can identify the state file with `CRSTATE`, and both image paths use `CRIMAGE`. A torn state slot can therefore coexist with an intact peer. A zero prefix requires checking the remaining bytes in bounded chunks to distinguish interrupted preallocation from unrelated content. State files must fit within the two slots.
 
 For recognized data files, open locks the state file and checks both state slots without scanning Region extents. On Unix, warm recovery also avoids scanning the complete index. On Windows, warm recovery reads the complete index image eagerly into private heap storage. Recognized C² files with an older format version or an unsupported future format version are silently dropped and reformatted cold:
 
 | Latest usable state                                     | Open result                                                                                  |
 | ------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
 | Fresh, all-zero, or `EMPTY`                             | Construct an empty index and Region topology.                                                |
-| Foreign non-C² non-empty data file                      | Reject with `ErrorKind::InvalidInput` without truncating or modifying any file.              |
+| Unrecognized nonzero file at a reserved path            | Reject with `ErrorKind::InvalidInput` without truncating or modifying any file.              |
 | Legacy or unsupported C² format version                 | Silently drop stale recovery files, reformat to the current version, and start cold.         |
 | `RUNNING`, missing state, or rejected state             | Discard prior cache contents and construct an empty runtime without scanning Region records. |
 | Matching `CLEAN`                                        | Validate the image header and complete Region metadata, then attempt a warm index mapping.   |
@@ -230,12 +230,12 @@ After shutdown and any snapshot work, the session releases each partition's shar
 1. Atomically stop public admission, permanently fence mutation admission, finish accepted mutations, seal every non-empty Active Region's footer to storage, stop the bounded I/O engines and workers, and require a healthy, fully quiescent mutation runtime.
 2. Freeze the index and Region metadata as one authority.
 3. Sync completed Region data.
-4. Write the header, complete index, and Region metadata to a temporary image and sync it. Unix uses atomic rename followed by a parent directory sync. Windows installs the image with a write-through replacement.
+4. Exclusively create the temporary image, write its header, complete index, and Region metadata, and sync it. Check the file identities before installing the image and claim any missing destination exclusively. Unix uses atomic rename followed by a parent directory sync. Windows installs the image with a write-through replacement.
 5. Write and sync a new `CLEAN` state that binds the exact data and installed image. `CLEAN` is always the final publication.
 
 `drain` covers only the completion part of step 1. It neither syncs Region data nor writes an image or `CLEAN` state.
 
-If writing or syncing `CLEAN` fails, the session attempts to remove the installed image while it still holds both locks. Unix also syncs the directory. The original publication error takes precedence. A failed cleanup or an error releasing ownership after publication can still leave a valid image.
+If writing or syncing `CLEAN` fails, the session attempts to remove the installed image while it still holds the file locks. Cleanup checks that the path still names the file created by this session. Unix also syncs the directory. The original publication error takes precedence. A failed cleanup or an error releasing ownership after publication can still leave a valid image.
 
 Restart behavior depends on the last state visible on disk.
 

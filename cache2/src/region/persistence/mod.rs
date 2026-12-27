@@ -60,12 +60,14 @@ use crate::region::record::MIN_ENCODED_RECORD_SIZE;
 use crate::region::recovery::DATA_MAGIC;
 use crate::region::recovery::DataSuperblock;
 use crate::region::recovery::DataSuperblockProbe;
+use crate::region::recovery::IMAGE_MAGIC;
 use crate::region::recovery::PersistentId;
 use crate::region::recovery::RECOVERY_IMAGE_INDEX_OFFSET;
 use crate::region::recovery::RECOVERY_PAGE_SIZE;
 use crate::region::recovery::RecoveryImageHeader;
 use crate::region::recovery::RecoveryImageHeaderProbe;
 use crate::region::recovery::STATE_FILE_SIZE;
+use crate::region::recovery::STATE_MAGIC;
 use crate::region::recovery::STATE_SLOT_COUNT;
 use crate::region::recovery::SelectedState;
 use crate::region::recovery::SessionState;
@@ -136,8 +138,10 @@ enum InspectOutcome {
 
 struct LockedFiles<F> {
     initial_probe: DataSuperblockProbe,
+    initial_state: Result<Option<SelectedState>, StateSelectionError>,
     data: F,
     state: F,
+    image: Option<F>,
 }
 
 pub struct PreparedClean {
@@ -247,7 +251,8 @@ impl<F: FileSystem> RegionPersistence<F> {
         })
     }
 
-    /// Acquire exclusive ownership of the data and state files before inspection.
+    /// Validates all existing file roles under exclusive locks before creating,
+    /// truncating, or removing anything. No handles escape on failure.
     pub fn acquire_exclusive(&mut self, io_mode: IoMode) -> io::Result<()> {
         if self.files.is_some() {
             return Err(io::Error::new(
@@ -282,49 +287,74 @@ impl<F: FileSystem> RegionPersistence<F> {
                 "cache recovery temporary path collides with a cache file",
             ));
         }
-        let data = self.file_system.open(&self.paths.data, true, io_mode)?;
-        data.try_lock_exclusive()?;
-        let initial_probe = match probe_data_file(&data) {
-            Ok(probe) => probe,
-            Err(error) => {
-                let _ = data.unlock();
-                return Err(error);
-            }
+        let data = self.file_system.open_existing(&self.paths.data, io_mode)?;
+        let initial_probe = if let Some(file) = &data {
+            file.try_lock_exclusive()?;
+            probe_data_file(file)?
+        } else {
+            DataSuperblockProbe::Empty
         };
-        let state = match self
+        let state = self
             .file_system
-            .open(&self.paths.state, true, IoMode::Buffered)
-        {
-            Ok(state) => state,
-            Err(error) => {
-                let _ = data.unlock();
-                return Err(error);
+            .open_existing(&self.paths.state, IoMode::Buffered)?;
+        let (initial_state, fence) = if let Some(file) = &state {
+            if let Some(data) = &data
+                && data.is_same_file(file)?
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cache data and state paths resolve to the same file",
+                ));
             }
+            file.try_lock_exclusive()?;
+            let pages = checked_state_pages(file)?;
+            // Even a same-generation conflict needs a fence beyond both slots.
+            (
+                latest_state([&pages[0], &pages[1]]),
+                select_state_for_fence(&pages),
+            )
+        } else {
+            (Ok(None), None)
         };
-        let aliases_data = match data.is_same_file(&state) {
-            Ok(aliases_data) => aliases_data,
-            Err(error) => {
-                let _ = data.unlock();
-                return Err(error);
-            }
+        let image = self.lock_image(&self.paths.image)?;
+        let stale = self.lock_image(&temporary)?;
+
+        let data = match data {
+            Some(data) => data,
+            None => self.file_system.create_locked(&self.paths.data, io_mode)?,
         };
-        if aliases_data {
-            let _ = data.unlock();
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "cache data and state paths resolve to the same file",
-            ));
+        let state = match state {
+            Some(state) => state,
+            None => self
+                .file_system
+                .create_locked(&self.paths.state, IoMode::Buffered)?,
+        };
+        if let Some(stale) = stale {
+            self.file_system.remove_owned(&temporary, &stale)?;
         }
-        if let Err(error) = state.try_lock_exclusive() {
-            let _ = data.unlock();
-            return Err(error);
-        }
+        self.current_state = fence;
         self.files = Some(LockedFiles {
             initial_probe,
+            initial_state,
             data,
             state,
+            image,
         });
         Ok(())
+    }
+
+    fn lock_image(&self, path: &Path) -> io::Result<Option<F::File>> {
+        let Some(file) = self.file_system.open_existing(path, IoMode::Buffered)? else {
+            return Ok(None);
+        };
+        file.try_lock_exclusive()?;
+        if !is_image_file(&file)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("file is not a cache2 recovery image: {}", path.display()),
+            ));
+        }
+        Ok(Some(file))
     }
 
     pub fn open_regions(
@@ -376,15 +406,9 @@ impl<F: FileSystem> RegionPersistence<F> {
     /// the full index or Region data extents.
     fn inspect_recovery(&mut self, index_slots: usize) -> io::Result<InspectOutcome> {
         self.prepared_clean = None;
-        let format_data = self.format_data;
-        let (data_outcome, pages) = {
-            let files = self.files()?;
-            let outcome = inspect_or_format_data(files, format_data)?;
-            let pages = read_state_pages(&files.state)?;
-            (outcome, pages)
-        };
-        self.file_system
-            .remove_file(&recovery_temporary_path(&self.paths.image))?;
+        let files = self.files()?;
+        let data_outcome = inspect_or_format_data(files, self.format_data)?;
+        let initial_state = files.initial_state;
         let (data, formatted_cold_reason) = match data_outcome {
             DataInspectOutcome::ExistingValid(data) => (data, None),
             DataInspectOutcome::FormattedFresh(data) => (data, Some("fresh_data_file")),
@@ -392,7 +416,11 @@ impl<F: FileSystem> RegionPersistence<F> {
         };
         self.data = Some(data);
 
-        let (recovery_state, state_rejection) = match latest_state([&pages[0], &pages[1]]) {
+        if let Some(reason) = formatted_cold_reason {
+            self.current_state = None;
+            return self.cold_recovery(reason, false);
+        }
+        let (recovery_state, state_rejection) = match initial_state {
             Ok(Some(selected)) => (Some(selected), None),
             Ok(None) => (None, Some("no_valid_state")),
             Err(StateSelectionError::ConflictingGeneration(_)) => {
@@ -407,12 +435,6 @@ impl<F: FileSystem> RegionPersistence<F> {
                 }),
             ),
         };
-        // A conflicting same-generation pair is disposable cache state. Keep
-        // the greatest decodable record only so RUNNING advances beyond it.
-        self.current_state = select_state_for_fence(&pages);
-        if let Some(reason) = formatted_cold_reason {
-            return self.cold_recovery(reason, false);
-        }
         let Some(selected) = recovery_state else {
             return self.cold_recovery(state_rejection.unwrap_or("no_valid_state"), true);
         };
@@ -423,32 +445,15 @@ impl<F: FileSystem> RegionPersistence<F> {
             return self.cold_recovery("state_data_mismatch", true);
         }
 
-        let image = match self
-            .file_system
-            .open(&self.paths.image, false, IoMode::Buffered)
-        {
-            Ok(image) => image,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return self.cold_recovery("image_missing", true);
-            }
-            Err(error) => return Err(error),
+        let Some(image) = &self.files()?.image else {
+            return self.cold_recovery("image_missing", true);
         };
-        {
-            let files = self.files()?;
-            if image.is_same_file(&files.data)? || image.is_same_file(&files.state)? {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "cache image aliases the data or state file",
-                ));
-            }
-        }
-
         let actual_file_len = image.len()?;
         if actual_file_len < RECOVERY_PAGE_SIZE as u64 {
             return self.cold_recovery("image_truncated", true);
         }
         let mut header_page = [0_u8; RECOVERY_PAGE_SIZE];
-        if let Err(error) = read_exact_at(&image, &mut header_page, 0) {
+        if let Err(error) = read_exact_at(image, &mut header_page, 0) {
             if error.kind() == io::ErrorKind::UnexpectedEof {
                 return self.cold_recovery("image_truncated", true);
             }
@@ -509,7 +514,7 @@ impl<F: FileSystem> RegionPersistence<F> {
                 )
             })?;
         metadata_bytes.resize(metadata_len, 0);
-        if let Err(error) = read_exact_at(&image, &mut metadata_bytes, header.region_table_offset) {
+        if let Err(error) = read_exact_at(image, &mut metadata_bytes, header.region_table_offset) {
             if error.kind() == io::ErrorKind::UnexpectedEof {
                 return self.cold_recovery("metadata_truncated", true);
             }
@@ -551,9 +556,10 @@ impl<F: FileSystem> RegionPersistence<F> {
         append_shards: u32,
         reset_files: bool,
     ) -> io::Result<RegionStore> {
-        self.file_system.remove_file(&self.paths.image)?;
-        self.file_system
-            .remove_file(&recovery_temporary_path(&self.paths.image))?;
+        let files = self.files.as_mut().expect("locked cache files");
+        if let Some(image) = files.image.take() {
+            self.file_system.remove_owned(&self.paths.image, &image)?;
+        }
         let data = self.data_superblock()?;
         if reset_files {
             let files = self.files()?;
@@ -737,10 +743,14 @@ impl<F: FileSystem> RegionPersistence<F> {
             .data
             .sync(SyncPoint::WarmData, SyncMode::Data)?;
 
+        self.verify_publication_inputs(data, index_slots)?;
         let temporary = recovery_temporary_path(&self.paths.image);
-        self.file_system.remove_file(&temporary)?;
+        // A leftover temporary image was disposed of at open. Never clean up
+        // another owner's file when exclusive creation fails.
+        let image = self
+            .file_system
+            .create_locked(&temporary, IoMode::Buffered)?;
         let persisted = (|| {
-            let image = self.file_system.create_new(&temporary)?;
             image.set_len(image_file_len)?;
             write_all_at(&image, WritePoint::RecoveryImageHeader, &header_page, 0)?;
             let mut writer = PositionedIoWriter::new(
@@ -767,21 +777,75 @@ impl<F: FileSystem> RegionPersistence<F> {
                 region_table_offset,
             )?;
             image.sync(SyncPoint::RecoveryImage, SyncMode::Data)?;
-            drop(image);
             health.require_healthy()?;
-            self.file_system.rename(&temporary, &self.paths.image)?;
+            self.install_image(&temporary, &image)?;
             self.file_system.sync_parent(&self.paths.image)?;
             health.require_healthy()
         })();
         if persisted.is_err() {
-            let _ = self.file_system.remove_file(&temporary);
+            let _ = self.file_system.remove_owned(&temporary, &image);
         }
         persisted?;
+        self.files.as_mut().expect("locked cache files").image = Some(image);
         self.prepared_clean = Some((clean_state.slot, clean_state.record));
         Ok(PreparedClean {
             state: clean_state,
             health: health.clone(),
         })
+    }
+
+    fn verify_publication_inputs(&self, data: DataSuperblock, index_slots: u64) -> io::Result<()> {
+        let files = self.files()?;
+        let pages = read_state_pages(&files.state)?;
+        if files.state.len()? != STATE_FILE_SIZE as u64
+            || latest_state([&pages[0], &pages[1]]) != Ok(self.current_state)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "cache state changed while the cache was open",
+            ));
+        }
+        // A truncated image may no longer back the mapped index. Recheck the
+        // original CLEAN binding before reading pages to build its replacement.
+        if let Some(previous) = &files.image {
+            let len = previous.len()?;
+            let mut header = [0; RECOVERY_PAGE_SIZE];
+            let prefix = &mut header[..len.min(RECOVERY_PAGE_SIZE as u64) as usize];
+            read_exact_at(previous, prefix, 0)?;
+            if !matches!(
+                (files.initial_state, RecoveryImageHeader::probe(prefix)),
+                (Ok(Some(state)), RecoveryImageHeaderProbe::Valid(header))
+                    if clean_image_matches(state.record, data, header, len, index_slots)
+            ) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "cache image changed while the cache was open",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn install_image(&mut self, temporary: &Path, image: &F::File) -> io::Result<()> {
+        let files = self.files.as_mut().expect("locked cache files");
+        let path = &self.paths.image;
+        self.file_system
+            .require_same_file(&self.paths.data, &files.data)?;
+        self.file_system
+            .require_same_file(&self.paths.state, &files.state)?;
+        self.file_system.require_same_file(temporary, image)?;
+        let previous = files.image.take();
+        if let Some(previous) = &previous {
+            self.file_system.require_same_file(path, previous)?;
+        }
+        let replace = previous.is_some();
+        // Windows has already copied the index. Release the destination
+        // handle before asking MoveFileExW to replace that file.
+        #[cfg(windows)]
+        drop(previous);
+        // A previously missing destination may now be another cache's data
+        // file. Install exclusively in that case.
+        self.file_system.install(temporary, path, replace)
     }
 
     /// Publish `CLEAN` durably using the token returned after persistence.
@@ -802,7 +866,11 @@ impl<F: FileSystem> RegionPersistence<F> {
                 "CLEAN token no longer matches current data/state authority",
             ));
         }
-        let state = &self.files()?.state;
+        let files = self.files()?;
+        let state = &files.state;
+        let image = files.image.as_ref().expect("prepared recovery image");
+        self.file_system
+            .require_same_file(&self.paths.image, image)?;
         prepared.health.require_healthy()?;
         let published = write_state_page(state, &prepared.state.page, prepared.state.offset())
             .and_then(|()| state.sync(SyncPoint::CleanState, SyncMode::Data));
@@ -811,7 +879,7 @@ impl<F: FileSystem> RegionPersistence<F> {
             // locks, invalidate its image without masking the publication error.
             if let Err(cleanup) = self
                 .file_system
-                .remove_file(&self.paths.image)
+                .remove_owned(&self.paths.image, image)
                 .and_then(|()| self.file_system.sync_parent(&self.paths.image))
             {
                 log::warn!(
@@ -874,17 +942,34 @@ fn probe_data_file<D: StorageFile>(file: &D) -> io::Result<DataSuperblockProbe> 
     if prefix.starts_with(&DATA_MAGIC) {
         return Ok(DataSuperblock::probe(prefix));
     }
-    if prefix.iter().any(|byte| *byte != 0) {
+    if !is_blank(file, prefix, file_len)? {
         return Err(foreign_data_file());
     }
-    let mut offset = prefix_len as u64;
+    Ok(DataSuperblockProbe::Empty)
+}
+
+fn is_image_file(file: &impl StorageFile) -> io::Result<bool> {
+    let len = file.len()?;
+    let mut prefix = [0; IMAGE_MAGIC.len()];
+    let prefix = &mut prefix[..len.min(IMAGE_MAGIC.len() as u64) as usize];
+    read_exact_at(file, prefix, 0)?;
+    Ok(prefix == IMAGE_MAGIC || is_blank(file, prefix, len)?)
+}
+
+// Preallocation may precede the very first header write. Check all remaining
+// bytes in bounded chunks before treating a zero prefix as a blank file.
+fn is_blank(file: &impl StorageFile, prefix: &[u8], file_len: u64) -> io::Result<bool> {
+    if prefix.iter().any(|byte| *byte != 0) {
+        return Ok(false);
+    }
+    let mut offset = prefix.len() as u64;
     if offset < file_len {
         let capacity = (file_len - offset).min(64 * 1024) as usize;
         let mut buffer = Vec::new();
         buffer.try_reserve_exact(capacity).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::OutOfMemory,
-                "cannot allocate data file probe buffer",
+                "cannot allocate cache file probe buffer",
             )
         })?;
         buffer.resize(capacity, 0);
@@ -892,12 +977,12 @@ fn probe_data_file<D: StorageFile>(file: &D) -> io::Result<DataSuperblockProbe> 
             let len = (file_len - offset).min(buffer.len() as u64) as usize;
             read_exact_at(file, &mut buffer[..len], offset)?;
             if buffer[..len].iter().any(|byte| *byte != 0) {
-                return Err(foreign_data_file());
+                return Ok(false);
             }
             offset += len as u64;
         }
     }
-    Ok(DataSuperblockProbe::Empty)
+    Ok(true)
 }
 
 fn inspect_or_format_data<D: StorageFile>(
@@ -1066,6 +1151,26 @@ where
     write_all_at(file, WritePoint::DataSuperblock, &encoded, 0)?;
     file.sync(SyncPoint::FormatData, SyncMode::All)?;
     Ok(())
+}
+
+fn checked_state_pages(
+    file: &impl StorageFile,
+) -> io::Result<[[u8; RECOVERY_PAGE_SIZE]; STATE_SLOT_COUNT]> {
+    let len = file.len()?;
+    let pages = read_state_pages(file)?;
+    // Either slot can be torn, including its magic. One recognizable slot
+    // establishes the file role independently of generation and checksum.
+    let recognized = pages.iter().enumerate().any(|(slot, page)| {
+        len >= (slot * RECOVERY_PAGE_SIZE + STATE_MAGIC.len()) as u64
+            && page.starts_with(&STATE_MAGIC)
+    });
+    if len > STATE_FILE_SIZE as u64 || (!recognized && pages.iter().flatten().any(|&b| b != 0)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file is not a cache2 state file",
+        ));
+    }
+    Ok(pages)
 }
 
 fn read_state_pages<B>(file: &B) -> io::Result<[[u8; RECOVERY_PAGE_SIZE]; STATE_SLOT_COUNT]>

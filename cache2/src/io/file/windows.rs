@@ -551,18 +551,17 @@ pub unsafe fn read_data_file_at_uninit(
     })
 }
 
-pub fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
+pub fn install_file(source: &Path, destination: &Path, replace: bool) -> io::Result<()> {
     let source_wide = encode_wide_path(source)?;
     let destination_wide = encode_wide_path(destination)?;
+    let flags = if replace {
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    } else {
+        MOVEFILE_WRITE_THROUGH
+    };
     // SAFETY: both pointers reference NUL-terminated UTF-16 strings that stay
     // live across the synchronous write-through replacement call.
-    let ok = unsafe {
-        MoveFileExW(
-            source_wide.as_ptr(),
-            destination_wide.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
+    let ok = unsafe { MoveFileExW(source_wide.as_ptr(), destination_wide.as_ptr(), flags) };
     if ok == 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -690,7 +689,14 @@ mod tests {
         fs::write(&destination, b"old").unwrap();
         fs::write(&source, b"new").unwrap();
 
-        replace_file(&source, &destination).unwrap();
+        assert_eq!(
+            install_file(&source, &destination, false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&destination).unwrap(), b"old");
+        install_file(&source, &destination, true).unwrap();
         assert_eq!(fs::read(&destination).unwrap(), b"new");
         assert!(!source.exists());
     }

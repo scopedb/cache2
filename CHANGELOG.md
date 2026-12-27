@@ -10,6 +10,10 @@
 
 - Limit each Linux Direct I/O submission to 512 KiB while retaining one logical request and deadline. POSIX workers skip remaining read segments once they observe cancellation. In a mixed POSIX workload with 4 KiB and 4 MiB reads and concurrent writes on local NVMe, this reduced small-read tail latency at the cost of higher median small-read latency and lower aggregate byte throughput.
 
+### Bug fixes
+
+- Preserve unrelated files at the `.state`, `.image`, and `.image.next` paths. Opening a cache rejects unrecognized nonzero sidecars with `InvalidInput` and locked files with `Busy`. A conflicting image path created after open makes `close_warm` fail with `Busy`.
+
 ## v0.7.0
 
 ### Notable changes

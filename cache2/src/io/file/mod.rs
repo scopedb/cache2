@@ -39,6 +39,7 @@ mod platform;
 #[path = "windows.rs"]
 mod platform;
 
+pub use self::platform::install_file;
 pub use self::platform::is_lock_contention;
 pub use self::platform::is_read_resource_exhaustion;
 
@@ -401,14 +402,14 @@ impl CacheFile {
         Self::open_with_mode(path, IoMode::Buffered, true)
     }
 
-    /// Atomically creates a new buffered control file without following a
-    /// symbolic link or opening an existing recovery-image target.
-    pub fn create_new_buffered(path: &Path) -> io::Result<Self> {
+    /// Atomically creates a new cache file without following a symbolic link
+    /// or opening a target that appeared during inspection.
+    pub fn create_new(path: &Path, mode: IoMode) -> io::Result<Self> {
         let file = platform::open_regular(
             OpenOptions::new().read(true).write(true).create_new(true),
             path,
         )?;
-        Ok(Self { file, direct: None })
+        Self::from_buffered(file, path, mode)
     }
 
     pub fn open_with_mode(path: &Path, mode: IoMode, create: bool) -> io::Result<Self> {
@@ -420,6 +421,10 @@ impl CacheFile {
                 .truncate(false),
             path,
         )?;
+        Self::from_buffered(file, path, mode)
+    }
+
+    fn from_buffered(file: File, path: &Path, mode: IoMode) -> io::Result<Self> {
         if mode == IoMode::Buffered {
             return Ok(Self { file, direct: None });
         }
@@ -547,10 +552,6 @@ impl PositionedIo for DataFileHandles {
         }
         result
     }
-}
-
-pub fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
-    platform::replace_file(source, destination)
 }
 
 pub fn sync_parent_dir(directory: &Path) -> io::Result<()> {
@@ -904,7 +905,7 @@ pub mod testing {
             handle: FaultHandle,
         ) -> io::Result<Self> {
             Ok(Self {
-                inner: CacheFile::create_new_buffered(path)?,
+                inner: CacheFile::create_new(path, IoMode::Buffered)?,
                 handle,
             })
         }
@@ -1285,11 +1286,11 @@ mod tests {
     #[test]
     fn recovery_temp_creation_never_reopens_an_existing_target() {
         let image = TestFile::new("recovery-create-new");
-        let io = CacheFile::create_new_buffered(image.path()).unwrap();
+        let io = CacheFile::create_new(image.path(), IoMode::Buffered).unwrap();
         io.write_at(WritePoint::RecoveryImageMetadata, b"metadata", 0)
             .unwrap();
 
-        let error = CacheFile::create_new_buffered(image.path())
+        let error = CacheFile::create_new(image.path(), IoMode::Buffered)
             .err()
             .expect("create_new must reject an existing recovery target");
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);

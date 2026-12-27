@@ -46,8 +46,8 @@ const RECOVERY_IMAGE_SLOTS_PER_PAGE: u64 = INDEX_IMAGE_SLOTS_PER_PAGE as u64;
 pub const KEY_HASH_ALGORITHM_XXH3_64: u32 = 1;
 
 pub const DATA_MAGIC: [u8; 8] = *b"CRDATA\0\0";
-const STATE_MAGIC: [u8; 8] = *b"CRSTATE\0";
-const IMAGE_MAGIC: [u8; 8] = *b"CRIMAGE\0";
+pub const STATE_MAGIC: [u8; 8] = *b"CRSTATE\0";
+pub const IMAGE_MAGIC: [u8; 8] = *b"CRIMAGE\0";
 const PAGE_CRC_OFFSET: usize = RECOVERY_PAGE_SIZE - size_of::<u32>();
 
 pub const fn is_legacy_recovery_version(version: u16) -> bool {

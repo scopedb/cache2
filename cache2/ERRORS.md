@@ -38,9 +38,9 @@ With `FillControlOptions::Adaptive`, new fills also return `ErrorKind::Overloade
 
 | `ErrorKind`         | Meaning                                                                                 | Usual response                                                                                        |
 | ------------------- | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `InvalidInput`      | Storage/runtime options or a request key/value is invalid.                              | Fix the input; retrying it unchanged cannot succeed.                                                  |
+| `InvalidInput`      | A configuration, file path, key, or value is invalid.                                   | Fix the input before retrying.                                                                        |
 | `Unsupported`       | The selected I/O engine, mode, or platform capability is unavailable.                   | Select a supported configuration or build target; inspect the I/O source for the missing requirement. |
-| `Busy`              | `open` could not acquire exclusive ownership of the cache files.                        | Coordinate ownership or retry later with a bound.                                                     |
+| `Busy`              | `open` or `close_warm` encountered a file ownership conflict.                           | Resolve the conflict before opening the cache again.                                                  |
 | `Overloaded`        | A bounded request-path slot, queue, buffer, or deadline is exhausted.                   | Fall through to the authoritative path or retry with a bound.                                         |
 | `ResourceExhausted` | Startup or lifecycle work could not satisfy a required allocation/resource requirement. | Reduce the configured footprint or provide more resources.                                            |
 | `Unavailable`       | The runtime, worker, or required service has stopped or was interrupted.                | Stop using this cache instance and reopen or replace it.                                              |
@@ -101,7 +101,9 @@ async fn flush_cache(cache: Cache) -> std::io::Result<()> {
 
 `StorageOptions::build` reports `BuildStorage`; `CacheConfig::new` reports `BuildConfig`. Correct invalid options or an insufficient managed-memory limit before trying again. Successful results retain the checked layout and resource requirements, so inspecting their disk and memory bounds cannot fail.
 
-`Cache::open` and `Cache::open_with_handle` report `Open`. A valid configuration can still encounter a busy file, a data file containing nonzero bytes but lacking the C² magic (`InvalidInput`, rejected before modifying the file or creating sidecars), unavailable device support, an allocation failure, or an unavailable runtime. Handle these according to `ErrorKind` just like other lifecycle failures.
+`Cache::open` and `Cache::open_with_handle` report `Open`. A valid configuration can still encounter a busy file, unavailable device support, an allocation failure, or an unavailable runtime. Handle these according to `ErrorKind` just like other lifecycle failures.
+
+An unrecognized nonzero file at the data path or any of its `.state`, `.image`, and `.image.next` paths causes `InvalidInput` before any cache file is created, truncated, or removed. A conflicting owner causes `Busy`. If a new file occupies a reserved image path after open, `close_warm` reports `Busy` and leaves that file in place. Check ownership of all four paths before reopening.
 
 ## Transient background timeouts
 

@@ -991,8 +991,10 @@ async fn cold_start_removes_stale_recovery_files() {
     let files = TestCache::new("stale-recovery-files");
     let image = files.sidecar(".image");
     let temporary = files.sidecar(".image.next");
-    fs::write(&image, b"stale image").unwrap();
-    fs::write(&temporary, b"stale temporary image").unwrap();
+    let first = Cache::open(&files.data, test_config(2)).await.unwrap();
+    first.close_warm().await.unwrap();
+    fs::copy(&image, &temporary).unwrap();
+    fs::remove_file(&files.data).unwrap();
 
     let cache = Cache::open(&files.data, test_config(2)).await.unwrap();
     assert!(!image.exists());
@@ -1608,6 +1610,157 @@ async fn tier_latency_modes_are_independent_and_describe_their_scope() {
 }
 
 #[tokio::test]
+async fn foreign_sidecar_on_a_fresh_path_does_not_create_a_partial_cache() {
+    for suffix in [".state", ".image", ".image.next"] {
+        let files = TestCache::new("fresh-foreign-sidecar");
+        let path = files.sidecar(suffix);
+        let marker = b"preserve this file";
+        fs::write(&path, marker).unwrap();
+        let error = Cache::open(&files.data, test_config(1)).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&path).unwrap(), marker);
+        fs::remove_file(path).unwrap();
+        files.assert_absent();
+    }
+}
+
+#[tokio::test]
+async fn foreign_sidecars_prevent_formatting_or_cleaning_any_cache_file() {
+    for suffix in [".state", ".image", ".image.next"] {
+        for payload in [
+            b"local test fixture only".to_vec(),
+            [vec![0; 4096], b"foreign".to_vec()].concat(),
+            [vec![0; 8192], vec![1]].concat(),
+        ] {
+            let files = TestCache::new("foreign-sidecar");
+            let first = Cache::open(&files.data, test_config(1)).await.unwrap();
+            first.put("original", "value").unwrap();
+            first.close_warm().await.unwrap();
+            fs::copy(files.sidecar(".image"), files.sidecar(".image.next")).unwrap();
+            fs::write(files.sidecar(suffix), &payload).unwrap();
+            let before = ["", ".state", ".image", ".image.next"].map(|extension| {
+                let path = files.sidecar(extension);
+                let contents = fs::read(&path).unwrap();
+                (path, contents)
+            });
+
+            // The geometry mismatch would normally trigger a destructive reformat.
+            let mut storage = StorageOptions::new(4 * 512 * 1024);
+            storage.region_size_bytes = 512 * 1024;
+            let error = Cache::open(
+                &files.data,
+                test_config_with_storage(1, storage.build().unwrap()),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.operation(), ErrorOperation::Open, "{suffix}");
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{suffix}");
+            for (path, contents) in before {
+                assert!(fs::read(&path).unwrap() == contents, "{}", path.display());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn image_sidecar_aliases_cannot_unlink_the_data_or_state_file() {
+    for suffix in [".image", ".image.next"] {
+        for target in ["", ".state"] {
+            let files = TestCache::new("aliased-image");
+            let first = Cache::open(&files.data, test_config(1)).await.unwrap();
+            first.close_fast().await.unwrap();
+            let path = files.sidecar(target);
+            let alias = files.sidecar(suffix);
+            let before = fs::read(&path).unwrap();
+            fs::hard_link(&path, &alias).unwrap();
+            let error = Cache::open(&files.data, test_config(1)).await.unwrap_err();
+            assert_eq!(error.operation(), ErrorOperation::Open);
+            assert!(fs::read(path).unwrap() == before);
+            assert!(fs::read(alias).unwrap() == before);
+        }
+    }
+}
+
+#[tokio::test]
+async fn another_live_cache_at_a_sidecar_path_keeps_its_data_and_warm_image() {
+    for suffix in [".state", ".image", ".image.next"] {
+        let files = TestCache::new("live-sidecar");
+        let owner = TestCache {
+            data: files.sidecar(suffix),
+        };
+        let first = Cache::open(&owner.data, test_config(1)).await.unwrap();
+        first.put_l2("keep", "value").unwrap();
+        first.drain().await.unwrap();
+        let error = Cache::open(&files.data, test_config(1)).await.unwrap_err();
+        assert_eq!(error.operation(), ErrorOperation::Open, "{suffix}");
+        assert_eq!(error.kind(), ErrorKind::Busy, "{suffix}");
+        assert!(owner.data.is_file());
+        first.close_warm().await.unwrap();
+        let error = Cache::open(&files.data, test_config(1)).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{suffix}");
+        let reopened = Cache::open(&owner.data, test_config(1)).await.unwrap();
+        assert_eq!(reopened.startup_mode(), StartupMode::Warm, "{suffix}");
+        assert_eq!(
+            reopened.get("keep").await.unwrap().unwrap().as_ref(),
+            b"value"
+        );
+        reopened.close_fast().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn warm_close_rejects_sidecar_contents_changed_in_place() {
+    for suffix in [".state", ".image"] {
+        let files = TestCache::new("overwritten-sidecar");
+        let first = Cache::open(&files.data, test_config(1)).await.unwrap();
+        first.close_warm().await.unwrap();
+        let cache = Cache::open(&files.data, test_config(1)).await.unwrap();
+        assert_eq!(cache.startup_mode(), StartupMode::Warm);
+        let path = files.sidecar(suffix);
+        let mut contents = fs::read(&path).unwrap();
+        contents.fill(0x57);
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.write_all(&contents).unwrap();
+        drop(file);
+
+        let error = cache.close_warm().await.unwrap_err();
+        assert_eq!(error.operation(), ErrorOperation::CloseWarm);
+        assert_eq!(error.kind(), ErrorKind::Busy);
+        assert!(fs::read(path).unwrap() == contents);
+        assert!(!files.sidecar(".image.next").exists());
+    }
+}
+
+#[tokio::test]
+async fn warm_close_preserves_sidecar_conflicts_created_after_open() {
+    for suffix in [".image", ".image.next"] {
+        for warm in [false, true] {
+            let files = TestCache::new("late-sidecar");
+            if warm {
+                let first = Cache::open(&files.data, test_config(1)).await.unwrap();
+                first.close_warm().await.unwrap();
+            }
+            let cache = Cache::open(&files.data, test_config(1)).await.unwrap();
+            let path = files.sidecar(suffix);
+            let detached = TestCache::new("detached-image");
+            if path.exists() {
+                fs::rename(&path, &detached.data).unwrap();
+            }
+            let marker = b"created after the cache opened";
+            fs::write(&path, marker).unwrap();
+            let error = cache.close_warm().await.unwrap_err();
+            assert_eq!(error.operation(), ErrorOperation::CloseWarm);
+            assert_eq!(error.kind(), ErrorKind::Busy);
+            assert_eq!(fs::read(&path).unwrap(), marker);
+            fs::remove_file(path).unwrap();
+            let reopened = Cache::open(&files.data, test_config(1)).await.unwrap();
+            assert_eq!(reopened.startup_mode(), StartupMode::Cold);
+            reopened.close_fast().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn foreign_non_cache2_data_file_is_rejected_without_truncation() {
     for (label, content) in [
         (
@@ -1682,7 +1835,7 @@ async fn legacy_v1_format_files_are_silently_dropped_cold() {
             _ => unreachable!(),
         }
         let stale_next = files.sidecar(".image.next");
-        fs::write(&stale_next, b"stale-temp").unwrap();
+        fs::copy(files.sidecar(".image"), &stale_next).unwrap();
 
         let reopened = Cache::open(&files.data, test_config(2)).await.unwrap();
         assert_eq!(reopened.startup_mode(), StartupMode::Cold, "{target}");
