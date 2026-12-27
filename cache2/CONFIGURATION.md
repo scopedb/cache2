@@ -274,6 +274,8 @@ During tuning, compare `managed_memory_peak_bytes` with the configured limit. If
 
 Buffered POSIX I/O is the portable production baseline. It benefits from the kernel page cache, so cache-owned memory metrics do not describe all memory used by the workload. Benchmark with a dataset larger than host RAM when the goal is device behavior rather than page-cache behavior.
 
+Large Direct reads and writes use sequential submissions of at most 512 KiB. This can reduce small-read tail latency under mixed loads at the cost of more file operations and potentially lower throughput for large values. A large read still holds its execution slot and full buffer until completion.
+
 Direct mode is Linux-only and requires `O_DIRECT` for aligned record I/O. It reduces page-cache duplication but can amplify small reads and exposes aligned I/O failures instead of silently falling back. Control and recovery operations remain buffered. Necessarily unaligned runtime remainders use the buffered compatibility path.
 
 io_uring is feature-gated and experimental. Enable `cache2` with `features = ["io-uring"]` on a supported Linux target. `RuntimeOptions::io_mode` stays Buffered unless Direct is chosen separately. Start from `IoUringOptions::default()` and set only the read depth:

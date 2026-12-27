@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Performance improvements
+
+- Limit each Linux Direct I/O submission to 512 KiB while retaining one logical request and deadline. In a mixed POSIX workload with 4 KiB and 4 MiB reads and concurrent writes on local NVMe, this reduced small-read tail latency at the cost of higher median small-read latency and lower aggregate byte throughput.
+
 ## v0.7.0
 
 ### Notable changes

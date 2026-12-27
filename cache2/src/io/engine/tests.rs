@@ -30,6 +30,7 @@ use crate::StatsOptions;
 use crate::fixtures::TestFile;
 use crate::io::background::BackgroundIoAttempt;
 use crate::io::background::IoRecovery;
+use crate::io::file::DIRECT_IO_QUANTUM;
 use crate::io::file::PositionedIo;
 use crate::io::fill_control::FillController;
 use crate::managed_memory::ManagedMemory;
@@ -1390,4 +1391,52 @@ fn adaptive_pressure_pauses_before_real_engine_timeout_and_resumes_after_io_comp
         assert_eq!(lock_unpoisoned(&io.state).entered, 1);
         engine.shutdown().unwrap();
     }
+}
+
+#[test]
+fn direct_segments_keep_one_logical_request_and_preserve_the_tail() {
+    let file = TestFile::new("direct-segments");
+    let engine = posix::start(
+        DataFileHandles::new(file.open(), Some(file.open())),
+        1,
+        true,
+        false,
+    )
+    .unwrap();
+    let memory = managed_memory();
+    let mut bytes = vec![0x5a; DIRECT_IO_QUANTUM + BUFFER_ALIGNMENT];
+    bytes[DIRECT_IO_QUANTUM..].fill(0x33);
+    let offset = BUFFER_ALIGNMENT as u64;
+    let write = engine
+        .write_all_at(WritePoint::Record, write_buffer(&memory, &bytes), offset)
+        .unwrap()
+        .wait();
+    assert!(matches!(write.status, CompletionStatus::Completed));
+    assert_eq!(write.bytes_transferred, bytes.len());
+    drop(write);
+    let read = engine
+        .read_exact_at(read_buffer(&memory, bytes.len()), offset)
+        .unwrap()
+        .wait();
+    assert!(matches!(read.status, CompletionStatus::Completed));
+    assert_eq!(read.buffer.unwrap().as_slice().unwrap(), bytes);
+    let stats = engine.stats();
+    assert_eq!(stats.requests.requests_succeeded, 2);
+    assert_eq!(stats.file_io.write.direct.operations, 2);
+    assert_eq!(stats.file_io.read.direct.operations, 2);
+    assert_eq!(stats.file_io.read.direct.bytes, bytes.len() as u64);
+
+    file.open()
+        .set_len(offset + DIRECT_IO_QUANTUM as u64)
+        .unwrap();
+    let truncated = engine
+        .read_exact_at(read_buffer(&memory, bytes.len()), offset)
+        .unwrap()
+        .wait();
+    assert!(
+        matches!(truncated.status, CompletionStatus::Failed(error) if error.kind() == io::ErrorKind::UnexpectedEof)
+    );
+    assert_eq!(truncated.bytes_transferred, DIRECT_IO_QUANTUM);
+    assert_eq!(engine.stats().requests.requests_failed, 1);
+    engine.shutdown().unwrap();
 }

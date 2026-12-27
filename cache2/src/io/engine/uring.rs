@@ -491,7 +491,7 @@ impl UringDriver {
                 }
                 let file_fd = handles.file_for(path).as_raw_fd();
                 flight.active_path = Some(path);
-                build_target_entry(file_fd, request_id, flight)
+                build_target_entry(file_fd, request_id, flight, path)
             }
             PendingEntry::Cancel(request_id) => opcode::AsyncCancel::new(request_id.0)
                 .build()
@@ -653,7 +653,7 @@ impl UringDriver {
         }
 
         let total = flight.task.operation.buffer().len();
-        let remaining = total.saturating_sub(flight.transferred);
+        let remaining = active_path.submission_len(total.saturating_sub(flight.transferred));
         let completed = result as usize;
         if completed <= remaining && completed != 0 {
             self.handles
@@ -905,12 +905,17 @@ fn cancelled_before_resubmit_status(flight: &Flight) -> CompletionStatus {
     }
 }
 
-fn build_target_entry(file_fd: i32, request_id: RequestId, flight: &mut Flight) -> squeue::Entry {
+fn build_target_entry(
+    file_fd: i32,
+    request_id: RequestId,
+    flight: &mut Flight,
+    path: FileIoPath,
+) -> squeue::Entry {
     let transferred = flight.transferred;
+    let remaining = flight.task.operation.buffer().len() - transferred;
+    let length = u32::try_from(path.submission_len(remaining)).expect("IoBuffer length fits u32");
     match &mut flight.task.operation {
         IoOperation::Read { buffer, offset } => {
-            let length =
-                u32::try_from(buffer.len() - transferred).expect("IoBuffer length fits u32");
             // SAFETY: `transferred <= buffer.len()` and the allocation is
             // kept in this flight until the target CQE.
             let pointer = unsafe { buffer.read_target().add(transferred) };
@@ -920,8 +925,6 @@ fn build_target_entry(file_fd: i32, request_id: RequestId, flight: &mut Flight) 
                 .user_data(request_id.0)
         }
         IoOperation::Write { buffer, offset, .. } => {
-            let length =
-                u32::try_from(buffer.len() - transferred).expect("IoBuffer length fits u32");
             // SAFETY: `transferred <= buffer.len()` and the allocation is
             // kept in this flight until the target CQE.
             let pointer = unsafe {

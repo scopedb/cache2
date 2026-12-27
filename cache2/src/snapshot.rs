@@ -199,8 +199,8 @@ pub struct CacheIoDirectionSnapshot {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CacheIoPathSnapshot {
-    /// Positive runtime file operations. Short I/O can produce more than one
-    /// operation for one engine request.
+    /// Positive runtime file operations. Direct I/O segmentation and short
+    /// transfers can produce multiple operations for one engine request.
     pub operations: u64,
     /// Bytes transferred by positive runtime file operations.
     pub bytes: u64,
