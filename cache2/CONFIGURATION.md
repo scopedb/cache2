@@ -259,7 +259,7 @@ Start with one worker. After increasing it, check all of these together:
 - device latency and read/write bandwidth;
 - final hot-set retention across repeated fresh-cache runs.
 
-The rewrite budget starts near one eighth of each reclaimed prefix. With `CachePolicy::HighHitRate`, it rises to one quarter when the number of Free Regions is at least `max(2, ceil(append_shards / 2))`. Reclaim skips reinsertion when the Free queue is empty. Compare `reinsert_budget_skipped` with `reinsert_skipped`, SSD write volume, and source reads. More rewrites can compete with foreground fills.
+The rewrite budget starts near one eighth of each reclaimed prefix. With `CachePolicy::HighHitRate`, it rises to one quarter when the number of Free Regions is at least `max(2, ceil(append_shards / 2))`. Reclaim skips reinsertion when the Free queue is empty. The total `reinsert_skipped` includes two separate budget counters. `reinsert_budget_filtered` counts candidates ruled out by the footer before a payload read, and `reinsert_budget_skipped` counts records rejected after validation. Compare both with SSD write volume and source reads. More rewrites can compete with foreground fills.
 
 ### Managed-memory limit
 
@@ -442,8 +442,8 @@ Use `Cache::snapshot()` for regular telemetry and `Cache::detailed_snapshot()` f
 | Write in-flight peak equals configured capacity and slot wait rises | Write pool is limiting                            | Add write capacity if the device has headroom                                                |
 | Many partial buffers and low per-shard traffic                      | Too many append shards                            | Reduce append shards                                                                         |
 | Persistently low Free Regions with growing Sealed queue             | Reclaim cannot keep up                            | Add capacity or cautiously add reclaim concurrency                                           |
-| `reinsert_skipped` rises while `reinsert_budget_skipped` is zero    | Reinsertion staging/validation pressure           | Reduce concurrent reclaim or foreground pressure; do not increase the byte budget indirectly |
-| `reinsert_budget_skipped` rises                                     | Hot live bytes exceed the fixed reclaim allowance | Treat retention as best effort; change capacity/workload geometry rather than worker count   |
+| `reinsert_skipped` rises while both budget counters stay flat       | Reinsertion staging/validation pressure           | Reduce concurrent reclaim or foreground pressure; do not increase the byte budget indirectly |
+| `reinsert_budget_filtered` or `reinsert_budget_skipped` rises       | Hot live bytes exceed the fixed reclaim allowance | Treat retention as best effort; change capacity/workload geometry rather than worker count   |
 | High `l1_bypasses` with useful candidates                           | L1 contention, slots, or byte pressure            | Inspect L1 occupancy, retained bytes, shards, capacity, and oversized values                 |
 | Read in-flight peak stays below configured capacity                 | Caller concurrency below engine depth             | Match concurrent L2 gets to `read_workers` or `max_in_flight`; extra rings add no slots      |
 | Direct read bytes much larger than `served_bytes`                   | Size-class and 4 KiB alignment amplification      | Treat `read_amp` as device work, not a miss; raise entry size or accept extra bytes          |

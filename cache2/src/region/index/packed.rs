@@ -119,6 +119,12 @@ impl PackedLocation {
             .expect("a valid packed location always has an index size class")
     }
 
+    /// Smallest aligned record that could have produced this footer size class.
+    pub fn index_size_class_min_len(self) -> u32 {
+        let previous = usize::from(self.index_size_class()) - 1;
+        RECORD_SIZE_CLASS_UPPER_BOUNDS[previous] + RECORD_LEN_ALIGNMENT
+    }
+
     pub fn index_equivalent(self, other: Self) -> bool {
         self.region_id() == other.region_id()
             && self.offset() == other.offset()
@@ -306,6 +312,10 @@ mod tests {
             assert!(upper >= record_len);
             assert!(upper >= previous_upper);
             assert_eq!(record_size_class(upper), Some(class));
+            if class != previous_class {
+                let footer_location = PackedLocation::new(0, 0, upper).unwrap();
+                assert_eq!(footer_location.index_size_class_min_len(), record_len);
+            }
             if record_len <= 1024 {
                 assert_eq!(upper, record_len);
             } else {

@@ -1031,7 +1031,7 @@ fn report(
     report_latency(config.scenario, "set", &result.set_latency);
     report_latency(config.scenario, "delete", &result.delete_latency);
     println!(
-        "result benchmark=mixed_workloads scenario={} phase=cache puts={} deletes={} written_bytes={} l1_hits={} l1_misses={} l2_hits={} l2_misses={} l2_busy_misses={} l2_memory_misses={} l2_overloads={} promotions={} l1_evictions={} l1_bypasses={} write_rejections={} rotations={} reclaimed_regions={} reinsert_records={} reinsert_bytes={} reinsert_skipped={} reinsert_budget_skipped={} index_values={} index_relocations={} index_overflow_evictions={} read_requests={} write_requests={} managed_bytes={} managed_peak_bytes={} managed_limit_bytes={} logical_disk_peak_bytes={}",
+        "result benchmark=mixed_workloads scenario={} phase=cache puts={} deletes={} written_bytes={} l1_hits={} l1_misses={} l2_hits={} l2_misses={} l2_busy_misses={} l2_memory_misses={} l2_overloads={} promotions={} l1_evictions={} l1_bypasses={} write_rejections={} rotations={} reclaimed_regions={} reinsert_records={} reinsert_bytes={} reinsert_skipped={} reinsert_budget_skipped={} reinsert_budget_filtered={} index_values={} index_relocations={} index_overflow_evictions={} read_requests={} write_requests={} managed_bytes={} managed_peak_bytes={} managed_limit_bytes={} logical_disk_peak_bytes={}",
         config.scenario.slug(),
         snapshot.puts,
         snapshot.deletes,
@@ -1053,6 +1053,7 @@ fn report(
         snapshot.reclaim.reinsert_bytes,
         snapshot.reclaim.reinsert_skipped,
         snapshot.reclaim.reinsert_budget_skipped,
+        snapshot.reclaim.reinsert_budget_filtered,
         detailed.index.physical_value_slots,
         detailed.index.relocations,
         detailed.index.overflow_evictions,

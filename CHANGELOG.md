@@ -38,7 +38,7 @@
 ### Performance improvements
 
 - Make per-shard volatile MemTable lookups lock-free via a cache-line-padded packed atomic slot/epoch word and 64 cache-line-padded reader stripes, decouple L1 promotion from the reader guard, and replace flush-completion spin/yield waits with a Dekker sequentially consistent asynchronous last-reader spare-buffer drain (`15.3x` faster `AppendStaging::lookup_volatile` and `2.47x` faster end-to-end L1-disabled `CacheRuntime::get` on a 16-thread single-hot-shard microbenchmark).
-- Replace full-Region sequential reclaim scans with checksummed Region footers (`CRFTR`) so reclaiming cold sealed Regions performs a single footer read and zero payload disk reads, reading only sorted, gap-coalesced point spans for hot records eligible for reinsertion.
+- Use checksummed Region footers to reclaim cold records without reading their payloads. For hot records, reclaim skips additional reads when the smallest record in the size class exceeds the remaining rewrite budget. `CacheReclaimSnapshot::reinsert_budget_filtered` counts these skips separately from records rejected after validation.
 - Shrink fixed per-reclaimer buffers from `region_size` (up to 32 MiB) to `region_size.min(1 MiB)`, reserving transient managed buffers only for rare hot records exceeding 1 MiB.
 - Replace the fixed 4,096-record staging cap and 4 KiB per-flush record padding with two-ended MemTable layouts, eliminating artificial record caps and padding write amplification.
 - Skip full-Region zeroing on MemTable reset and scale per-shard volatile MemTable lookup buckets dynamically with Region size (`256..=65,536` buckets, `32 KiB` at 32 MiB Regions), cutting rotation CPU overhead and small-Region staging memory.

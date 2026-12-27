@@ -532,7 +532,7 @@ pub fn emit_cache_report(
         fill.estimated_drain_ns,
     );
     println!(
-        "report version=2 type=cache benchmark={} scenario={} phase={} health={:?} activity_counters_enabled={} puts={} deletes={} written_bytes={} served_bytes={} l1_hits={} l1_misses={} l2_hits={} l2_misses={} l2_read_memory_misses={} l2_read_busy_misses={} l2_read_overloads={} l2_read_wait_ns={} promotions={} l1_evictions={} l1_bypasses={} write_rejections={} write_buffer_rejections={} io_failures={} rotations={} reclaimed_regions={} reclaim_bytes={} reclaim_records={} reinsert_records={} reinsert_bytes={} reinsert_skipped={} reinsert_budget_skipped={}",
+        "report version=2 type=cache benchmark={} scenario={} phase={} health={:?} activity_counters_enabled={} puts={} deletes={} written_bytes={} served_bytes={} l1_hits={} l1_misses={} l2_hits={} l2_misses={} l2_read_memory_misses={} l2_read_busy_misses={} l2_read_overloads={} l2_read_wait_ns={} promotions={} l1_evictions={} l1_bypasses={} write_rejections={} write_buffer_rejections={} io_failures={} rotations={} reclaimed_regions={} reclaim_bytes={} reclaim_records={} reinsert_records={} reinsert_bytes={} reinsert_skipped={} reinsert_budget_skipped={} reinsert_budget_filtered={}",
         benchmark,
         scenario,
         phase,
@@ -564,6 +564,7 @@ pub fn emit_cache_report(
         cache.reclaim.reinsert_bytes,
         cache.reclaim.reinsert_skipped,
         cache.reclaim.reinsert_budget_skipped,
+        cache.reclaim.reinsert_budget_filtered,
     );
     println!(
         "report version=2 type=resources benchmark={} scenario={} phase={} managed_bytes={} managed_peak_bytes={} managed_limit_bytes={} max_rss_bytes={} logical_disk_peak_bytes={} l1_entries={} l1_entry_capacity={} l1_resident_bytes={} l1_retained_bytes={} l1_metadata_bytes={} index_values={} index_slots={} index_relocations={} index_overflow_evictions={} index_conditional_remove_misses={} index_conditional_replace_misses={} region_records={} region_bytes={}",
