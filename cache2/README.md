@@ -14,7 +14,7 @@ cache2 = "0.7"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 ```
 
-Start with a disk budget, a managed-memory budget, and the average size of a cached value. This example allows 1 GiB for all cache files and 128 MiB of managed memory. Replace the 64 KiB average with your workload's average. The planner sizes the index and partitions it automatically. The parent directory must exist, and the filesystem must support physical file preallocation.
+Start with a disk budget and a managed-memory budget. This example allows 1 GiB for all cache files and 128 MiB of managed memory. The planner chooses the Region size, index capacity, and index partitions automatically. The parent directory must exist, and the filesystem must support physical file preallocation.
 
 Run this example in a dedicated directory. In addition to `cache.data`, reserve `cache.data.state`, `cache.data.image`, and `cache.data.image.next` for the cache.
 
@@ -27,7 +27,7 @@ use cache2::SizingOptions;
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
-    let sizing = SizingOptions::new(1 << 30, 128 << 20).avg_value_bytes(64 * 1024);
+    let sizing = SizingOptions::new(1 << 30, 128 << 20);
     let config = CacheConfig::plan(sizing)?;
     let cache = Cache::open("cache.data", config).await?;
 
@@ -50,6 +50,8 @@ async fn main() -> Result<(), Error> {
 ```
 
 `Cache::open` uses the current Tokio runtime, which must have time enabled and outlive the cache. Use `Cache::open_with_handle` to select another runtime. Share an open cache through `Arc<Cache>`.
+
+If you know the average value size, set `sizing.avg_value_bytes(bytes)` before planning a new cache. After a warm close, you can change memory and concurrency without resizing the saved Regions or index. Inspect `cache.config()` for the actual layout and runtime settings.
 
 ## Integration contract
 

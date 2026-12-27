@@ -472,6 +472,7 @@ struct RuntimeState {
     write_flush_threshold_bytes: usize,
     align_reads_for_direct_io: bool,
     activity_counters: bool,
+    config: CacheConfig,
     #[cfg(test)]
     after_io_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -881,6 +882,10 @@ impl AppendWorkerControl {
 }
 
 impl CacheRuntime {
+    pub fn config(&self) -> &CacheConfig {
+        &self.state.config
+    }
+
     pub fn regions(&self) -> &Arc<RegionStore> {
         &self.state.regions
     }
@@ -1850,6 +1855,7 @@ fn start_workers(
         write_flush_threshold_bytes: options.write_flush_threshold_bytes,
         align_reads_for_direct_io: options.io_mode == IoMode::Direct,
         activity_counters: options.stats.activity_counters,
+        config,
         #[cfg(test)]
         after_io_snapshot: Mutex::new(None),
     });

@@ -195,7 +195,9 @@ C² owns three distinct files in one directory:
 
 The two state slots tolerate one torn page. Before serving requests, open writes fresh `RUNNING` generations into both slots and syncs them with one barrier. Replacing both slots prevents a torn future state write from reviving an older `CLEAN` record after Region reuse has begun.
 
-Recovery restores the L2 index and Region ownership, queue, generation, and written-prefix metadata. L1 entries, L2 heat bits, metrics, in-flight work, queues, and worker resources are process-local and start empty. Runtime tuning may change across opens. A changed append-shard count reuses recovered Active Regions, activates Free Regions when growing, or seals surplus Active Regions when shrinking; growth without enough Free Regions selects a cold start.
+Recovery restores the L2 index and Region ownership, queue, generation, and written-prefix metadata. L1 entries, L2 heat bits, metrics, in-flight work, queues, and worker resources are process-local and start empty. A changed append-shard count reuses recovered Active Regions, activates Free Regions when growing, or seals surplus Active Regions when shrinking.
+
+For `CacheConfig::plan`, recovery reconstructs the layout from the locked data superblock and clean image header. It checks the storage fingerprint and fits runtime resources to that layout before allocating recovery scratch. Automatic shard growth leaves at least one Free Region for rotation. When sealed Regions are present it also preserves the ahead reclaim watermark for the chosen shard count. Insufficient budgets fail the open before publishing `RUNNING` or resetting the files. A cold start uses the new plan. For `CacheConfig::new`, a layout mismatch or insufficient Free Regions for explicit shard growth selects a cold start.
 
 ### Open state machine
 

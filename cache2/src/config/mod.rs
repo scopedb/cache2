@@ -17,6 +17,7 @@
 use std::io;
 
 use crate::config::runtime::RuntimeOptions;
+use crate::config::sizing::SizingOptions;
 use crate::region::recovery::DataGeometry;
 
 pub mod runtime;
@@ -32,6 +33,7 @@ pub mod storage;
 /// acquires its own resources and can still fail on I/O or allocation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CacheConfig {
+    sizing: Option<SizingOptions>,
     storage: StorageLayout,
     runtime: RuntimeOptions,
     l1_entry_capacity: usize,
@@ -40,7 +42,11 @@ pub struct CacheConfig {
 }
 
 impl CacheConfig {
-    /// Returns the immutable persistent layout and its disk bound.
+    /// Returns the persistent layout and its disk bound.
+    ///
+    /// For a configuration from [`Self::plan`], this is the layout for a new
+    /// cache. Use [`Cache::config`](crate::Cache::config) after opening to see
+    /// the layout selected for that path.
     pub const fn storage(&self) -> &StorageLayout {
         &self.storage
     }
@@ -63,6 +69,10 @@ impl CacheConfig {
     /// need additional headroom. This is not an RSS bound.
     pub const fn minimum_memory_bytes(&self) -> usize {
         self.minimum_memory_bytes
+    }
+
+    pub(crate) const fn is_planned(&self) -> bool {
+        self.sizing.is_some()
     }
 
     pub(crate) const fn l1_entry_capacity(&self) -> usize {

@@ -175,6 +175,24 @@ const fn compute_ahead_watermark(total_regions: usize, active_shards: usize) -> 
     low + extra
 }
 
+/// Caps automatic shard growth so opening an idle cache does not start
+/// reclaiming sealed data just to populate the new writers.
+pub fn warm_append_shards(root: &RegionMetadataRoot, requested: u32) -> u32 {
+    let mut target = requested;
+    while target > root.shard_count {
+        let reserve = if root.sealed_region_count == 0 {
+            1
+        } else {
+            compute_ahead_watermark(root.region_count as usize, target as usize) as u32
+        };
+        if target - root.shard_count <= root.free_region_count.saturating_sub(reserve) {
+            break;
+        }
+        target -= 1;
+    }
+    target
+}
+
 impl RegionManager {
     /// Consumes one complete CLEAN metadata image and reconstructs runtime
     /// authority without scanning the index or Region data records.

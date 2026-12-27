@@ -560,6 +560,10 @@ const MIN_L1_SIZING_ENTRY_BYTES: usize = 4 * 1024;
 impl CacheConfig {
     /// Checks the complete combination and resolves dependent runtime defaults.
     ///
+    /// This requires the exact storage layout. Opening a cache with an
+    /// incompatible layout discards its previous contents. Use [`Self::plan`]
+    /// for automatic reuse of an existing clean layout.
+    ///
     /// # Errors
     ///
     /// Returns [`ErrorOperation::BuildConfig`] for incompatible Region/shard
@@ -636,6 +640,7 @@ impl CacheConfig {
                 ));
             }
             Ok(Self {
+                sizing: None,
                 storage,
                 runtime,
                 l1_entry_capacity,

@@ -30,8 +30,6 @@ use crate::config::runtime::RuntimeOptions;
 use crate::config::storage::cache_config;
 use crate::io::fs::FileSystem;
 use crate::io::fs::OsFileSystem;
-use crate::managed_memory::ManagedMemory;
-use crate::managed_memory::ManagedMemoryLimits;
 #[cfg(test)]
 use crate::region::RegionStore;
 use crate::region::persistence::RegionPaths;
@@ -85,29 +83,21 @@ impl<F: FileSystem> CacheSession<F> {
         config: CacheConfig,
         file_system: F,
     ) -> io::Result<Self> {
-        let index_slots = config.storage().index_slots();
-        let append_shards = config.runtime().append_shards;
         let mut persistence = RegionPersistence::new(paths, format_data, file_system);
         persistence.acquire_exclusive(config.runtime().io_mode)?;
 
         let opened = (|| {
-            let managed_memory = ManagedMemory::try_new(ManagedMemoryLimits {
-                memory_limit_bytes: config.runtime().managed_memory_limit_bytes,
-                reserved_memory_bytes: config.reserved_memory_bytes(),
-            })?;
-            let (mut regions, staging, startup) =
-                persistence.open_regions(index_slots, append_shards, &managed_memory)?;
-            regions.set_cache_policy(config.runtime().cache_policy);
+            let opened = persistence.open_regions(config)?;
             persistence.publish_running()?;
             let runtime = CacheRuntime::start(
-                Arc::new(regions),
+                Arc::new(opened.regions),
                 persistence.data_superblock()?,
                 persistence.clone_data_handles()?,
-                config,
-                managed_memory,
-                staging,
+                opened.config,
+                opened.managed_memory,
+                opened.staging,
             )?;
-            Ok((runtime, startup))
+            Ok((runtime, opened.startup))
         })();
 
         match opened {

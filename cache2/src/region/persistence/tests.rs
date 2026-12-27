@@ -47,6 +47,8 @@ use crate::config::runtime::CachePolicy;
 use crate::config::runtime::PosixIoOptions;
 use crate::config::runtime::ReadAdmission;
 use crate::config::runtime::RuntimeOptions;
+use crate::config::sizing::SizingOptions;
+use crate::config::storage::KEY_HASH_SEED;
 use crate::config::storage::cache_config;
 use crate::error::from_io;
 use crate::fixtures::TestDirectory;
@@ -1770,8 +1772,9 @@ fn publish_custom_clean_image(
 ) {
     let mut persistence = RegionPersistence::new(directory.paths.clone(), data, OsFileSystem);
     persistence.acquire_exclusive(IoMode::Buffered).unwrap();
+    let config = cache_config(data.geometry, index_slots, RuntimeOptions::default());
     assert!(matches!(
-        persistence.inspect_recovery(index_slots).unwrap(),
+        persistence.inspect_recovery(&config).unwrap(),
         InspectOutcome::FreshCold
     ));
     let regions = Arc::new(
@@ -1818,6 +1821,79 @@ fn clean_image_rebinds_a_different_append_shard_topology() {
         &[0, 2, 3, 4]
     );
     stable.close_fast().unwrap();
+}
+
+#[test]
+fn planned_shard_growth_preserves_the_reclaim_reserve() {
+    let mut data = test_data_superblock();
+    let storage = cache_config(data.geometry, 8, RuntimeOptions::default())
+        .storage()
+        .clone();
+    data.hash_seed = KEY_HASH_SEED;
+    data.storage_fingerprint = storage.fingerprint();
+
+    let sizing = SizingOptions::new(64 << 20, 128 << 20)
+        .avg_value_bytes(1024)
+        .io_mode(IoMode::Buffered);
+    let config = CacheConfig::plan(sizing).unwrap();
+    assert!(config.runtime().append_shards > 2);
+    let format = DataSuperblock {
+        geometry: config.storage().geometry(),
+        storage_fingerprint: config.storage().fingerprint(),
+        ..data
+    };
+    // With five Regions and a sealed victim, growing from two writers to
+    // three would consume a Free Region and start reclaim on an idle cache.
+    for (initial, saved, expected) in [(4, 1, 1), (3, 2, 2), (2, 1, 2)] {
+        let directory = TestDirectory::new("planned-shards");
+        let mut metadata = empty_region_metadata(data, storage.index_slots(), initial).unwrap();
+        metadata.rebind_append_shards(saved).unwrap();
+        publish_custom_clean_image(&directory, storage.index_slots(), data, metadata);
+        let mut reopened =
+            CacheSession::open(directory.paths.clone(), format, config.clone()).unwrap();
+        assert_eq!(reopened.startup(), StartupMode::Warm);
+        let actual = reopened.runtime().unwrap().config();
+        assert_eq!(actual.storage(), &storage);
+        assert_eq!(actual.runtime().append_shards, expected);
+        assert_eq!(
+            reopened
+                .detailed_snapshot()
+                .unwrap()
+                .region
+                .sealed_region_count,
+            initial - saved
+        );
+        reopened.close_fast().unwrap();
+    }
+}
+
+#[test]
+fn planned_recovery_verifies_the_saved_index_size_against_the_fingerprint() {
+    let directory = TestDirectory::new("planned-fingerprint");
+    let mut data = test_data_superblock();
+    data.hash_seed = KEY_HASH_SEED;
+    // The whole image agrees on eight slots, but its fingerprint is for sixteen.
+    data.storage_fingerprint = cache_config(data.geometry, 16, RuntimeOptions::default())
+        .storage()
+        .fingerprint();
+    let metadata = empty_region_metadata(data, 8, 1).unwrap();
+    publish_custom_clean_image(&directory, 8, data, metadata);
+    let sizing = SizingOptions::new(32 << 20, 32 << 20)
+        .avg_value_bytes(1024)
+        .io_mode(IoMode::Buffered);
+    let config = CacheConfig::plan(sizing).unwrap();
+    let format = DataSuperblock {
+        geometry: config.storage().geometry(),
+        storage_fingerprint: config.storage().fingerprint(),
+        ..data
+    };
+    let mut reopened = CacheSession::open(directory.paths.clone(), format, config.clone()).unwrap();
+    assert_eq!(reopened.startup(), StartupMode::Cold);
+    assert_eq!(
+        reopened.runtime().unwrap().config().storage(),
+        config.storage()
+    );
+    reopened.close_fast().unwrap();
 }
 
 #[test]
@@ -1975,13 +2051,11 @@ fn warm_footer_and_tail_reads_use_only_reserved_memtables() {
 
     let mut persistence = RegionPersistence::new(directory.paths.clone(), data, OsFileSystem);
     persistence.acquire_exclusive(IoMode::Buffered).unwrap();
-    let InspectOutcome::Warm(image) = persistence.inspect_recovery(64).unwrap() else {
+    let config = cache_config(data.geometry, 64, RuntimeOptions::default());
+    let InspectOutcome::Warm(image) = persistence.inspect_recovery(&config).unwrap() else {
         panic!("expected a warm image");
     };
-    let mut regions = persistence
-        .recover_regions(*image, 64, REGION_SHARDS)
-        .unwrap()
-        .unwrap();
+    let (mut regions, _) = persistence.recover_regions(*image).unwrap().unwrap();
     let shards = REGION_SHARDS as usize;
     for record in &regions.manager.lock().unwrap().regions()[..shards] {
         assert!(record.footer_len as usize > RECOVERY_PAGE_SIZE);

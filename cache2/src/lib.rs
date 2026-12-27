@@ -31,10 +31,9 @@
 //! ```
 //!
 //! This example allows 1 GiB for all cache files and 128 MiB of managed memory.
-//! Replace the 64 KiB average with your workload's average value size. The
-//! planner sizes the index and partitions it automatically. The parent
-//! directory must exist, and the filesystem must support physical file
-//! preallocation.
+//! The planner chooses the Region size, index capacity, and index partitions
+//! automatically. The parent directory must exist, and the filesystem must
+//! support physical file preallocation.
 //!
 //! Run this example in a dedicated directory. In addition to `cache.data`,
 //! reserve `cache.data.state`, `cache.data.image`, and `cache.data.image.next`
@@ -49,7 +48,7 @@
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Error> {
-//!     let sizing = SizingOptions::new(1 << 30, 128 << 20).avg_value_bytes(64 * 1024);
+//!     let sizing = SizingOptions::new(1 << 30, 128 << 20);
 //!     let config = CacheConfig::plan(sizing)?;
 //!     let cache = Cache::open("cache.data", config).await?;
 //!
@@ -106,7 +105,15 @@
 //!
 //! [`SizingOptions`] and [`CacheConfig::plan`] provide a pure deterministic
 //! sizing entry point from explicit disk and managed-memory budgets without
-//! probing host hardware. For manual control, [`StorageOptions`] selects
+//! probing host hardware. A new cache uses the computed layout. On a clean
+//! restart, [`Cache::open`] keeps the saved layout and adjusts runtime
+//! resources to the new budgets. If the layout cannot fit, open returns
+//! [`ErrorKind::InvalidInput`] and leaves the clean image available for retry.
+//! Use [`Cache::config`] to inspect the effective configuration.
+//! For mixed sizes, [`SizingOptions::avg_value_bytes`] guides index density
+//! and [`SizingOptions::max_value_bytes`] ensures that larger values fit.
+//!
+//! For manual control, [`StorageOptions`] selects
 //! persistent capacity, Region size, and index size, and its
 //! [`build`](StorageOptions::build) method produces a [`StorageLayout`].
 //! [`RuntimeOptions`] selects L1 capacity and eviction, I/O concurrency, read
@@ -126,8 +133,8 @@
 //! Cache mutations do not provide crash durability. [`Cache::close_warm`]
 //! publishes a clean recovery image; [`Cache::close_fast`], dropping the cache,
 //! or an unclean exit makes the next open start empty. Warm recovery can also
-//! fall back to a cold start if the image is rejected or the storage layout
-//! changes. Inspect [`Cache::startup_mode`] after opening.
+//! fall back to a cold start if the image is rejected or [`CacheConfig::new`]
+//! specifies a different layout. Inspect [`Cache::startup_mode`] after opening.
 //!
 //! Prefer explicit async close: dropping an open cache can block the dropping
 //! thread. Both close methods work through shared handles. The first close
