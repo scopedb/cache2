@@ -18,18 +18,24 @@ For most deployments, start with `CacheConfig::plan(SizingOptions)` using explic
 ```rust
 use cache2::{Cache, CacheConfig, SizingOptions};
 
-let sizing = SizingOptions::new(500 * 1024 * 1024 * 1024, 1024 * 1024 * 1024)
-    .avg_value_bytes(64 * 1024)
-    .concurrency(16);
+let sizing = SizingOptions::new(500 * 1024 * 1024 * 1024, 1024 * 1024 * 1024);
 let config = CacheConfig::plan(sizing)?;
 let cache = Cache::open("cache.data", config).await?;
 ```
 
 `SizingOptions::new(disk_budget_bytes, memory_budget_bytes)` defaults to 32-byte keys, 16 KiB values, concurrency 16, and `IoMode::Direct` on Linux (`IoMode::Buffered` on macOS and Windows). Use `.without_l1()` for a pure L2 cache or `.l1_memory_percent(p)` (`0..=80`) to set a target L1 share.
 
-Set `avg_value_bytes` to the average bytes per cached value. Using the largest value as the average can leave too few index slots for small values. The planner estimates the number of records per Region and reserves two index slots per estimated record. Partition count follows automatically from the number of full index pages. It is independent of the append shard count.
+The plan describes a new cache. On a clean restart, `Cache::open` reuses the saved Region size, Region count, and index slots. Changing the memory budget, concurrency, or average sizes adjusts runtime settings. Increasing the disk budget leaves the existing layout in place. Use `cache.config()` to inspect the effective layout, memory floor, and worker counts.
 
-For mixed sizes, also check that the largest encoded record fits in `config.storage().region_size_bytes()`. Include the 48-byte header and key, then round up to 32 bytes. When a small disk limits the Region size, the planner can use spare space for the header and key without giving up a Region or an append shard. An average alone cannot guarantee that every outlier fits.
+If resources are tight, open can reduce L1, use fewer append shards, or switch to smaller I/O pools. Shard growth leaves the last Free Region available for rotation. If the saved layout still exceeds either budget or cannot hold the expected average record, open returns `ErrorKind::InvalidInput` before publishing `RUNNING`. Retry with suitable inputs to recover the same clean image.
+
+To deliberately replace a layout, pass `CacheConfig::new(config.storage().clone(), config.runtime().clone())?` with the desired configuration. An incompatible layout starts empty and discards the old contents. Use a separate path to keep both caches.
+
+### Sizing a new cache
+
+If you know the average bytes per cached value, set `avg_value_bytes`. Using the largest value as the average can leave too few index slots for small values. The planner estimates the number of records per Region and reserves two index slots per estimated record. Partition count follows automatically from the number of full index pages. It is independent of the append shard count.
+
+For mixed sizes, also check that the largest encoded record fits in `cache.config().storage().region_size_bytes()`. Include the 48-byte header and key, then round up to 32 bytes. When a small disk limits the Region size, the planner can use spare space for the header and key without giving up a Region or an append shard. An average alone cannot guarantee that every outlier fits.
 
 The planner compares Region sizes from 32 MiB down to 2 MiB. For each size it finds the largest L2 layout that fits the disk budget, the full index, and the required read buffers. It adds append shards and reclaim workers only if they fit without shrinking that layout. A memory-limited cache may have one append shard even with many read workers. At 3 TiB and above the planner tries to fit two reclaim workers. Disk capacity is allocated in whole Regions, so changing the Region size can change the unused space at the end of the disk budget.
 
@@ -37,7 +43,9 @@ At or below 128 MiB the planner uses a smaller POSIX pool, `ReadAdmission::Immed
 
 For `avg_value_bytes >= 256 KiB` with nonzero L1, `CacheConfig::plan` selects `CachePolicy::HighHitRate` and sizes L1 shards so target chunks are not bypassed. It falls back to `l1_capacity_bytes = 0` (even for an explicit `l1_memory_percent`) when entries exceed the 1 MiB L1 cap or remaining L1 capacity is below 16 average entries.
 
-For manual control, unchecked inputs consistently use `*Options` names and public fields. These structs are `#[non_exhaustive]`: start with `new(required_input)`, `with_entry_size(...)`, or `Default`, then assign the fields to customize. This allows new optional fields without breaking callers; struct literals, including `..Default::default()`, cannot be used outside the crate. `StorageOptions::build()` returns an immutable `StorageLayout` with checked geometry and disk accounting. `CacheConfig::new(storage, runtime)` checks the complete combination and retains the resolved runtime choices and memory requirements. Neither step opens files, starts workers, or needs Tokio.
+### Manual control
+
+Use `StorageOptions` and `RuntimeOptions` when a deployment requires an exact layout or runtime settings. These structs are `#[non_exhaustive]`: start with `new(required_input)`, `with_entry_size(...)`, or `Default`, then assign the fields to customize. This allows new optional fields without breaking callers; struct literals, including `..Default::default()`, cannot be used outside the crate. `StorageOptions::build()` returns an immutable `StorageLayout` with checked geometry and disk accounting. `CacheConfig::new(storage, runtime)` checks the complete combination and retains the resolved runtime choices and memory requirements. Neither step opens files, starts workers, or needs Tokio.
 
 ```rust
 use cache2::{Cache, CacheConfig, L1EvictionPolicy, RuntimeOptions, StorageOptions};
@@ -87,7 +95,7 @@ Collect these quantities before choosing values:
 | Reuse distribution                                            | Guides L1 sizing and the choice of CLOCK, S3-FIFO, or SIEVE.                          |
 | Cost of a cache miss versus overload                          | Chooses immediate read admission or bounded waiting.                                  |
 
-Tune persistent geometry before runtime topology. Region size and index size are part of the on-disk identity; changing either makes existing cache contents ineligible for warm recovery. Most `RuntimeOptions` values may be changed at each open, although append-shard growth can also cause a cold start when the recovered topology has too few Free Regions.
+For manual configurations, tune persistent geometry before runtime topology. Region size and index size are part of the on-disk identity. Changing either makes existing cache contents ineligible for warm recovery. Most `RuntimeOptions` values may be changed at each open, although append-shard growth can also cause a cold start when the recovered topology has too few Free Regions.
 
 ## Resource model
 

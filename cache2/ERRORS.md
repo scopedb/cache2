@@ -99,7 +99,9 @@ async fn flush_cache(cache: Cache) -> std::io::Result<()> {
 
 ## Configuration and open failures
 
-`StorageOptions::build` reports `BuildStorage`; `CacheConfig::new` reports `BuildConfig`. Correct invalid options or an insufficient managed-memory limit before trying again. Successful results retain the checked layout and resource requirements, so inspecting their disk and memory bounds cannot fail.
+`StorageOptions::build` reports `BuildStorage`. Both `CacheConfig::plan` and `CacheConfig::new` report `BuildConfig`. Correct invalid options or an insufficient managed-memory limit before trying again.
+
+A plan that fits a new cache can still return `Open` with `InvalidInput` when the saved layout exceeds the new disk or memory budget, or the estimated record cannot fit a saved Region. The clean image remains available. Retry with suitable inputs. Use an explicit layout through `CacheConfig::new` only if replacing incompatible contents is acceptable.
 
 `Cache::open` and `Cache::open_with_handle` report `Open`. A valid configuration can still encounter a busy file, unavailable device support, an allocation failure, or an unavailable runtime. Handle these according to `ErrorKind` just like other lifecycle failures.
 

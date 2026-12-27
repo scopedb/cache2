@@ -1105,6 +1105,179 @@ async fn reported_peak_disk_bytes_covers_atomic_warm_publication() {
 }
 
 #[tokio::test]
+async fn planned_reopen_keeps_the_warm_layout_when_sizing_changes() {
+    let files = TestCache::new("planned-reuse");
+    let sizing = |memory, concurrency, average| {
+        SizingOptions::new(256 << 20, memory)
+            .concurrency(concurrency)
+            .avg_value_bytes(average)
+            .io_mode(IoMode::Buffered)
+    };
+    let first = CacheConfig::plan(sizing(128 << 20, 16, 64 << 10)).unwrap();
+    let storage = first.storage().clone();
+    let cache = Cache::open(&files.data, first).await.unwrap();
+    cache.put_l2(b"saved", b"warm value").unwrap();
+    cache.close_warm().await.unwrap();
+
+    let mut more_disk = sizing(128 << 20, 16, 64 << 10);
+    more_disk.disk_budget_bytes *= 2;
+    for options in [
+        sizing(256 << 20, 16, 64 << 10),
+        sizing(256 << 20, 4, 64 << 10),
+        sizing(256 << 20, 32, 4 << 10),
+        sizing(128 << 20, 16, 4 << 10),
+        more_disk,
+    ] {
+        let preview = CacheConfig::plan(options).unwrap();
+        assert_ne!(preview.storage(), &storage);
+        let requested_io = preview.runtime().io_engine;
+        let cache = Cache::open(&files.data, preview).await.unwrap();
+        assert_eq!(cache.startup_mode(), StartupMode::Warm);
+        assert_eq!(cache.config().storage(), &storage);
+        assert_eq!(cache.config().runtime().io_engine, requested_io);
+        assert!(cache.config().minimum_memory_bytes() <= options.memory_budget_bytes);
+        let details = cache.detailed_snapshot().unwrap();
+        assert_eq!(
+            details.summary.logical_disk_peak_bytes,
+            storage.peak_disk_bytes()
+        );
+        assert_eq!(details.region.capacity_bytes, storage.capacity_bytes());
+        assert_eq!(details.index.slot_capacity, storage.index_slots() as u64);
+        assert_eq!(
+            details.summary.managed_memory_limit_bytes,
+            options.memory_budget_bytes
+        );
+        assert_eq!(
+            cache.get(b"saved").await.unwrap().unwrap().as_ref(),
+            b"warm value"
+        );
+        cache.close_warm().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn planned_reopen_reduces_workers_before_giving_up_the_layout() {
+    let files = TestCache::new("planned-workers");
+    let sizing = SizingOptions::new(96 << 20, 129 << 20)
+        .avg_value_bytes(8 << 20)
+        .io_mode(IoMode::Buffered);
+    let first = CacheConfig::plan(sizing.concurrency(1)).unwrap();
+    let storage = first.storage().clone();
+    let cache = Cache::open(&files.data, first).await.unwrap();
+    let chunk = vec![0x57; 8 << 20];
+    cache.put_l2(b"chunk", &chunk).unwrap();
+    cache.close_warm().await.unwrap();
+
+    // Higher read concurrency would select smaller Regions for a new cache.
+    let next = CacheConfig::plan(sizing.concurrency(32)).unwrap();
+    assert!(next.storage().region_size_bytes() < storage.region_size_bytes());
+    let requested_io = next.runtime().io_engine;
+    let cache = Cache::open(&files.data, next).await.unwrap();
+    assert_eq!(cache.startup_mode(), StartupMode::Warm);
+    assert_eq!(cache.config().storage(), &storage);
+    assert_ne!(cache.config().runtime().io_engine, requested_io);
+    assert!(cache.config().minimum_memory_bytes() <= sizing.memory_budget_bytes);
+    assert_eq!(cache.get(b"chunk").await.unwrap().unwrap().as_ref(), chunk);
+    cache.close_warm().await.unwrap();
+
+    let smaller = SizingOptions::new(96 << 20, 112 << 20).io_mode(IoMode::Buffered);
+    let cache = Cache::open(&files.data, CacheConfig::plan(smaller).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(cache.startup_mode(), StartupMode::Warm);
+    assert_eq!(cache.config().storage(), &storage);
+    assert!(cache.config().minimum_memory_bytes() <= smaller.memory_budget_bytes);
+    assert_eq!(cache.get(b"chunk").await.unwrap().unwrap().len(), 8 << 20);
+    cache.close_fast().await.unwrap();
+}
+
+#[tokio::test]
+async fn planned_reopen_requires_a_clean_image_and_exact_configs_can_replace_it() {
+    let files = TestCache::new("planned-cold");
+    let sizing = SizingOptions::new(32 << 20, 32 << 20).io_mode(IoMode::Buffered);
+    let original = CacheConfig::plan(sizing).unwrap();
+    let next = CacheConfig::plan(sizing.avg_value_bytes(1024)).unwrap();
+    assert_ne!(original.storage(), next.storage());
+    for corrupt_image in [false, true] {
+        let cache = Cache::open(&files.data, original.clone()).await.unwrap();
+        cache.put_l2(b"stale", b"do not recover").unwrap();
+        if corrupt_image {
+            cache.close_warm().await.unwrap();
+            let image = files.sidecar(".image");
+            let mut bytes = fs::read(&image).unwrap();
+            *bytes.last_mut().unwrap() ^= 1;
+            fs::write(image, bytes).unwrap();
+        } else {
+            cache.close_fast().await.unwrap();
+        }
+        let cache = Cache::open(&files.data, next.clone()).await.unwrap();
+        assert_eq!(cache.startup_mode(), StartupMode::Cold);
+        assert_eq!(cache.config().storage(), next.storage());
+        assert!(cache.get(b"stale").await.unwrap().is_none());
+        cache.close_fast().await.unwrap();
+    }
+
+    let cache = Cache::open(&files.data, original).await.unwrap();
+    cache.put_l2(b"old", b"discard").unwrap();
+    cache.close_warm().await.unwrap();
+    let exact = CacheConfig::new(next.storage().clone(), next.runtime().clone()).unwrap();
+    let cache = Cache::open(&files.data, exact).await.unwrap();
+    assert_eq!(cache.startup_mode(), StartupMode::Cold);
+    assert_eq!(cache.config().storage(), next.storage());
+    assert!(cache.get(b"old").await.unwrap().is_none());
+    cache.close_fast().await.unwrap();
+}
+
+#[tokio::test]
+async fn planned_reopen_rejects_incompatible_inputs_without_losing_the_clean_image() {
+    let files = TestCache::new("planned-retry");
+    let plan = |disk, memory| {
+        CacheConfig::plan(
+            SizingOptions::new(disk, memory)
+                .avg_value_bytes(64 << 10)
+                .io_mode(IoMode::Buffered),
+        )
+        .unwrap()
+    };
+    let original = plan(256 << 20, 128 << 20);
+    let disk_peak = original.storage().peak_disk_bytes();
+    let oversized = CacheConfig::plan(
+        SizingOptions::new(256 << 20, 256 << 20)
+            .avg_value_bytes(original.storage().region_size_bytes() as usize)
+            .io_mode(IoMode::Buffered),
+    )
+    .unwrap();
+    let cache = Cache::open(&files.data, original.clone()).await.unwrap();
+    cache.put_l2(b"saved", b"retry").unwrap();
+    cache.close_warm().await.unwrap();
+    let state = fs::read(files.sidecar(".state")).unwrap();
+    let image = fs::read(files.sidecar(".image")).unwrap();
+    let data_len = fs::metadata(&files.data).unwrap().len();
+    for incompatible in [
+        plan(disk_peak - 1, 256 << 20),
+        plan(256 << 20, 32 << 20),
+        oversized,
+    ] {
+        let error = Cache::open(&files.data, incompatible).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(error.operation(), ErrorOperation::Open);
+        assert_eq!(fs::metadata(&files.data).unwrap().len(), data_len);
+        assert_eq!(fs::read(files.sidecar(".state")).unwrap(), state);
+        assert_eq!(fs::read(files.sidecar(".image")).unwrap(), image);
+    }
+    let cache = Cache::open(&files.data, plan(disk_peak, 128 << 20))
+        .await
+        .unwrap();
+    assert_eq!(cache.startup_mode(), StartupMode::Warm);
+    assert_eq!(cache.config().storage(), original.storage());
+    assert_eq!(
+        cache.get(b"saved").await.unwrap().unwrap().as_ref(),
+        b"retry"
+    );
+    cache.close_fast().await.unwrap();
+}
+
+#[tokio::test]
 async fn planned_small_cache_can_store_a_large_chunk_among_small_values() {
     const LARGE: usize = 8 * 1024 * 1024;
     let files = TestCache::new("planned-mixed-values");

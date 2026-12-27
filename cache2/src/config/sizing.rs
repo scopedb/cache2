@@ -29,6 +29,7 @@ use crate::config::runtime::ReadAdmission;
 use crate::config::runtime::RuntimeOptions;
 use crate::config::storage::DEFAULT_AVG_KEY_BYTES;
 use crate::config::storage::DEFAULT_AVG_VALUE_BYTES;
+use crate::config::storage::DEFAULT_REGION_SIZE;
 use crate::config::storage::MIN_INDEX_SLOTS;
 use crate::config::storage::estimate_region_entries;
 use crate::config::storage::format_v2_record_stride;
@@ -58,11 +59,11 @@ const PLANNED_READ_WAIT_TIMEOUT: Duration = Duration::from_millis(2);
 const PLANNED_READ_MAX_WAITERS: usize = 16;
 
 const REGION_SIZE_LADDER: [u64; 5] = [
-    32 * 1024 * 1024,
-    16 * 1024 * 1024,
-    8 * 1024 * 1024,
-    4 * 1024 * 1024,
-    2 * 1024 * 1024,
+    DEFAULT_REGION_SIZE,
+    DEFAULT_REGION_SIZE / 2,
+    DEFAULT_REGION_SIZE / 4,
+    DEFAULT_REGION_SIZE / 8,
+    DEFAULT_REGION_SIZE / 16,
 ];
 
 /// Explicit resource budgets and workload parameters for [`CacheConfig::plan`].
@@ -172,9 +173,11 @@ impl CacheConfig {
     /// - `config.minimum_memory_bytes() <= config.runtime().managed_memory_limit_bytes <=
     ///   sizing.memory_budget_bytes`
     ///
-    /// Sizing compares usable L2 layouts before adding append shards and
-    /// reclaim workers. Increasing memory can change the Region size and
-    /// therefore the space left over after allocating whole Regions.
+    /// New caches prefer 32 MiB Regions and step down for smaller budgets.
+    /// On a clean restart, [`Cache::open`](crate::Cache::open) keeps the saved
+    /// layout and fits runtime resources to the new budgets. If the saved
+    /// layout cannot fit, open fails without discarding the clean image.
+    /// Use [`Self::new`] to require an exact layout.
     ///
     /// # Errors
     ///
@@ -192,9 +195,7 @@ impl CacheConfig {
     /// use cache2::CacheConfig;
     /// use cache2::SizingOptions;
     ///
-    /// let sizing = SizingOptions::new(500 * 1024 * 1024 * 1024, 1024 * 1024 * 1024)
-    ///     .avg_value_bytes(64 * 1024)
-    ///     .concurrency(16);
+    /// let sizing = SizingOptions::new(500 * 1024 * 1024 * 1024, 1024 * 1024 * 1024);
     /// let config = CacheConfig::plan(sizing)?;
     /// let cache = Cache::open("cache.data", config).await?;
     /// # cache.close_fast().await?;
@@ -202,8 +203,84 @@ impl CacheConfig {
     /// # }
     /// ```
     pub fn plan(sizing: SizingOptions) -> Result<Self, Error> {
-        plan_inner(sizing).map_err(|error| from_io(ErrorOperation::BuildConfig, error))
+        let mut config =
+            plan_inner(sizing).map_err(|error| from_io(ErrorOperation::BuildConfig, error))?;
+        config.sizing = Some(sizing);
+        Ok(config)
     }
+
+    pub(crate) fn fit_existing(
+        &self,
+        storage: &StorageLayout,
+        available_shards: u32,
+    ) -> io::Result<Self> {
+        let Some(sizing) = self.sizing else {
+            return Ok(self.clone());
+        };
+        if self.storage() == storage && self.runtime.append_shards <= available_shards {
+            return Ok(self.clone());
+        }
+        let mut config = fit_runtime(sizing, storage, available_shards)?;
+        config.sizing = Some(sizing);
+        Ok(config)
+    }
+}
+
+fn fit_runtime(
+    sizing: SizingOptions,
+    storage: &StorageLayout,
+    available_shards: u32,
+) -> io::Result<CacheConfig> {
+    if storage.peak_disk_bytes() > sizing.disk_budget_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "existing cache requires {} peak disk bytes, configured {} bytes",
+                storage.peak_disk_bytes(),
+                sizing.disk_budget_bytes
+            ),
+        ));
+    }
+    let (record_bytes, data_stride) =
+        format_v2_record_stride(sizing.avg_key_bytes, sizing.avg_value_bytes)?;
+    let region_size = storage.region_size_bytes();
+    if record_bytes > region_size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "average encoded record requires {record_bytes} bytes, existing Region size is {region_size} bytes"
+            ),
+        ));
+    }
+    for tight in [false, true] {
+        if !tight && sizing.memory_budget_bytes <= TIGHT_MEMORY_THRESHOLD_BYTES {
+            continue;
+        }
+        let workers = WorkerTargets::new(sizing.concurrency, tight);
+        let runtime = workers.runtime(sizing, region_size);
+        let Ok(base) = CacheConfig::new(storage.clone(), runtime) else {
+            continue;
+        };
+        let headroom = workers.read_headroom(sizing, region_size, data_stride);
+        if sizing.memory_budget_bytes - base.minimum_memory_bytes() < headroom {
+            continue;
+        }
+        let config = fit_workers(base, workers, available_shards, headroom);
+        return Ok(attach_l1(
+            sizing,
+            config,
+            data_stride,
+            workers.posix.read_workers,
+            headroom,
+            tight,
+        ));
+    }
+
+    // The memory floor already reserves one full Region for a foreground read.
+    let mut workers = WorkerTargets::new(sizing.concurrency, true);
+    workers.posix.read_workers = 1;
+    CacheConfig::new(storage.clone(), workers.runtime(sizing, region_size))
+        .map_err(Error::into_io_error)
 }
 
 fn plan_inner(sizing: SizingOptions) -> io::Result<CacheConfig> {
@@ -289,6 +366,68 @@ fn disk_full(sizing: SizingOptions, storage: &StorageLayout) -> bool {
     sizing.disk_budget_bytes - storage.peak_disk_bytes() < storage.region_size_bytes()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct WorkerTargets {
+    posix: PosixIoOptions,
+    append_shards: u32,
+    read_admission: ReadAdmission,
+    tight: bool,
+}
+
+impl WorkerTargets {
+    fn new(concurrency: usize, tight: bool) -> Self {
+        let (read_workers, write_workers, append_shards, read_admission) = if tight {
+            (2, 1, 4, ReadAdmission::Immediate)
+        } else {
+            (
+                concurrency.clamp(4, 32),
+                (concurrency / 4).clamp(2, 8),
+                (concurrency / 4).clamp(1, 8) as u32,
+                ReadAdmission::Wait {
+                    timeout: PLANNED_READ_WAIT_TIMEOUT,
+                    max_waiters: Some(PLANNED_READ_MAX_WAITERS),
+                },
+            )
+        };
+        Self {
+            posix: PosixIoOptions {
+                read_workers,
+                write_workers,
+                reclaim_workers: 1,
+            },
+            append_shards,
+            read_admission,
+            tight,
+        }
+    }
+
+    fn runtime(self, sizing: SizingOptions, region_size: u64) -> RuntimeOptions {
+        RuntimeOptions {
+            io_engine: IoEngineOptions::Posix(self.posix),
+            io_mode: sizing.io_mode,
+            read_admission: self.read_admission,
+            cache_policy: CachePolicy::LowLatency,
+            append_shards: 1,
+            l1_capacity_bytes: 0,
+            l1_shards: 1,
+            managed_memory_limit_bytes: sizing.memory_budget_bytes,
+            write_flush_threshold_bytes: ((region_size as usize) / 2)
+                .clamp(BUFFER_ALIGNMENT, MAX_WRITE_FLUSH_THRESHOLD_BYTES),
+            ..RuntimeOptions::default()
+        }
+    }
+
+    fn read_headroom(self, sizing: SizingOptions, region_size: u64, data_stride: u64) -> usize {
+        required_dynamic_read_headroom(
+            sizing.memory_budget_bytes,
+            region_size,
+            data_stride,
+            self.posix.read_workers,
+            self.read_admission,
+        )
+    }
+}
+
 fn search_candidates(
     sizing: SizingOptions,
     record_bytes: u64,
@@ -297,24 +436,7 @@ fn search_candidates(
     tight_topology: bool,
     storage_memory: usize,
 ) -> Option<CacheConfig> {
-    let (read_workers, write_workers, target_shards, read_admission) = if tight_topology {
-        (2_usize, 1_usize, 4_u32, ReadAdmission::Immediate)
-    } else {
-        (
-            sizing.concurrency.clamp(4, 32),
-            (sizing.concurrency / 4).clamp(2, 8),
-            (sizing.concurrency / 4).clamp(1, 8) as u32,
-            ReadAdmission::Wait {
-                timeout: PLANNED_READ_WAIT_TIMEOUT,
-                max_waiters: Some(PLANNED_READ_MAX_WAITERS),
-            },
-        )
-    };
-    let posix = PosixIoOptions {
-        read_workers,
-        write_workers,
-        reclaim_workers: 1,
-    };
+    let workers = WorkerTargets::new(sizing.concurrency, tight_topology);
     let build = |region_size| {
         let entries_per_region = estimate_region_entries(region_size, record_bytes, data_stride);
         try_build_candidate(
@@ -322,10 +444,7 @@ fn search_candidates(
             region_size,
             entries_per_region,
             data_stride,
-            target_shards,
-            posix,
-            read_admission,
-            tight_topology,
+            workers,
             storage_memory,
         )
     };
@@ -389,19 +508,12 @@ const fn shard_candidates(target: u32) -> [u32; 4] {
     [s1, s2, s3, s4]
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal pure sizing helper keeps candidate parameters explicit"
-)]
 fn try_build_candidate(
     sizing: SizingOptions,
     region_size: u64,
     entries_per_region: u64,
     data_stride: u64,
-    target_shards: u32,
-    posix: PosixIoOptions,
-    read_admission: ReadAdmission,
-    tight_topology: bool,
+    workers: WorkerTargets,
     storage_memory: usize,
 ) -> Option<CacheConfig> {
     // One append shard and one reclaimer give the capacity ceiling at
@@ -415,28 +527,8 @@ fn try_build_candidate(
         return None;
     }
 
-    let write_flush_threshold_bytes =
-        ((region_size as usize) / 2).clamp(BUFFER_ALIGNMENT, MAX_WRITE_FLUSH_THRESHOLD_BYTES);
-    let base_runtime = RuntimeOptions {
-        io_engine: IoEngineOptions::Posix(posix),
-        io_mode: sizing.io_mode,
-        read_admission,
-        cache_policy: CachePolicy::LowLatency,
-        append_shards: 1,
-        l1_capacity_bytes: 0,
-        l1_shards: 1,
-        managed_memory_limit_bytes: sizing.memory_budget_bytes,
-        write_flush_threshold_bytes,
-        ..RuntimeOptions::default()
-    };
-
-    let required_read_headroom = required_dynamic_read_headroom(
-        sizing.memory_budget_bytes,
-        region_size,
-        data_stride,
-        posix.read_workers,
-        read_admission,
-    );
+    let base_runtime = workers.runtime(sizing, region_size);
+    let required_read_headroom = workers.read_headroom(sizing, region_size, data_stride);
     // Grow the optional tight-budget cushion from genuinely spare memory.
     // Applying it all at once as soon as a layout fits creates a capacity cliff.
     let cushion = if storage_memory <= TIGHT_MEMORY_THRESHOLD_BYTES && entries_per_region > 1 {
@@ -461,42 +553,44 @@ fn try_build_candidate(
         required_spare,
     )?;
 
-    let config = fit_workers(base, posix, target_shards, tight_topology, required_spare);
+    let config = fit_workers(base, workers, u32::MAX, required_spare);
     Some(attach_l1(
         sizing,
         config,
         data_stride,
-        posix.read_workers,
+        workers.posix.read_workers,
         required_read_headroom,
-        tight_topology,
+        workers.tight,
     ))
 }
 
 /// Tries the preferred worker counts without shrinking the chosen layout.
 fn fit_workers(
     base: CacheConfig,
-    posix: PosixIoOptions,
-    target_shards: u32,
-    tight_topology: bool,
+    workers: WorkerTargets,
+    available_shards: u32,
     required_spare: usize,
 ) -> CacheConfig {
     let storage = base.storage();
-    let max_reclaim =
-        if !tight_topology && storage.capacity_bytes() >= MULTI_RECLAIM_CAPACITY_THRESHOLD_BYTES {
-            2
-        } else {
-            1
-        };
+    let max_reclaim = if !workers.tight
+        && available_shards >= 2
+        && storage.capacity_bytes() >= MULTI_RECLAIM_CAPACITY_THRESHOLD_BYTES
+    {
+        2
+    } else {
+        1
+    };
     for reclaim_workers in (1..=max_reclaim).rev() {
         let min_shards = reclaim_workers as u32;
-        for append_shards in shard_candidates(target_shards.max(min_shards)) {
+        let target_shards = workers.append_shards.max(min_shards).min(available_shards);
+        for append_shards in shard_candidates(target_shards) {
             if append_shards <= 1 {
                 break;
             }
             let runtime = RuntimeOptions {
                 io_engine: IoEngineOptions::Posix(PosixIoOptions {
                     reclaim_workers,
-                    ..posix
+                    ..workers.posix
                 }),
                 append_shards,
                 ..base.runtime().clone()
@@ -796,6 +890,44 @@ mod tests {
                 "ReadAdmission::Wait must retain dynamic read headroom, got {spare} bytes"
             );
         }
+    }
+
+    #[test]
+    fn saved_layout_fits_at_the_one_reader_memory_floor() {
+        let sizing = SizingOptions::new(GIB, 512 * MIB).io_mode(IoMode::Buffered);
+        let original = CacheConfig::plan(sizing).unwrap();
+        let storage = original.storage();
+        assert_eq!(storage.region_size_bytes(), DEFAULT_REGION_SIZE);
+        let minimum = RuntimeOptions {
+            io_engine: IoEngineOptions::Posix(PosixIoOptions {
+                read_workers: 1,
+                write_workers: 1,
+                reclaim_workers: 1,
+            }),
+            append_shards: 1,
+            l1_capacity_bytes: 0,
+            l1_shards: 1,
+            ..RuntimeOptions::default()
+        };
+        let floor = CacheConfig::new(storage.clone(), minimum)
+            .unwrap()
+            .minimum_memory_bytes();
+        let reopen = |memory_budget_bytes| {
+            let config = CacheConfig::plan(SizingOptions {
+                memory_budget_bytes,
+                ..sizing
+            })
+            .unwrap();
+            config.fit_existing(storage, 1)
+        };
+        let fitted = reopen(floor).unwrap();
+        assert_eq!(fitted.storage(), storage);
+        assert_eq!(fitted.minimum_memory_bytes(), floor);
+        assert_eq!(fitted.runtime().l1_capacity_bytes, 0);
+        assert_eq!(
+            reopen(floor - 1).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 
     #[test]

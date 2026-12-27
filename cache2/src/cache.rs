@@ -170,9 +170,9 @@ impl Cache {
     /// # Errors
     ///
     /// Returns [`ErrorOperation::Open`] for file locking, recovery, allocation,
-    /// device support, runtime binding, or worker startup failures. Configuration
-    /// has already been checked by [`CacheConfig::new`]. Unrecognized nonzero
-    /// files return [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput).
+    /// device support, runtime binding, or worker startup failures. Unrecognized
+    /// nonzero files and planned budgets that cannot hold a saved clean layout
+    /// return [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput).
     /// A competing file owner returns [`ErrorKind::Busy`](crate::ErrorKind::Busy).
     pub async fn open(path: impl AsRef<Path>, config: CacheConfig) -> Result<Self, Error> {
         let handle = Handle::try_current().map_err(|error| {
@@ -222,14 +222,16 @@ impl Cache {
     ) -> io::Result<Cache> {
         let index_slots = config.storage().index_slots();
         let capacity_bytes = config.storage().capacity_bytes();
-        let index_bytes = u64::try_from(index_slots)
-            .ok()
-            .and_then(recovery_image_index_len)
-            .unwrap_or(0);
         let result = Self::open_blocking_inner(path.clone(), config, tokio_handle);
         match &result {
             Ok(cache) => {
                 let startup = cache.startup_mode();
+                let storage = cache.config().storage();
+                let index_slots = storage.index_slots();
+                let index_bytes = u64::try_from(index_slots)
+                    .ok()
+                    .and_then(recovery_image_index_len)
+                    .unwrap_or(0);
                 log::info!(
                     target: "cache2::lifecycle",
                     event = "cache_opened",
@@ -238,7 +240,7 @@ impl Cache {
                     index_backing = index_backing_name(startup),
                     index_validation = index_validation_name(startup),
                     index_copy_on_write = matches!(startup, StartupMode::Warm) && INDEX_COPY_ON_WRITE,
-                    capacity_bytes,
+                    capacity_bytes = storage.capacity_bytes(),
                     index_slots,
                     index_mapping_bytes = index_mapping_bytes(startup, index_bytes),
                     elapsed_us = elapsed_micros(started.elapsed());
@@ -277,15 +279,15 @@ impl Cache {
             sidecar_path(&path, ".state"),
             sidecar_path(&path, ".image"),
         );
-        let stats = config.runtime().stats;
+        let session = CacheSession::open(paths, format_data, config)?;
+        let startup = session.startup();
+        let runtime = session.runtime()?.clone();
+        let stats = runtime.config().runtime().stats;
         let read_recording = stats.request_counters
             || stats.l1_latency != LatencyMode::Off
             || stats.l2_latency != LatencyMode::Off;
         let mutation_recording =
             stats.request_counters || stats.mutation_latency != LatencyMode::Off;
-        let session = CacheSession::open(paths, format_data, config)?;
-        let startup = session.startup();
-        let runtime = session.runtime()?.clone();
         Ok(Cache {
             closed: AtomicBool::new(false),
             read_recording,
@@ -296,6 +298,14 @@ impl Cache {
             path,
             tokio_handle,
         })
+    }
+
+    /// Returns the layout and runtime settings selected for this open.
+    ///
+    /// When [`CacheConfig::plan`] reuses a clean image, these can differ from
+    /// the configuration computed for a new cache.
+    pub fn config(&self) -> &CacheConfig {
+        self.runtime.config()
     }
 
     /// Reports whether this open started empty or accepted a clean recovery image.

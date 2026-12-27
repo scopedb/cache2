@@ -22,6 +22,8 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use crate::checksum::crc32c;
+use crate::config::CacheConfig;
+use crate::config::StorageLayout;
 use crate::config::runtime::IoMode;
 use crate::io::file::DIRECT_IO_ALIGNMENT;
 use crate::io::file::DataFileHandles;
@@ -37,6 +39,7 @@ use crate::io::fs::FileSystem;
 use crate::io::fs::OsFileSystem;
 use crate::io::fs::parent_directory;
 use crate::managed_memory::ManagedMemory;
+use crate::managed_memory::ManagedMemoryLimits;
 use crate::region::FrozenRegionStore;
 use crate::region::RegionHealthLatch;
 use crate::region::RegionStore;
@@ -125,6 +128,7 @@ impl RegionPaths {
 }
 
 struct RecoveryImage {
+    config: CacheConfig,
     file: File,
     header: RecoveryImageHeader,
     metadata: RegionMetadata,
@@ -134,6 +138,45 @@ enum InspectOutcome {
     FreshCold,
     ExistingCold,
     Warm(Box<RecoveryImage>),
+}
+
+/// The runtime must use the same layout and reservations as the restored Regions.
+pub struct OpenedRegions {
+    pub config: CacheConfig,
+    pub regions: RegionStore,
+    pub managed_memory: ManagedMemory,
+    pub staging: AppendStaging,
+    pub startup: StartupMode,
+}
+
+impl OpenedRegions {
+    fn new(
+        config: CacheConfig,
+        mut regions: RegionStore,
+        startup: StartupMode,
+    ) -> io::Result<Self> {
+        let managed_memory = ManagedMemory::try_new(ManagedMemoryLimits {
+            memory_limit_bytes: config.runtime().managed_memory_limit_bytes,
+            reserved_memory_bytes: config.reserved_memory_bytes(),
+        })?;
+        let region_size = config.storage().region_size_bytes();
+        let region_bytes = usize::try_from(region_size)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Region size is too large"))?;
+        let staging = AppendStaging::try_new(
+            config.runtime().append_shards as usize,
+            region_bytes,
+            region_size,
+            &managed_memory,
+        )?;
+        regions.set_cache_policy(config.runtime().cache_policy);
+        Ok(Self {
+            config,
+            regions,
+            managed_memory,
+            staging,
+            startup,
+        })
+    }
 }
 
 struct LockedFiles<F> {
@@ -155,9 +198,8 @@ where
     F: FileSystem,
 {
     paths: RegionPaths,
-    /// Used when the data file is missing or empty. Existing
-    /// files retain their on-disk identities but must match this geometry and
-    /// storage-layout fingerprint.
+    /// Creation layout for new files and cold starts. Planned opens can
+    /// recover a different layout from a validated clean image.
     format_data: DataSuperblock,
     file_system: F,
     files: Option<LockedFiles<F::File>>,
@@ -357,39 +399,20 @@ impl<F: FileSystem> RegionPersistence<F> {
         Ok(Some(file))
     }
 
-    pub fn open_regions(
-        &mut self,
-        index_slots: usize,
-        append_shards: u32,
-        managed_memory: &ManagedMemory,
-    ) -> io::Result<(RegionStore, AppendStaging, StartupMode)> {
-        let outcome = self.inspect_recovery(index_slots)?;
-        let data = self.data_superblock()?;
-        let region_bytes = usize::try_from(data.geometry.region_size)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Region size is too large"))?;
-        let new_staging = || {
-            AppendStaging::try_new(
-                append_shards as usize,
-                region_bytes,
-                data.geometry.region_size,
-                managed_memory,
-            )
-        };
-        let reset_files = match outcome {
+    pub fn open_regions(&mut self, config: CacheConfig) -> io::Result<OpenedRegions> {
+        let reset_files = match self.inspect_recovery(&config)? {
             InspectOutcome::FreshCold => false,
             InspectOutcome::ExistingCold => true,
             InspectOutcome::Warm(image) => {
-                if let Some(mut regions) =
-                    self.recover_regions(*image, index_slots, append_shards)?
-                {
-                    let mut staging = new_staging()?;
+                if let Some((regions, recovered)) = self.recover_regions(*image)? {
+                    let mut opened = OpenedRegions::new(recovered, regions, StartupMode::Warm)?;
                     if restore_active_memtables(
                         &self.files()?.data,
-                        data,
-                        &mut regions,
-                        &mut staging,
+                        self.data_superblock()?,
+                        &mut opened.regions,
+                        &mut opened.staging,
                     )? {
-                        return Ok((regions, staging, StartupMode::Warm));
+                        return Ok(opened);
                     }
                     self.log_cold_recovery("active_region_footer_invalid");
                     // Drop every partially restored shard and its reservation before
@@ -398,16 +421,23 @@ impl<F: FileSystem> RegionPersistence<F> {
                 true
             }
         };
-        let regions = self.cold_regions(index_slots, append_shards, reset_files)?;
-        Ok((regions, new_staging()?, StartupMode::Cold))
+        if config.is_planned() {
+            self.data = Some(self.format_data);
+        }
+        let regions = self.cold_regions(
+            config.storage().index_slots(),
+            config.runtime().append_shards,
+            reset_files,
+        )?;
+        OpenedRegions::new(config, regions, StartupMode::Cold)
     }
 
     /// Return an eligible clean image or select a cold start without scanning
     /// the full index or Region data extents.
-    fn inspect_recovery(&mut self, index_slots: usize) -> io::Result<InspectOutcome> {
+    fn inspect_recovery(&mut self, config: &CacheConfig) -> io::Result<InspectOutcome> {
         self.prepared_clean = None;
         let files = self.files()?;
-        let data_outcome = inspect_or_format_data(files, self.format_data)?;
+        let data_outcome = inspect_or_format_data(files, self.format_data, config.is_planned())?;
         let initial_state = files.initial_state;
         let (data, formatted_cold_reason) = match data_outcome {
             DataInspectOutcome::ExistingValid(data) => (data, None),
@@ -476,7 +506,18 @@ impl<F: FileSystem> RegionPersistence<F> {
                 return self.cold_recovery("image_header_invalid", true);
             }
         };
-        let expected_slots = u64::try_from(index_slots).map_err(|_| {
+        let storage = if config.is_planned() {
+            match saved_layout(data, header.index_slots) {
+                Ok(layout) => layout,
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                    return self.cold_recovery("image_identity_or_layout_mismatch", true);
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            config.storage().clone()
+        };
+        let expected_slots = u64::try_from(storage.index_slots()).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "index capacity does not fit u64",
@@ -498,6 +539,9 @@ impl<F: FileSystem> RegionPersistence<F> {
             return self.cold_recovery("metadata_too_large", true);
         }
 
+        // The saved Region count can be much larger than the creation
+        // candidate. Account for its recovery scratch before allocating it.
+        let mut recovered = config.fit_existing(&storage, u32::MAX)?;
         let metadata_len = usize::try_from(header.region_table_len).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::OutOfMemory,
@@ -541,8 +585,15 @@ impl<F: FileSystem> RegionPersistence<F> {
         if !metadata.matches_image(data, header) {
             return self.cold_recovery("metadata_identity_mismatch", true);
         }
+        // Adding a writer should not take the last Free Region from rotation.
+        let available_shards =
+            metadata.root.shard_count + metadata.root.free_region_count.saturating_sub(1);
+        if config.is_planned() && recovered.runtime().append_shards > available_shards {
+            recovered = config.fit_existing(&storage, available_shards)?;
+        }
         let file = image.try_clone_mapping_file()?;
         Ok(InspectOutcome::Warm(Box::new(RecoveryImage {
+            config: recovered,
             file,
             header,
             metadata,
@@ -594,9 +645,9 @@ impl<F: FileSystem> RegionPersistence<F> {
     fn recover_regions(
         &mut self,
         mut image: RecoveryImage,
-        index_slots: usize,
-        append_shards: u32,
-    ) -> io::Result<Option<RegionStore>> {
+    ) -> io::Result<Option<(RegionStore, CacheConfig)>> {
+        let index_slots = image.config.storage().index_slots();
+        let append_shards = image.config.runtime().append_shards;
         let previous_append_shards = image.metadata.root.shard_count;
         if previous_append_shards != append_shards {
             let added_shards = append_shards.saturating_sub(previous_append_shards);
@@ -639,7 +690,7 @@ impl<F: FileSystem> RegionPersistence<F> {
             }
         };
         let regions = RegionStore::from_recovery(index, image.metadata)?;
-        Ok(Some(regions))
+        Ok(Some((regions, image.config)))
     }
 
     /// Replace both state slots with durable `RUNNING` generations so a torn
@@ -985,9 +1036,34 @@ fn is_blank(file: &impl StorageFile, prefix: &[u8], file_len: u64) -> io::Result
     Ok(true)
 }
 
+// A matching image binding alone does not establish the layout. Recompute
+// the fingerprint from the validated geometry and the saved slot count.
+fn saved_layout(data: DataSuperblock, index_slots: u64) -> io::Result<StorageLayout> {
+    let geometry = data.geometry;
+    let index_slots = usize::try_from(index_slots).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "saved index capacity is too large",
+        )
+    })?;
+    let layout = StorageLayout::new(
+        geometry.region_size * u64::from(geometry.region_count),
+        geometry.region_size,
+        index_slots,
+    )?;
+    if layout.geometry() != geometry || layout.fingerprint() != data.storage_fingerprint {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "saved storage fingerprint mismatch",
+        ));
+    }
+    Ok(layout)
+}
+
 fn inspect_or_format_data<D: StorageFile>(
     files: &LockedFiles<D>,
     format_data: DataSuperblock,
+    planned: bool,
 ) -> io::Result<DataInspectOutcome> {
     let file = &files.data;
     let state = &files.state;
@@ -997,9 +1073,10 @@ fn inspect_or_format_data<D: StorageFile>(
             Ok(DataInspectOutcome::FormattedFresh(format_data))
         }
         DataSuperblockProbe::Valid(data) => {
-            if data.geometry != format_data.geometry
+            if (!planned
+                && (data.geometry != format_data.geometry
+                    || data.storage_fingerprint != format_data.storage_fingerprint))
                 || data.hash_seed != format_data.hash_seed
-                || data.storage_fingerprint != format_data.storage_fingerprint
                 || file.len()? != data.geometry.data_file_len
             {
                 format_empty_data(file, state, format_data)?;
