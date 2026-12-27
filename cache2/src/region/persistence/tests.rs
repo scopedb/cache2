@@ -1823,35 +1823,14 @@ fn clean_image_rebinds_a_different_append_shard_topology() {
     stable.close_fast().unwrap();
 }
 
-fn publish_image_with_one_free_region(
-    directory: &TestDirectory,
-    index_slots: usize,
-    data: DataSuperblock,
-) {
-    let mut metadata = empty_region_metadata(data, index_slots, 1).unwrap();
-    for (ordinal, region) in metadata.regions[1..4].iter_mut().enumerate() {
-        region.state = RegionState::Sealed;
-        region.queue_ordinal = u32::try_from(ordinal).unwrap();
-        region.created_seqno = u64::try_from(ordinal + 2).unwrap();
-    }
-    metadata.regions[4].queue_ordinal = 0;
-    metadata.root.max_seqno = 4;
-    metadata.root.free_region_count = 1;
-    metadata.root.sealed_region_count = 3;
-    metadata.validate().unwrap();
-    publish_custom_clean_image(directory, index_slots, data, metadata);
-}
-
 #[test]
-fn planned_shard_growth_preserves_a_clean_layout_and_the_last_free_region() {
-    let directory = TestDirectory::new("planned-shards");
+fn planned_shard_growth_preserves_the_reclaim_reserve() {
     let mut data = test_data_superblock();
     let storage = cache_config(data.geometry, 8, RuntimeOptions::default())
         .storage()
         .clone();
     data.hash_seed = KEY_HASH_SEED;
     data.storage_fingerprint = storage.fingerprint();
-    publish_image_with_one_free_region(&directory, storage.index_slots(), data);
 
     let sizing = SizingOptions::new(64 << 20, 128 << 20)
         .avg_value_bytes(1024)
@@ -1863,12 +1842,29 @@ fn planned_shard_growth_preserves_a_clean_layout_and_the_last_free_region() {
         storage_fingerprint: config.storage().fingerprint(),
         ..data
     };
-    let mut reopened = CacheSession::open(directory.paths.clone(), format, config).unwrap();
-    assert_eq!(reopened.startup(), StartupMode::Warm);
-    let actual = reopened.runtime().unwrap().config();
-    assert_eq!(actual.storage(), &storage);
-    assert_eq!(actual.runtime().append_shards, 1);
-    reopened.close_fast().unwrap();
+    // With five Regions and a sealed victim, growing from two writers to
+    // three would consume a Free Region and start reclaim on an idle cache.
+    for (initial, saved, expected) in [(4, 1, 1), (3, 2, 2), (2, 1, 2)] {
+        let directory = TestDirectory::new("planned-shards");
+        let mut metadata = empty_region_metadata(data, storage.index_slots(), initial).unwrap();
+        metadata.rebind_append_shards(saved).unwrap();
+        publish_custom_clean_image(&directory, storage.index_slots(), data, metadata);
+        let mut reopened =
+            CacheSession::open(directory.paths.clone(), format, config.clone()).unwrap();
+        assert_eq!(reopened.startup(), StartupMode::Warm);
+        let actual = reopened.runtime().unwrap().config();
+        assert_eq!(actual.storage(), &storage);
+        assert_eq!(actual.runtime().append_shards, expected);
+        assert_eq!(
+            reopened
+                .detailed_snapshot()
+                .unwrap()
+                .region
+                .sealed_region_count,
+            initial - saved
+        );
+        reopened.close_fast().unwrap();
+    }
 }
 
 #[test]
@@ -1905,7 +1901,18 @@ fn append_shard_growth_without_free_regions_cold_starts_safely() {
     let directory = TestDirectory::new("region");
     let index_slots = 8;
     let data = test_data_superblock();
-    publish_image_with_one_free_region(&directory, index_slots, data);
+    let mut metadata = empty_region_metadata(data, index_slots, 1).unwrap();
+    for (ordinal, region) in metadata.regions[1..4].iter_mut().enumerate() {
+        region.state = RegionState::Sealed;
+        region.queue_ordinal = u32::try_from(ordinal).unwrap();
+        region.created_seqno = u64::try_from(ordinal + 2).unwrap();
+    }
+    metadata.regions[4].queue_ordinal = 0;
+    metadata.root.max_seqno = 4;
+    metadata.root.free_region_count = 1;
+    metadata.root.sealed_region_count = 3;
+    metadata.validate().unwrap();
+    publish_custom_clean_image(&directory, index_slots, data, metadata);
 
     let mut reopened = CacheSession::for_test(directory.paths.clone(), data, index_slots).unwrap();
     assert_eq!(reopened.startup(), StartupMode::Cold);

@@ -57,6 +57,7 @@ use crate::region::index::storage::WARM_INDEX_BACKING_NAME;
 use crate::region::index::storage::WARM_INDEX_RECOVERY_FAILURE_REASON;
 use crate::region::index::storage::canonical_index_partition_ranges;
 use crate::region::index_storage_io_error;
+use crate::region::manager::warm_append_shards;
 use crate::region::metadata_partition_stats;
 use crate::region::metadata_partition_stats_match;
 use crate::region::record::MIN_ENCODED_RECORD_SIZE;
@@ -585,11 +586,12 @@ impl<F: FileSystem> RegionPersistence<F> {
         if !metadata.matches_image(data, header) {
             return self.cold_recovery("metadata_identity_mismatch", true);
         }
-        // Adding a writer should not take the last Free Region from rotation.
-        let available_shards =
-            metadata.root.shard_count + metadata.root.free_region_count.saturating_sub(1);
-        if config.is_planned() && recovered.runtime().append_shards > available_shards {
-            recovered = config.fit_existing(&storage, available_shards)?;
+        if config.is_planned() {
+            let requested = recovered.runtime().append_shards;
+            let available = warm_append_shards(&metadata.root, requested);
+            if available < requested {
+                recovered = config.fit_existing(&storage, available)?;
+            }
         }
         let file = image.try_clone_mapping_file()?;
         Ok(InspectOutcome::Warm(Box::new(RecoveryImage {

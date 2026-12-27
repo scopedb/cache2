@@ -1304,20 +1304,25 @@ async fn planned_max_value_sizes_regions_without_sacrificing_small_value_index_d
     let error = Cache::open(&files.data, mixed.clone()).await.unwrap_err();
     assert_eq!(error.operation(), ErrorOperation::Open);
     assert_eq!(error.kind(), ErrorKind::InvalidInput);
-    let cache = Cache::open(&files.data, small.clone()).await.unwrap();
+    let cache = Cache::open(&files.data, small).await.unwrap();
     assert_eq!(
         cache.get(b"saved").await.unwrap().unwrap().as_ref(),
         b"small"
     );
     cache.close_fast().await.unwrap();
 
-    let key = [0x55; 4096];
+    let key = [42; 4096];
     let value = vec![0x19; LARGE];
     let cache = Cache::open(&files.data, mixed).await.unwrap();
-    cache.put_l2(key.as_slice(), &value).unwrap();
+    cache.put_l2(b"tiny", b"warm").unwrap();
+    eventually_admitted(|| cache.put_l2(key.as_slice(), &value));
     cache.close_warm().await.unwrap();
-    let cache = Cache::open(&files.data, small).await.unwrap();
+    let larger = SizingOptions::new(96 << 20, 128 << 20).io_mode(IoMode::Buffered);
+    let cache = Cache::open(&files.data, CacheConfig::plan(larger).unwrap())
+        .await
+        .unwrap();
     assert_eq!(cache.startup_mode(), StartupMode::Warm);
+    assert_eq!(cache.get(b"tiny").await.unwrap().unwrap().as_ref(), b"warm");
     assert_eq!(
         cache.get(key.as_slice()).await.unwrap().unwrap().as_ref(),
         value

@@ -27,7 +27,7 @@ let cache = Cache::open("cache.data", config).await?;
 
 The plan describes a new cache. On a clean restart, `Cache::open` reuses the saved Region size, Region count, and index slots. Changing the memory budget, concurrency, or average sizes adjusts runtime settings. Increasing the disk budget leaves the existing layout in place. Use `cache.config()` to inspect the effective layout, memory floor, and worker counts.
 
-If resources are tight, open can reduce L1, use fewer append shards, or switch to smaller I/O pools. Shard growth leaves the last Free Region available for rotation. If the saved layout still exceeds either budget or cannot hold the requested record sizes, open returns `ErrorKind::InvalidInput` before publishing `RUNNING`. Retry with suitable inputs to recover the same clean image.
+If resources are tight, open can reduce L1, use fewer append shards, or switch to smaller I/O pools. Automatic shard growth preserves space for rotation and avoids triggering reclaim of sealed data at startup. If the saved layout still exceeds either budget or cannot hold the requested record sizes, open returns `ErrorKind::InvalidInput` before publishing `RUNNING`. Retry with suitable inputs to recover the same clean image.
 
 To deliberately replace a layout, pass `CacheConfig::new(config.storage().clone(), config.runtime().clone())?` with the desired configuration. An incompatible layout starts empty and discards the old contents. Use a separate path to keep both caches.
 
