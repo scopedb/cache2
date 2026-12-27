@@ -16,6 +16,8 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 
 Build a storage layout, combine it with runtime options, and open a cache file. This example reserves 1 GiB of Region capacity plus metadata and recovery space. The parent directory must exist, and the filesystem must support physical file preallocation.
 
+Run this example in a dedicated directory. In addition to `cache.data`, reserve `cache.data.state`, `cache.data.image`, and `cache.data.image.next` for the cache.
+
 ```rust
 use cache2::Cache;
 use cache2::CacheConfig;

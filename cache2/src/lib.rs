@@ -35,6 +35,10 @@
 //! recovery space. The parent directory must exist, and the filesystem must
 //! support physical file preallocation.
 //!
+//! Run this example in a dedicated directory. In addition to `cache.data`,
+//! reserve `cache.data.state`, `cache.data.image`, and `cache.data.image.next`
+//! for the cache.
+//!
 //! ```no_run
 //! use cache2::Cache;
 //! use cache2::CacheConfig;

@@ -49,7 +49,8 @@ theorem lowWatermark_pos (cfg : PoolConfig) :
 /-- Five-set Region lifecycle partition:
     `Free ⊔ Active ⊔ FlushingOut ⊔ Sealed ⊔ Reclaiming`.
     Crucially, `sealAndRotate` moves an outgoing Region to `flushingOut`, and it
-    enters `sealed` ONLY when `completeWriteSpan` finishes device I/O. -/
+    enters `sealed` only after device I/O, index publication, and detachment
+    of the outgoing MemTable have completed. -/
 structure PoolState where
   free : List Nat
   active : List Nat

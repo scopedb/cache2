@@ -110,6 +110,8 @@ def checkInvariants (lineNo : Nat) (ctx : TraceContext) : Except String Unit := 
     match sh.flushing with
     | none => pure ()
     | some fb =>
+        if !ctx.pool.flushingOut.contains (s, fb.regionId) then
+          throw s!"line {lineNo}: shard {s} lost its outgoing Region {fb.regionId} before clearing the flushing buffer"
         if sh.active.publishedCut ≠ 0 || sh.active.flushedCut ≠ 0 then
           throw s!"line {lineNo}: shard {s} advanced active cuts while outgoing flushing is active"
         if !(fb.flushedCut ≤ fb.publishedCut && fb.publishedCut ≤ fb.entries.length) then

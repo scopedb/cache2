@@ -14,11 +14,15 @@
 
 //! Unix file-system primitives for cache files.
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::ffi::CString;
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io;
 use std::os::fd::AsRawFd;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::OpenOptionsExt;
@@ -260,7 +264,44 @@ pub unsafe fn read_data_file_at_uninit(
     }
 }
 
-pub fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
+pub fn install_file(source: &Path, destination: &Path, replace: bool) -> io::Result<()> {
+    if replace {
+        return fs::rename(source, destination);
+    }
+    install_new_file(source, destination)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn install_new_file(source: &Path, destination: &Path) -> io::Result<()> {
+    let from = CString::new(source.as_os_str().as_bytes())?;
+    let to = CString::new(destination.as_os_str().as_bytes())?;
+    // SAFETY: both paths are live NUL-terminated strings. The syscall form
+    // works with Linux C libraries that do not expose a renameat2 wrapper.
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    // SAFETY: both paths are live NUL-terminated strings for this call.
+    let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn install_new_file(source: &Path, destination: &Path) -> io::Result<()> {
+    // Reserve the name exclusively on platforms without an exclusive rename.
+    let reservation = open_regular(OpenOptions::new().write(true).create_new(true), destination)?;
+    lock_file_exclusive(&reservation)?;
     fs::rename(source, destination)
 }
 

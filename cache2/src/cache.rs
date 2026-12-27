@@ -163,11 +163,17 @@ impl Cache {
     /// recovery run on its blocking pool. Relative paths are resolved at first
     /// poll and stay bound to that directory until close.
     ///
+    /// Reserve the data path and the paths formed by appending `.state`,
+    /// `.image`, and `.image.next` for this cache. Keep the files in a
+    /// dedicated directory and leave them untouched while the cache is open.
+    ///
     /// # Errors
     ///
     /// Returns [`ErrorOperation::Open`] for file locking, recovery, allocation,
     /// device support, runtime binding, or worker startup failures. Configuration
-    /// has already been checked by [`CacheConfig::new`].
+    /// has already been checked by [`CacheConfig::new`]. Unrecognized nonzero
+    /// files return [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput).
+    /// A competing file owner returns [`ErrorKind::Busy`](crate::ErrorKind::Busy).
     pub async fn open(path: impl AsRef<Path>, config: CacheConfig) -> Result<Self, Error> {
         let handle = Handle::try_current().map_err(|error| {
             from_io(
@@ -520,9 +526,11 @@ impl Cache {
     ///
     /// Returns [`ErrorKind::Unavailable`](crate::ErrorKind::Unavailable) if close already started,
     /// or a structured runtime, worker, filesystem, or device failure with
-    /// [`ErrorOperation::CloseWarm`]. If final publication fails, the cache
-    /// attempts to discard the image. A cleanup or unlock failure can leave a
-    /// usable image. Check [`Self::startup_mode`] on the next open.
+    /// [`ErrorOperation::CloseWarm`]. If another file occupies a reserved
+    /// image path, publication fails with [`ErrorKind::Busy`](crate::ErrorKind::Busy).
+    /// If the final state write or sync fails, the cache attempts to discard
+    /// the image. A cleanup or unlock failure can leave a usable image.
+    /// Check [`Self::startup_mode`] on the next open.
     pub fn close_warm(&self) -> impl Future<Output = Result<(), Error>> + Send + 'static {
         self.close(true)
     }

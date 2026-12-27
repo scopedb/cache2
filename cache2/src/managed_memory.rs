@@ -259,6 +259,13 @@ impl SharedAlignedBuffer {
         self.lease.capacity
     }
 
+    /// Borrows the initialized backing allocation before sharing it with readers.
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.lease
+            .prepared_mut(self.lease.capacity)
+            .expect("fixed buffers are fully initialized")
+    }
+
     pub const fn as_ptr(&self) -> *const u8 {
         self.lease.ptr.as_ptr()
     }

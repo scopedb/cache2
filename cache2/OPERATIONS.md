@@ -4,6 +4,8 @@ This guide covers deployment, shutdown, recovery, and monitoring after the [firs
 
 ## Deployment budgets
 
+Give each cache a dedicated directory. A data path of `a` reserves `a.state`, `a.image`, and `a.image.next` in the same directory. Keep all four paths separate from other caches and application files, including hard links. Do not edit, move, or delete any of them while the cache is open. Empty files and all-zero preallocations can be reused by the cache.
+
 C² accepts one data-file path and creates associated state and recovery files. Reserve space using `StorageLayout::peak_disk_bytes()`, which includes more than the requested Region capacity. One open instance exclusively owns those files. For multiple homogeneous SSDs, expose RAID0 or an equivalent striped block device below the filesystem; losing any member discards the complete cache.
 
 The managed-memory limit covers cache-managed allocations, including the index, L1, append and reclaim buffers, metadata, cache-owned threads, recovery scratch, and transient reads. It is not an RSS limit: allocator metadata, Tokio, application overhead, mapped-file residency, and the kernel page cache are outside it. Leave dynamic headroom above `CacheConfig::minimum_memory_bytes()` for concurrent reads and values retained by callers. See the [resource model](CONFIGURATION.md#resource-model) for sizing interactions.

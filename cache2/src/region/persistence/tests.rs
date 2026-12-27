@@ -47,6 +47,7 @@ use crate::config::runtime::CachePolicy;
 use crate::config::runtime::PosixIoOptions;
 use crate::config::runtime::ReadAdmission;
 use crate::config::runtime::RuntimeOptions;
+use crate::config::storage::cache_config;
 use crate::error::from_io;
 use crate::fixtures::TestDirectory;
 use crate::fixtures::assert_pending;
@@ -75,6 +76,7 @@ use crate::region::RegionStageValue;
 use crate::region::ReinsertStageOutcome;
 use crate::region::index::packed::IndexEntry;
 use crate::region::index::packed::PackedLocation;
+use crate::region::index::packed::index_partition_for;
 use crate::region::index::storage::IndexSlot;
 use crate::region::index::storage::IndexSlotState;
 use crate::region::index::storage::page_format::INDEX_IMAGE_SLOTS_PER_PAGE;
@@ -167,13 +169,15 @@ impl FaultFileSystem {
 impl FileSystem for FaultFileSystem {
     type File = FaultFile;
 
-    fn open(&self, path: &Path, create: bool, mode: IoMode) -> io::Result<Self::File> {
-        let file = OsFileSystem.open(path, create, mode)?;
-        Ok(FaultFile::with_handle(file, self.io.clone()))
+    fn open_existing(&self, path: &Path, mode: IoMode) -> io::Result<Option<Self::File>> {
+        Ok(OsFileSystem
+            .open_existing(path, mode)?
+            .map(|file| FaultFile::with_handle(file, self.io.clone())))
     }
 
-    fn create_new(&self, path: &Path) -> io::Result<Self::File> {
-        FaultFile::create_new_buffered_with_handle(path, self.io.clone())
+    fn create_new(&self, path: &Path, mode: IoMode) -> io::Result<Self::File> {
+        let file = OsFileSystem.create_new(path, mode)?;
+        Ok(FaultFile::with_handle(file, self.io.clone()))
     }
 
     fn remove_file(&self, path: &Path) -> io::Result<()> {
@@ -188,9 +192,9 @@ impl FileSystem for FaultFileSystem {
         OsFileSystem.remove_file(path)
     }
 
-    fn rename(&self, source: &Path, destination: &Path) -> io::Result<()> {
+    fn install(&self, source: &Path, destination: &Path, replace: bool) -> io::Result<()> {
         self.io.inject(FaultEvent::Rename, || {
-            OsFileSystem.rename(source, destination)
+            OsFileSystem.install(source, destination, replace)
         })
     }
 
@@ -915,6 +919,121 @@ fn completed_record_publication_does_not_enter_region_manager() {
     publisher.join().unwrap();
     published.unwrap().unwrap();
     assert_eq!(regions.lookup_snapshot(7), Some(entry));
+}
+
+#[test]
+fn outgoing_region_stays_pinned_until_the_last_index_update() {
+    let data = test_data_superblock();
+    let slots = 2 * INDEX_IMAGE_SLOTS_PER_PAGE;
+    let regions = RegionStore::from_recovery(
+        PartitionedIndexStorage::anonymous(slots).unwrap(),
+        empty_region_metadata(data, slots, REGION_SHARDS).unwrap(),
+    )
+    .unwrap();
+    let staging = AppendStaging::try_new(
+        REGION_SHARDS as usize,
+        data.geometry.region_size as usize,
+        data.geometry.region_size,
+        &data_path_memory(),
+    )
+    .unwrap();
+    let directory = TestDirectory::new("seal-publication");
+    let (file, _) = FaultFile::open(&directory.paths.data).unwrap();
+    file.set_len(data.geometry.data_file_len).unwrap();
+    let engine = IoEngine::for_test(Arc::new(file), 1).unwrap();
+    let stage = |partition| {
+        let (key, hash) = (0..100)
+            .map(|i| key_for_shard(data, 0, i))
+            .map(|key| {
+                let hash = hash_key(data.hash_seed, &key);
+                (key, hash)
+            })
+            .find(|(_, hash)| index_partition_for(*hash, 2) == partition)
+            .unwrap();
+        let len = required_record_bytes(key.len(), 1).unwrap();
+        assert!(matches!(
+            regions
+                .try_stage_value(&staging, 0, hash, len, &key, b"v")
+                .unwrap(),
+            RegionStageValue::Staged { .. }
+        ));
+        hash
+    };
+    let first = stage(0);
+    let last = stage(1);
+    thread::scope(|scope| {
+        // Let the first mapping become visible, but block the last one.
+        let held = regions.index.storage().write_hash_partition(last).unwrap();
+        let flush = scope.spawn(|| {
+            regions.flush_staging_shard(
+                &staging,
+                &engine,
+                0,
+                FlushMode::FullSeal,
+                BackgroundIoAttempt::new(&IoRecovery::new(None), None),
+            )
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while regions.begin_point_read(first).is_none() {
+            assert!(!flush.is_finished() && std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        let early_victim = regions
+            .manager
+            .state
+            .try_lock()
+            .unwrap()
+            .begin_reclaim()
+            .unwrap();
+        drop(held);
+        let outcome = flush.join().unwrap().unwrap().unwrap();
+        assert!(early_victim.is_none(), "reclaim overtook index publication");
+        assert!(outcome.rotated && outcome.sealed_completed);
+        let victim = regions.begin_reclaim().unwrap().unwrap();
+        assert_eq!(victim.region_id, outcome.span.region_id);
+        for hash in [first, last] {
+            assert_eq!(
+                regions.lookup_snapshot(hash).unwrap().location.region_id(),
+                victim.region_id
+            );
+        }
+    });
+    engine.shutdown().unwrap();
+}
+
+#[test]
+fn failed_footerless_publication_does_not_enqueue_the_outgoing_region() {
+    let (data, regions, staging) = foreground_stage_fixture();
+    let directory = TestDirectory::new("failed-footerless-publication");
+    let (file, _) = FaultFile::open(&directory.paths.data).unwrap();
+    file.set_len(data.geometry.data_file_len).unwrap();
+    let engine = IoEngine::for_test(Arc::new(file), 1).unwrap();
+    let key = key_for_shard(data, 0, 0);
+    let hash = hash_key(data.hash_seed, &key);
+    let value = vec![1; data.geometry.region_size as usize - RECORD_HEADER_SIZE - key.len()];
+    let len = required_record_bytes(key.len(), value.len()).unwrap();
+    assert!(matches!(
+        regions
+            .try_stage_value(&staging, 0, hash, len, &key, &value)
+            .unwrap(),
+        RegionStageValue::Staged { .. }
+    ));
+    regions.index.storage().poison_hash_partition_for_test(hash);
+    regions
+        .flush_staging_shard(
+            &staging,
+            &engine,
+            0,
+            FlushMode::FullSeal,
+            BackgroundIoAttempt::new(&IoRecovery::new(None), None),
+        )
+        .unwrap_err();
+    assert!(!regions.is_healthy());
+    let mut manager = regions.manager.state.lock().unwrap();
+    assert_ne!(manager.active_regions()[0], 0);
+    assert!(manager.begin_reclaim().unwrap().is_none());
+    drop(manager);
+    engine.shutdown().unwrap();
 }
 
 #[test]
@@ -1819,6 +1938,144 @@ fn complete_warm_image_maps_without_rebuilding_index_slots() {
 }
 
 #[test]
+fn warm_footer_and_tail_reads_use_only_reserved_memtables() {
+    struct MemTableReads<'a> {
+        file: &'a dyn PositionedIo,
+        buffers: Vec<std::ops::Range<usize>>,
+    }
+
+    impl PositionedIo for MemTableReads<'_> {
+        fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+            let start = buffer.as_ptr().addr();
+            assert!(
+                self.buffers
+                    .iter()
+                    .any(|range| { start >= range.start && start + buffer.len() <= range.end }),
+                "recovery read used an extra allocation"
+            );
+            self.file.read_at(buffer, offset)
+        }
+
+        fn write_at(&self, _: WritePoint, _: &[u8], _: u64) -> io::Result<usize> {
+            panic!("restoring MemTables must not write the data file")
+        }
+    }
+
+    let directory = TestDirectory::new("in-place-recovery");
+    let data = production_data_superblock(64 * 1024);
+    let mut first = CacheSession::for_test(directory.paths.clone(), data, 64).unwrap();
+    for shard in 0..REGION_SHARDS {
+        let key = key_for_shard(data, u64::from(shard), 0);
+        // Build a multi-page footer in every shard, ending with a partial data page.
+        for _ in 0..=RECOVERY_PAGE_SIZE / FOOTER_ENTRY_SIZE {
+            eventually_admitted(|| first.put_value(&key, b"unaligned"));
+        }
+    }
+    first.close_warm().unwrap();
+
+    let mut persistence = RegionPersistence::new(directory.paths.clone(), data, OsFileSystem);
+    persistence.acquire_exclusive(IoMode::Buffered).unwrap();
+    let InspectOutcome::Warm(image) = persistence.inspect_recovery(64).unwrap() else {
+        panic!("expected a warm image");
+    };
+    let mut regions = persistence
+        .recover_regions(*image, 64, REGION_SHARDS)
+        .unwrap()
+        .unwrap();
+    let shards = REGION_SHARDS as usize;
+    for record in &regions.manager.lock().unwrap().regions()[..shards] {
+        assert!(record.footer_len as usize > RECOVERY_PAGE_SIZE);
+    }
+    let size = data.geometry.region_size as usize;
+    let limit = AppendStaging::reservation_bytes(shards, size).unwrap();
+    let memory = ManagedMemory::try_new(ManagedMemoryLimits {
+        memory_limit_bytes: limit,
+        reserved_memory_bytes: 0,
+    })
+    .unwrap();
+    let mut staging =
+        AppendStaging::try_new(shards, size, data.geometry.region_size, &memory).unwrap();
+    let reads = MemTableReads {
+        file: &persistence.files().unwrap().data,
+        buffers: (0..shards)
+            .map(|id| {
+                let start = staging.recovery_buffer(id).unwrap().as_ptr().addr();
+                start..start + size
+            })
+            .collect(),
+    };
+    assert!(restore_active_memtables(&reads, data, &mut regions, &mut staging).unwrap());
+    for record in &regions.manager.lock().unwrap().regions()[..shards] {
+        assert_eq!(record.footer_len, 0);
+        assert!(
+            !record
+                .completed_used
+                .is_multiple_of(RECOVERY_PAGE_SIZE as u64)
+        );
+    }
+    assert_eq!(memory.snapshot().peak_bytes, limit);
+    persistence.release_exclusive().unwrap();
+}
+
+#[test]
+fn invalid_last_footer_discards_all_restored_shards_at_the_memory_floor() {
+    let directory = TestDirectory::new("discard-partial-recovery");
+    let data = test_data_superblock();
+    let mut options = RuntimeOptions {
+        append_shards: REGION_SHARDS,
+        l1_capacity_bytes: 0,
+        ..RuntimeOptions::default()
+    };
+    options.managed_memory_limit_bytes =
+        cache_config(data.geometry, 64, options.clone()).minimum_memory_bytes();
+    let open = || {
+        CacheSession::for_test_with_options(directory.paths.clone(), data, 64, options.clone())
+            .unwrap()
+    };
+    let mut first = open();
+    let keys: Vec<_> = (0..REGION_SHARDS)
+        .map(|shard| key_for_shard(data, u64::from(shard), 0))
+        .collect();
+    for key in &keys {
+        eventually_admitted(|| first.put_value(key, b"old"));
+    }
+    first.close_warm().unwrap();
+
+    let file = File::options()
+        .write(true)
+        .open(&directory.paths.data)
+        .unwrap();
+    let offset = data
+        .geometry
+        .span_offset(REGION_SHARDS - 1, 0, data.geometry.region_size)
+        .unwrap();
+    write_all_file_at(&file, &vec![0; data.geometry.region_size as usize], offset).unwrap();
+    file.sync_data().unwrap();
+    drop(file);
+
+    let mut cold = open();
+    assert_eq!(cold.startup(), StartupMode::Cold);
+    assert_eq!(
+        cold.detailed_snapshot()
+            .unwrap()
+            .region
+            .physical_record_count,
+        0
+    );
+    for key in &keys {
+        assert!(cold.get_value(key).unwrap().is_none());
+        eventually_admitted(|| cold.put_value(key, b"new"));
+    }
+    cold.close_warm().unwrap();
+    let mut recovered = open();
+    assert_eq!(recovered.startup(), StartupMode::Warm);
+    for key in &keys {
+        assert_eq!(recovered.get_value(key).unwrap().unwrap().value(), b"new");
+    }
+    recovered.close_fast().unwrap();
+}
+
+#[test]
 fn corrupt_region_metadata_rejects_the_complete_clean_image() {
     let directory = TestDirectory::new("region");
     let index_slots = 130;
@@ -2039,6 +2296,83 @@ fn clean_failure_preserves_the_original_error_and_reopens_only_an_intact_image()
             StartupMode::Warm => assert_eq!(value.unwrap().value(), b"value"),
         }
         reopened.close_fast().unwrap();
+    }
+}
+
+#[test]
+fn failed_publication_cleanup_preserves_a_replacement_at_the_same_path() {
+    let directory = TestDirectory::new("replaced-cleanup-target");
+    let path = recovery_temporary_path(&directory.paths.image);
+    let original = OsFileSystem.create_locked(&path, IoMode::Buffered).unwrap();
+    fs::rename(&path, &directory.paths.image).unwrap();
+    let marker = b"new owner";
+    fs::write(&path, marker).unwrap();
+    let error = OsFileSystem.remove_owned(&path, &original).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(path).unwrap(), marker);
+}
+
+#[test]
+fn either_clean_slot_survives_a_torn_peer_and_interrupted_image_creation() {
+    let directory = TestDirectory::new("torn-sidecars");
+    let open =
+        || CacheSession::for_test(directory.paths.clone(), test_data_superblock(), 64).unwrap();
+    let mut first = open();
+    first.put_value(b"kept", b"warm").unwrap();
+    first.close_warm().unwrap();
+    let temporary = recovery_temporary_path(&directory.paths.image);
+    for slot in 0..STATE_SLOT_COUNT {
+        let state = fs::read(&directory.paths.state).unwrap();
+        let clean = state
+            .as_chunks::<RECOVERY_PAGE_SIZE>()
+            .0
+            .iter()
+            .find(|&page| {
+                StateRecord::decode(page).is_some_and(|record| record.state == SessionState::Clean)
+            })
+            .unwrap();
+        let mut torn = vec![0x55; STATE_FILE_SIZE];
+        let offset = slot * RECOVERY_PAGE_SIZE;
+        torn[offset..offset + RECOVERY_PAGE_SIZE].copy_from_slice(clean);
+        fs::write(&directory.paths.state, torn).unwrap();
+        if slot == 0 {
+            fs::write(&temporary, vec![0; 3 * RECOVERY_PAGE_SIZE]).unwrap();
+        } else {
+            fs::write(&temporary, IMAGE_MAGIC).unwrap();
+        }
+
+        let mut recovered = open();
+        assert_eq!(recovered.startup(), StartupMode::Warm);
+        assert!(!temporary.exists());
+        assert_eq!(
+            recovered.get_value(b"kept").unwrap().unwrap().value(),
+            b"warm"
+        );
+        recovered.close_warm().unwrap();
+    }
+}
+
+#[test]
+fn recognized_torn_image_and_corrupt_state_still_fall_back_cold() {
+    for corrupt_state in [false, true] {
+        let directory = TestDirectory::new("damaged-sidecars");
+        let open =
+            || CacheSession::for_test(directory.paths.clone(), test_data_superblock(), 64).unwrap();
+        let mut first = open();
+        first.close_warm().unwrap();
+        if corrupt_state {
+            let mut state = fs::read(&directory.paths.state).unwrap();
+            for page in state.as_chunks_mut::<RECOVERY_PAGE_SIZE>().0 {
+                page[RECOVERY_PAGE_SIZE - 1] ^= 1;
+            }
+            fs::write(&directory.paths.state, state).unwrap();
+        } else {
+            fs::write(&directory.paths.image, IMAGE_MAGIC).unwrap();
+        }
+        let mut recovered = open();
+        assert_eq!(recovered.startup(), StartupMode::Cold);
+        assert!(!directory.paths.image.exists());
+        recovered.close_fast().unwrap();
     }
 }
 

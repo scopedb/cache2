@@ -104,7 +104,7 @@ Each MemTable buffer packs 32-byte-aligned records growing upward from offset ze
 3. Encode directly into the selected shard's active MemTable buffer and publish its footer entry to the shard's atomic lookup bucket with Release ordering.
 4. For `put`, attempt bounded L1 admission. For `put_l2`, stage through Region and remove an older exact-key L1 entry best effort.
 5. Return after bounded in-memory admission. Unflushed entries are immediately readable via lock-free per-shard volatile lookup.
-6. The shard worker flushes partial batches or seals full Regions with their footer trailer, writes them to storage, and batch-publishes their L2 index mappings only after write completion.
+6. The shard worker flushes partial batches or seals full Regions with their footer trailer, writes them to storage, and batch-publishes their L2 index mappings only after write completion. An outgoing Region joins the reclaim FIFO only after the entire batch has been published and its flushing MemTable has been detached. The worker releases the global Region manager lock during index publication.
 
 Full staging or lock contention returns structured `ErrorKind::Overloaded`. Every fill tries its hash-routed append shard once across initial growth, capacity reclaim, and recovery, while reads follow the physical Region address recorded in the index. Lock contention does not force an early flush; capacity and rotation pressure still wake the affected shard worker urgently. When a Region fills, the worker seals its footer in place, swaps the clean spare MemTable in for continued writes when a Free Region is available, and pushes the outgoing Region to the sealed FIFO only after write completion and index publication. Staging admission is shard-local; optional adaptive fill budgets are shared across shards. `drain` fences all mutations accepted before its operation barrier, writes partial active data without wasting the Region, publishes their index entries, and advances the volatile cutoff so subsequent reads resolve through the durable L2 index.
 
@@ -199,14 +199,14 @@ Recovery restores the L2 index and Region ownership, queue, generation, and writ
 
 ### Open state machine
 
-Open locks and checks the data file before creating any sidecar. If the first page is all zero, open checks the remaining bytes in bounded chunks to distinguish an interrupted preallocation from a foreign file. A file without the C² data magic that contains any nonzero byte is rejected with `ErrorKind::InvalidInput` and left untouched.
+Before creating, truncating, or removing files, open locks and checks the existing data, state, image, and temporary image paths. Nonzero files must carry the magic for their role. The data file starts with `CRDATA`, either of the two state slots can identify the state file with `CRSTATE`, and both image paths use `CRIMAGE`. A torn state slot can therefore coexist with an intact peer. A zero prefix requires checking the remaining bytes in bounded chunks to distinguish interrupted preallocation from unrelated content. State files must fit within the two slots.
 
 For recognized data files, open locks the state file and checks both state slots without scanning Region extents. On Unix, warm recovery also avoids scanning the complete index. On Windows, warm recovery reads the complete index image eagerly into private heap storage. Recognized C² files with an older format version or an unsupported future format version are silently dropped and reformatted cold:
 
 | Latest usable state                                     | Open result                                                                                  |
 | ------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
 | Fresh, all-zero, or `EMPTY`                             | Construct an empty index and Region topology.                                                |
-| Foreign non-C² non-empty data file                      | Reject with `ErrorKind::InvalidInput` without truncating or modifying any file.              |
+| Unrecognized nonzero file at a reserved path            | Reject with `ErrorKind::InvalidInput` without truncating or modifying any file.              |
 | Legacy or unsupported C² format version                 | Silently drop stale recovery files, reformat to the current version, and start cold.         |
 | `RUNNING`, missing state, or rejected state             | Discard prior cache contents and construct an empty runtime without scanning Region records. |
 | Matching `CLEAN`                                        | Validate the image header and complete Region metadata, then attempt a warm index mapping.   |
@@ -214,6 +214,8 @@ For recognized data files, open locks the state file and checks both state slots
 Before workers start or the cache becomes observable, every successful open publishes and syncs `RUNNING`. Consequently, a crash, process kill, drop, or fast close leaves an unclean state whose next open is cold.
 
 For a warm open, the state, data superblock, image header, image length, index layout, and Region metadata must describe one identity and generation. The checks include the cache UUID, data and image identities, generations, hash seed, storage-layout fingerprint, and expected geometry. A mismatch, unsupported format, missing/truncated image, invalid Region metadata, failed append-shard rebind, or unavailable private mapping rejects the complete image and starts cold.
+
+Recovery reads each Active Region's footer and partial data page directly into its reserved MemTable before workers start. This keeps the staging allocation within the same managed-memory reservation used during normal operation. If any footer fails validation, recovery drops all partially restored MemTables and releases their reservation before allocating empty ones for a cold start.
 
 On Unix (`Linux` and `macOS`), the index image is mapped writable and private (`MAP_PRIVATE`), so runtime mutations use copy-on-write pages and never modify the immutable clean image, and warm startup performs no O(slot-count) index read. On Windows, warm recovery instead reads the complete index image eagerly into a private heap buffer in MiB batches during open, incurring O(slot-count) upfront I/O (which can be material for multi-GiB indexes) before the cache starts serving requests. On all platforms, index pages are validated lazily on first read or mutation, while the header and Region metadata are validated eagerly. A page CRC, identity, layout, or slot-semantics failure makes the shared image unusable and moves safe reads to miss-only rather than returning unvalidated data.
 
@@ -228,12 +230,12 @@ After shutdown and any snapshot work, the session releases each partition's shar
 1. Atomically stop public admission, permanently fence mutation admission, finish accepted mutations, seal every non-empty Active Region's footer to storage, stop the bounded I/O engines and workers, and require a healthy, fully quiescent mutation runtime.
 2. Freeze the index and Region metadata as one authority.
 3. Sync completed Region data.
-4. Write the header, complete index, and Region metadata to a temporary image and sync it. Unix uses atomic rename followed by a parent directory sync. Windows installs the image with a write-through replacement.
+4. Exclusively create the temporary image, write its header, complete index, and Region metadata, and sync it. Check the file identities before installing the image and claim any missing destination exclusively. Unix uses atomic rename followed by a parent directory sync. Windows installs the image with a write-through replacement.
 5. Write and sync a new `CLEAN` state that binds the exact data and installed image. `CLEAN` is always the final publication.
 
 `drain` covers only the completion part of step 1. It neither syncs Region data nor writes an image or `CLEAN` state.
 
-If writing or syncing `CLEAN` fails, the session attempts to remove the installed image while it still holds both locks. Unix also syncs the directory. The original publication error takes precedence. A failed cleanup or an error releasing ownership after publication can still leave a valid image.
+If writing or syncing `CLEAN` fails, the session attempts to remove the installed image while it still holds the file locks. Cleanup checks that the path still names the file created by this session. Unix also syncs the directory. The original publication error takes precedence. A failed cleanup or an error releasing ownership after publication can still leave a valid image.
 
 Restart behavior depends on the last state visible on disk.
 

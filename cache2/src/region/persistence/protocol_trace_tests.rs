@@ -913,16 +913,6 @@ fn trace_08_full_seal_double_buffer_zero_read_hole(out_dir: &Path) {
         }
         attempt.finish();
     }
-    assert!(
-        h.regions
-            .lock_manager_for_test()
-            .complete_write_span(span)
-            .unwrap()
-    );
-    h.trace.push(format!(
-        "{{\"op\":\"pool_complete_write_span\",\"shard\":{shard},\"region\":{outgoing_region}}}"
-    ));
-
     // Stage 3: publish entry 0 (`k1`) into RegionIndex while `flushed_entry_count` is still 0
     // (overlap!)
     h.regions
@@ -971,6 +961,16 @@ fn trace_08_full_seal_double_buffer_zero_read_hole(out_dir: &Path) {
     h.staging.finish_success(span, buffer, None).unwrap();
     h.trace
         .push(format!("{{\"op\":\"clear_flushing\",\"shard\":{shard}}}"));
+
+    assert!(
+        h.regions
+            .lock_manager_for_test()
+            .complete_write_span(span)
+            .unwrap()
+    );
+    h.trace.push(format!(
+        "{{\"op\":\"pool_complete_write_span\",\"shard\":{shard},\"region\":{outgoing_region}}}"
+    ));
 
     h.get(&k1, true, Some(8001));
     h.get(&k2, true, Some(8002));
@@ -1053,12 +1053,6 @@ fn trace_09_write_into_new_active_while_outgoing_flushing(out_dir: &Path) {
             .execute_write_segment(&h.engine, span.region_id, seg, &mut attempt)
             .unwrap();
     }
-    assert!(
-        h.regions
-            .lock_manager_for_test()
-            .complete_write_span(span)
-            .unwrap()
-    );
     h.regions
         .publish_memtable_entries(
             span.region_id,
@@ -1072,6 +1066,12 @@ fn trace_09_write_into_new_active_while_outgoing_flushing(out_dir: &Path) {
         .unwrap();
     buffer.advance_flushed_entry_count(publish_end_entry);
     h.staging.finish_success(span, buffer, None).unwrap();
+    assert!(
+        h.regions
+            .lock_manager_for_test()
+            .complete_write_span(span)
+            .unwrap()
+    );
     attempt.finish();
 
     for _ in 0..2 {

@@ -600,7 +600,7 @@ impl RegionManager {
     /// When `allow_double_buffer_rotate` is true and a Free Region is
     /// available, immediately activates the Free Region for `shard_id` while
     /// keeping the outgoing Region out of `sealed_regions` until
-    /// [`Self::complete_write_span`] finishes its write.
+    /// [`Self::complete_write_span`] commits the published span.
     #[expect(
         clippy::too_many_arguments,
         reason = "internal seal span coordinates region metadata, footer length, and rotation mode"
@@ -706,7 +706,8 @@ impl RegionManager {
         Ok((span, None))
     }
 
-    /// Advances the completed prefix for one exact, ordered device completion.
+    /// Advances the completed prefix after device I/O and index publication.
+    /// An outgoing Region becomes reclaimable at this point.
     pub fn complete_write_span(
         &mut self,
         receipt: RegionWriteSpan,
