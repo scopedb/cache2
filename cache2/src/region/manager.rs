@@ -1166,7 +1166,7 @@ mod tests {
     }
 
     fn sample() -> RegionMetadata {
-        let index_slots = INDEX_IMAGE_SLOTS_PER_PAGE + 4;
+        let index_slots = 2 * INDEX_IMAGE_SLOTS_PER_PAGE;
         let ranges = canonical_index_partition_ranges(index_slots).unwrap();
         let mut shards = ranges
             .iter()

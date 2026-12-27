@@ -152,22 +152,15 @@ impl IndexPartitionRange {
 
 /// Builds the stable page-balanced partition directory for one slot capacity.
 ///
-/// The partition count is the greatest usable power of two bounded by the physical
-/// page count and [`MAX_INDEX_PARTITIONS`]. Extra pages are assigned to the final
-/// partitions so the partially filled final image page stays with a larger range.
-/// If that range would still contain fewer than four buckets, the partition count is
-/// halved until every range is a valid bounded-probe table.
+/// Hashes are routed uniformly, so count only full pages when splitting the
+/// index. A partial page shares a partition with at least one full page unless
+/// the entire index fits on that page.
 pub fn canonical_index_partition_ranges(
     slot_count: usize,
 ) -> Result<Box<[IndexPartitionRange]>, IndexStorageError> {
     let layout = validated_index_image_layout(slot_count)?;
-    let maximum = layout.page_count.min(MAX_INDEX_PARTITIONS);
-    let mut partition_count = greatest_power_of_two(maximum);
-    while partition_count > 1
-        && final_partition_slots(slot_count, layout.page_count, partition_count)? < INDEX_CANDIDATES
-    {
-        partition_count /= 2;
-    }
+    let full_pages = slot_count / INDEX_IMAGE_SLOTS_PER_PAGE;
+    let partition_count = greatest_power_of_two(full_pages.clamp(1, MAX_INDEX_PARTITIONS));
 
     let base_pages = layout.page_count / partition_count;
     let extra_pages = layout.page_count % partition_count;
@@ -215,25 +208,6 @@ pub fn canonical_index_partition_ranges(
 fn greatest_power_of_two(limit: usize) -> usize {
     debug_assert!(limit != 0);
     1_usize << (usize::BITS - 1 - limit.leading_zeros())
-}
-
-fn final_partition_slots(
-    slot_count: usize,
-    page_count: usize,
-    partition_count: usize,
-) -> Result<usize, IndexStorageError> {
-    let base_pages = page_count / partition_count;
-    let extra_pages = page_count % partition_count;
-    let final_pages = base_pages + usize::from(extra_pages != 0);
-    let first_page = page_count
-        .checked_sub(final_pages)
-        .ok_or(IndexStorageError::SizeOverflow)?;
-    let first_slot = first_page
-        .checked_mul(INDEX_IMAGE_SLOTS_PER_PAGE)
-        .ok_or(IndexStorageError::SizeOverflow)?;
-    slot_count
-        .checked_sub(first_slot)
-        .ok_or(IndexStorageError::SizeOverflow)
 }
 
 /// Encoded 8-byte representation of one index image bucket.
@@ -1570,9 +1544,11 @@ mod tests {
             (504, &[(0, 1, 0, 504)]),
             (505, &[(0, 2, 0, 505)]),
             (507, &[(0, 2, 0, 507)]),
-            (508, &[(0, 1, 0, 504), (1, 1, 504, 4)]),
+            (508, &[(0, 2, 0, 508)]),
+            (1007, &[(0, 2, 0, 1007)]),
             (1008, &[(0, 1, 0, 504), (1, 1, 504, 504)]),
             (1009, &[(0, 1, 0, 504), (1, 2, 504, 505)]),
+            (1516, &[(0, 2, 0, 1008), (2, 2, 1008, 508)]),
         ];
 
         for &(slot_count, expected) in cases {

@@ -1894,7 +1894,7 @@ fn dropping_a_warm_runtime_releases_ownership_and_reopens_cold() {
 #[test]
 fn complete_warm_image_maps_without_rebuilding_index_slots() {
     let directory = TestDirectory::new("region");
-    let index_slots = INDEX_IMAGE_SLOTS_PER_PAGE + 8;
+    let index_slots = 2 * INDEX_IMAGE_SLOTS_PER_PAGE + 8;
     let data = test_data_superblock_with_regions(REGION_SHARDS + 1);
     let value = IndexSlot::from_state(IndexSlotState::Value {
         fingerprint: 7,
@@ -2106,7 +2106,7 @@ fn corrupt_region_metadata_rejects_the_complete_clean_image() {
 #[test]
 fn one_corrupt_lazy_index_page_rejects_all_pages() {
     let directory = TestDirectory::new("region");
-    let index_slots = INDEX_IMAGE_SLOTS_PER_PAGE + 8;
+    let index_slots = 2 * INDEX_IMAGE_SLOTS_PER_PAGE;
     let data = test_data_superblock_with_regions(REGION_SHARDS + 1);
     let mut first = CacheSession::for_test(directory.paths.clone(), data, index_slots).unwrap();
     first.close_warm().unwrap();

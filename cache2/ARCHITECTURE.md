@@ -87,7 +87,7 @@ Each hash has four deterministic candidates in one canonical partition. An upser
 
 Each probe of a partition checks at most four candidates under a try-read guard. With `CachePolicy::HighHitRate`, a busy partition or a page under validation allows three extra attempts. An absent fingerprint ends the lookup immediately. A fingerprint match is only a read candidate: Region generation, hash, full key, lengths, and checksums remain the correctness authority.
 
-The index image stores 504 slots plus a checksummed header in each 4 KiB page, or about 8.13 bytes per slot. Two volatile heat bits add 0.25 bytes per slot. A 4 TiB cache averaging 16 KiB per entry therefore uses about 4.06 GiB for its 536,870,912-slot index image and 128 MiB for heat. Larger indexes are accepted whenever their complete mapping and recovery layout is representable and fits within the managed-memory budget.
+The index image stores 504 slots plus a checksummed header in each 4 KiB page, or about 8.13 bytes per slot. Hashes are distributed uniformly across partitions. A partial final page shares a partition with at least one full page unless the whole index fits on one page. Two volatile heat bits add 0.25 bytes per slot. A 4 TiB cache averaging 16 KiB per entry therefore uses about 4.06 GiB for its 536,870,912-slot index image and 128 MiB for heat. Larger indexes are accepted whenever their complete mapping and recovery layout is representable and fits within the managed-memory budget.
 
 ### Region store
 
