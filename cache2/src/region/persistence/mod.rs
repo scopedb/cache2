@@ -131,6 +131,7 @@ enum InspectOutcome {
 }
 
 struct LockedFiles<F> {
+    initial_probe: DataSuperblockProbe,
     data: F,
     state: F,
 }
@@ -279,10 +280,13 @@ impl<F: FileSystem> RegionPersistence<F> {
         }
         let data = self.file_system.open(&self.paths.data, true, io_mode)?;
         data.try_lock_exclusive()?;
-        if let Err(error) = ensure_not_foreign_data_file(&data) {
-            let _ = data.unlock();
-            return Err(error);
-        }
+        let initial_probe = match probe_data_file(&data) {
+            Ok(probe) => probe,
+            Err(error) => {
+                let _ = data.unlock();
+                return Err(error);
+            }
+        };
         let state = match self
             .file_system
             .open(&self.paths.state, true, IoMode::Buffered)
@@ -311,7 +315,11 @@ impl<F: FileSystem> RegionPersistence<F> {
             let _ = data.unlock();
             return Err(error);
         }
-        self.files = Some(LockedFiles { data, state });
+        self.files = Some(LockedFiles {
+            initial_probe,
+            data,
+            state,
+        });
         Ok(())
     }
 
@@ -351,7 +359,7 @@ impl<F: FileSystem> RegionPersistence<F> {
         let format_data = self.format_data;
         let (data_outcome, pages) = {
             let files = self.files()?;
-            let outcome = inspect_or_format_data(&files.data, &files.state, format_data)?;
+            let outcome = inspect_or_format_data(files, format_data)?;
             let pages = read_state_pages(&files.state)?;
             (outcome, pages)
         };
@@ -837,68 +845,66 @@ enum DataInspectOutcome {
     },
 }
 
-fn ensure_not_foreign_data_file<D: StorageFile>(file: &D) -> io::Result<()> {
-    let file_len = file.len()?;
-    if file_len == 0 {
-        return Ok(());
-    }
-    let prefix_len =
-        usize::try_from(file_len.min(RECOVERY_PAGE_SIZE as u64)).unwrap_or(RECOVERY_PAGE_SIZE);
-    let mut page = [0_u8; RECOVERY_PAGE_SIZE];
-    read_exact_at(file, &mut page[..prefix_len], 0)?;
-    if page[..prefix_len].iter().all(|byte| *byte == 0) {
-        return Ok(());
-    }
-    if prefix_len < DATA_MAGIC.len() || page[..DATA_MAGIC.len()] != DATA_MAGIC {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "data file is not a cache2 data file",
-        ));
-    }
-    Ok(())
+fn foreign_data_file() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "data file is not a cache2 data file",
+    )
 }
 
-fn inspect_or_format_data<D, S>(
-    file: &D,
-    state: &S,
-    format_data: DataSuperblock,
-) -> io::Result<DataInspectOutcome>
-where
-    D: StorageFile,
-    S: StorageFile,
-{
+// Reject foreign files before creating sidecars. Only a zero prefix needs
+// further reads to distinguish interrupted preallocation from unrelated data.
+fn probe_data_file<D: StorageFile>(file: &D) -> io::Result<DataSuperblockProbe> {
     let file_len = file.len()?;
-    if file_len == 0 {
-        format_empty_data(file, state, format_data)?;
-        return Ok(DataInspectOutcome::FormattedFresh(format_data));
-    }
-    let prefix_len =
-        usize::try_from(file_len.min(RECOVERY_PAGE_SIZE as u64)).unwrap_or(RECOVERY_PAGE_SIZE);
     let mut page = [0_u8; RECOVERY_PAGE_SIZE];
-    read_exact_at(file, &mut page[..prefix_len], 0)?;
-    if page[..prefix_len].iter().all(|byte| *byte == 0) {
-        format_empty_data(file, state, format_data)?;
-        return Ok(DataInspectOutcome::FormattedFresh(format_data));
+    let prefix_len = file_len.min(RECOVERY_PAGE_SIZE as u64) as usize;
+    let prefix = &mut page[..prefix_len];
+    read_exact_at(file, prefix, 0)?;
+    if prefix.starts_with(&DATA_MAGIC) {
+        return Ok(DataSuperblock::probe(prefix));
     }
-    if prefix_len < DATA_MAGIC.len() || page[..DATA_MAGIC.len()] != DATA_MAGIC {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "data file is not a cache2 data file",
-        ));
+    if prefix.iter().any(|byte| *byte != 0) {
+        return Err(foreign_data_file());
     }
-    if file_len < RECOVERY_PAGE_SIZE as u64 {
-        format_empty_data(file, state, format_data)?;
-        return Ok(DataInspectOutcome::FormattedCold {
-            data: format_data,
-            reason: "data_superblock_truncated",
-        });
+    let mut offset = prefix_len as u64;
+    if offset < file_len {
+        let capacity = (file_len - offset).min(64 * 1024) as usize;
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(capacity).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "cannot allocate data file probe buffer",
+            )
+        })?;
+        buffer.resize(capacity, 0);
+        while offset < file_len {
+            let len = (file_len - offset).min(buffer.len() as u64) as usize;
+            read_exact_at(file, &mut buffer[..len], offset)?;
+            if buffer[..len].iter().any(|byte| *byte != 0) {
+                return Err(foreign_data_file());
+            }
+            offset += len as u64;
+        }
     }
-    match DataSuperblock::probe(&page) {
+    Ok(DataSuperblockProbe::Empty)
+}
+
+fn inspect_or_format_data<D: StorageFile>(
+    files: &LockedFiles<D>,
+    format_data: DataSuperblock,
+) -> io::Result<DataInspectOutcome> {
+    let file = &files.data;
+    let state = &files.state;
+    match files.initial_probe {
+        DataSuperblockProbe::Empty => {
+            format_empty_data(file, state, format_data)?;
+            Ok(DataInspectOutcome::FormattedFresh(format_data))
+        }
         DataSuperblockProbe::Valid(data) => {
             if data.geometry != format_data.geometry
                 || data.hash_seed != format_data.hash_seed
                 || data.storage_fingerprint != format_data.storage_fingerprint
-                || file_len != data.geometry.data_file_len
+                || file.len()? != data.geometry.data_file_len
             {
                 format_empty_data(file, state, format_data)?;
                 return Ok(DataInspectOutcome::FormattedCold {
@@ -921,14 +927,16 @@ where
                 reason,
             })
         }
-        DataSuperblockProbe::Empty
-        | DataSuperblockProbe::Corrupt
-        | DataSuperblockProbe::Unrecognized
-        | DataSuperblockProbe::Truncated => {
+        DataSuperblockProbe::Unrecognized => Err(foreign_data_file()),
+        DataSuperblockProbe::Truncated | DataSuperblockProbe::Corrupt => {
             format_empty_data(file, state, format_data)?;
             Ok(DataInspectOutcome::FormattedCold {
                 data: format_data,
-                reason: "data_superblock_corrupt",
+                reason: if files.initial_probe == DataSuperblockProbe::Truncated {
+                    "data_superblock_truncated"
+                } else {
+                    "data_superblock_corrupt"
+                },
             })
         }
     }
