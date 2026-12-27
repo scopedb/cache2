@@ -2073,41 +2073,52 @@ const HOT_CANDIDATE_RETAINED_CAPACITY: usize = 1024;
 struct CoalescedHotSpan {
     aligned_start: u64,
     aligned_end: u64,
-    first_idx: usize,
-    last_idx: usize,
+    count: usize,
 }
 
-fn coalesce_hot_candidates(
+// Form one read at a time so a successful reinsert in an earlier span
+// reduces the budget used to select the next one.
+fn next_hot_span(
     candidates: &[HotReclaimCandidate],
     data_end_offset: u64,
     max_span_bytes: usize,
-) -> Vec<CoalescedHotSpan> {
-    let mut spans: Vec<CoalescedHotSpan> = Vec::new();
+    budget: u64,
+) -> Option<CoalescedHotSpan> {
+    let mut span: Option<CoalescedHotSpan> = None;
     let align = DIRECT_IO_ALIGNMENT as u64;
-    let max_span = max_span_bytes as u64;
-    for (idx, candidate) in candidates.iter().enumerate() {
-        let start = u64::from(candidate.location.offset());
-        let end = start
-            .saturating_add(u64::from(candidate.location.record_len()))
-            .min(data_end_offset);
+    for candidate in candidates {
+        let location = candidate.location;
+        let start = u64::from(location.offset());
+        let end = (start + u64::from(location.record_len())).min(data_end_offset);
         let aligned_start = start & !(align - 1);
         let aligned_end = end.div_ceil(align) * align;
-        if let Some(last) = spans.last_mut()
-            && aligned_start <= last.aligned_end.saturating_add(HOT_COALESCE_MAX_GAP)
-            && aligned_end.saturating_sub(last.aligned_start) <= max_span
+        // Footer lengths are rounded up. Only the class minimum can rule
+        // out a rewrite. Keep validating records already covered by this read.
+        if u64::from(location.record_len()) > budget
+            && u64::from(location.index_size_class_min_len()) > budget
+            && span
+                .as_ref()
+                .is_none_or(|span| aligned_end > span.aligned_end)
         {
-            last.aligned_end = last.aligned_end.max(aligned_end);
-            last.last_idx = idx;
-            continue;
+            break;
         }
-        spans.push(CoalescedHotSpan {
-            aligned_start,
-            aligned_end,
-            first_idx: idx,
-            last_idx: idx,
-        });
+        if let Some(span) = &mut span {
+            if aligned_start > span.aligned_end + HOT_COALESCE_MAX_GAP
+                || aligned_end - span.aligned_start > max_span_bytes as u64
+            {
+                break;
+            }
+            span.aligned_end = span.aligned_end.max(aligned_end);
+            span.count += 1;
+        } else {
+            span = Some(CoalescedHotSpan {
+                aligned_start,
+                aligned_end,
+                count: 1,
+            });
+        }
     }
-    spans
+    span
 }
 
 fn reclaim_worker_result(
@@ -2229,7 +2240,8 @@ fn reclaim_worker_result(
                 reinsert_records = stats.reinsert_records,
                 reinsert_bytes = stats.reinsert_bytes,
                 reinsert_skipped = stats.reinsert_skipped,
-                reinsert_budget_skipped = stats.reinsert_budget_skipped;
+                reinsert_budget_skipped = stats.reinsert_budget_skipped,
+                reinsert_budget_filtered = stats.reinsert_budget_filtered;
                 "cache Region reclaimed"
             );
             for shard in &state.append_controls {
@@ -2471,49 +2483,36 @@ fn reclaim_footer_region(
         ));
     }
 
-    // Phase 2: selective hot point-read reinsert (0 payload reads for cold Regions).
-    if hot_candidates.is_empty() {
-        return Ok((stats, buffer));
-    }
-    if budget == ReinsertBudget::Disabled {
-        for candidate in hot_candidates.iter().copied() {
-            state
-                .regions
-                .reclaim_drop_hot_candidate(candidate, &mut stats)?;
-        }
-        return Ok((stats, buffer));
-    }
-
     hot_candidates.sort_unstable_by_key(|candidate| candidate.location.offset());
-    let spans = coalesce_hot_candidates(
-        hot_candidates,
-        u64::from(trailer.data_end_offset),
-        buffer_capacity,
-    );
+    let mut pending = hot_candidates.as_slice();
     let mut reinsert_budget =
         RegionStore::reclaim_reinsert_budget_bytes(receipt.used_offset, budget);
-    let mut accepting_reinserts = true;
+    let mut accepting_reinserts = budget != ReinsertBudget::Disabled;
+    let data_end = u64::from(trailer.data_end_offset);
 
-    for span in spans {
-        let span_len = (span.aligned_end - span.aligned_start) as usize;
-        // Once staging rejects further reinserts, only over-budget records
-        // still need validation if we care about budget-skipped counting; if
-        // no candidate in this span can be reinserted or over-budget, skip I/O.
+    while let Some((&first, rest)) = pending.split_first() {
         if !accepting_reinserts {
-            let any_over_budget = hot_candidates[span.first_idx..=span.last_idx]
-                .iter()
-                .any(|c| u64::from(c.location.record_len()) > reinsert_budget);
-            if !any_over_budget {
-                for &candidate in &hot_candidates[span.first_idx..=span.last_idx] {
-                    state
-                        .regions
-                        .reclaim_drop_hot_candidate(candidate, &mut stats)?;
-                }
-                continue;
+            for &candidate in pending {
+                state
+                    .regions
+                    .reclaim_drop_hot_candidate(candidate, &mut stats)?;
             }
+            break;
         }
+        let Some(span) = next_hot_span(pending, data_end, buffer_capacity, reinsert_budget) else {
+            state
+                .regions
+                .reclaim_drop_hot_candidate(first, &mut stats)?;
+            stats.reinsert_budget_filtered += 1;
+            pending = rest;
+            continue;
+        };
+        let (candidates, rest) = pending.split_at(span.count);
+        pending = rest;
+        let span_len = (span.aligned_end - span.aligned_start) as usize;
         maybe_pace_reclaim(state, span_len as u64, observed_generation)?;
-        if span_len <= buffer_capacity {
+        let transient;
+        let source = if span_len <= buffer_capacity {
             buffer = reclaim_read_aligned(
                 state,
                 engine,
@@ -2521,69 +2520,44 @@ fn reclaim_footer_region(
                 region_abs + span.aligned_start,
                 span_len,
             )?;
-            stats.bytes_read = stats.bytes_read.saturating_add(span_len as u64);
-            let raw = buffer.prepared(span_len).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "reclaim hot span buffer is not initialized",
-                )
-            })?;
-            for &candidate in &hot_candidates[span.first_idx..=span.last_idx] {
-                let rel_start =
-                    (u64::from(candidate.location.offset()) - span.aligned_start) as usize;
-                let max_end = (u64::from(trailer.data_end_offset) - span.aligned_start) as usize;
-                let slice = &raw[rel_start..max_end.min(raw.len())];
-                state.regions.reclaim_process_hot_candidate(
-                    receipt,
-                    candidate,
-                    slice,
-                    &mut reinsert_budget,
-                    &mut accepting_reinserts,
-                    &mut stats,
-                    |record| stage_hot_reinsert(state, record, touched_shards),
-                )?;
-            }
-        } else if let Some(transient) = state.managed_memory.try_read_buffer(span_len) {
-            let transient = reclaim_read_aligned(
+            &buffer
+        } else if let Some(lease) = state.managed_memory.try_read_buffer(span_len) {
+            transient = reclaim_read_aligned(
                 state,
                 engine,
-                transient,
+                lease,
                 region_abs + span.aligned_start,
                 span_len,
             )?;
-            stats.bytes_read = stats.bytes_read.saturating_add(span_len as u64);
-            let raw = transient.prepared(span_len).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "reclaim transient hot buffer is not initialized",
-                )
-            })?;
-            for &candidate in &hot_candidates[span.first_idx..=span.last_idx] {
-                let rel_start =
-                    (u64::from(candidate.location.offset()) - span.aligned_start) as usize;
-                let max_end = (u64::from(trailer.data_end_offset) - span.aligned_start) as usize;
-                let slice = &raw[rel_start..max_end.min(raw.len())];
-                state.regions.reclaim_process_hot_candidate(
-                    receipt,
-                    candidate,
-                    slice,
-                    &mut reinsert_budget,
-                    &mut accepting_reinserts,
-                    &mut stats,
-                    |record| stage_hot_reinsert(state, record, touched_shards),
-                )?;
-            }
-            drop(transient);
+            &transient
         } else {
-            // Skip only this oversized (> 1 MiB) hot span when transient
-            // managed memory is unavailable; subsequent <= 1 MiB spans can
-            // still reinsert using the fixed reclaim buffer.
-            for &candidate in &hot_candidates[span.first_idx..=span.last_idx] {
+            // Later spans may still fit the worker's fixed buffer.
+            for &candidate in candidates {
                 state
                     .regions
                     .reclaim_drop_hot_candidate(candidate, &mut stats)?;
             }
             continue;
+        };
+        stats.bytes_read = stats.bytes_read.saturating_add(span_len as u64);
+        let raw = source.prepared(span_len).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "reclaim hot span buffer is not initialized",
+            )
+        })?;
+        let max_end = (data_end - span.aligned_start) as usize;
+        for &candidate in candidates {
+            let rel_start = (u64::from(candidate.location.offset()) - span.aligned_start) as usize;
+            state.regions.reclaim_process_hot_candidate(
+                receipt,
+                candidate,
+                &raw[rel_start..max_end.min(raw.len())],
+                &mut reinsert_budget,
+                &mut accepting_reinserts,
+                &mut stats,
+                |record| stage_hot_reinsert(state, record, touched_shards),
+            )?;
         }
     }
     Ok((stats, buffer))
@@ -4410,6 +4384,105 @@ mod tests {
                 assert_eq!(snapshot.l2_read_overloads, 1);
             }
         }
+    }
+
+    #[test]
+    fn reclaim_budget_keeps_shared_pages_without_extending_a_read() {
+        let candidate = |offset, len| HotReclaimCandidate {
+            key_hash: u64::from(offset),
+            location: PackedLocation::new(0, offset, len).unwrap(),
+        };
+        let page = DIRECT_IO_ALIGNMENT as u32;
+        let candidates = [
+            candidate(0, 512),
+            candidate(512, 2048),
+            candidate(page, 2 * page),
+            candidate(3 * page, 512),
+        ];
+        let span = next_hot_span(
+            &candidates,
+            u64::from(4 * page),
+            4 * DIRECT_IO_ALIGNMENT,
+            1024,
+        )
+        .unwrap();
+        assert_eq!(span.count, 2);
+        assert_eq!(span.aligned_end, u64::from(page));
+    }
+
+    #[test]
+    fn reclaim_skips_oversized_hot_reads_and_keeps_later_small_records() {
+        const MIB: usize = 1024 * 1024;
+        let (mut store, _directory) = runtime_store(
+            4 * MIB as u64,
+            RuntimeOptions {
+                append_shards: 2,
+                l1_capacity_bytes: 0,
+                stats: StatsOptions {
+                    activity_counters: true,
+                    ..Default::default()
+                },
+                ..RuntimeOptions::default()
+            },
+        );
+        let runtime = store.runtime().unwrap();
+        let keys: Vec<_> = (0_u64..)
+            .map(u64::to_le_bytes)
+            .filter(|key| {
+                runtime
+                    .regions()
+                    .append_shard(hash_key(runtime.data.hash_seed, key))
+                    == 0
+            })
+            .take(4)
+            .collect();
+        // The first record fits the 508 KiB budget despite its 512 KiB
+        // class. The second never fits, and the third fits only before the
+        // first rewrite. The last still fits in the remaining budget.
+        let sizes = [504 * 1024, 2 * MIB, 128 * 1024, 1024];
+        for (key, size) in keys.iter().zip(sizes) {
+            let value = vec![0x53; size];
+            eventually_admitted(|| runtime.put_l2(key, &value));
+        }
+        runtime.drain().unwrap();
+        for key in &keys {
+            for _ in 0..2 {
+                assert!(runtime.get(key).unwrap().is_some());
+            }
+        }
+
+        // Request a rotation without writing into the next Region or
+        // fencing the reinsert worker with a concurrent drain.
+        let rotate = vec![0; 4 * MIB - RECORD_HEADER_SIZE - keys[0].len()];
+        assert_eq!(
+            runtime.put_l2(&keys[0], &rotate).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stats = loop {
+            let stats = runtime.snapshot().reclaim;
+            if stats.reinsert_budget_filtered == 2 && stats.reinsert_records == 2 {
+                break stats;
+            }
+            assert!(Instant::now() < deadline, "reclaim stalled: {stats:?}");
+            thread::yield_now();
+        };
+        assert_eq!(stats.reinsert_budget_skipped, 0);
+        assert_eq!(stats.reinsert_skipped, 2);
+        assert_eq!(stats.index_entries_removed, 2);
+        assert!(
+            stats.bytes_read <= 512 * 1024 + 2 * DIRECT_IO_ALIGNMENT as u64,
+            "{stats:?}"
+        );
+        for (i, key) in keys.iter().enumerate() {
+            let hit = runtime.get(key).unwrap();
+            if i == 0 || i == 3 {
+                assert_eq!(hit.unwrap().value(), vec![0x53; sizes[i]]);
+            } else {
+                assert!(hit.is_none());
+            }
+        }
+        store.close_fast().unwrap();
     }
 
     #[test]

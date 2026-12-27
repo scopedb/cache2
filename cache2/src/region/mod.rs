@@ -245,6 +245,7 @@ pub struct RegionReclaimStats {
     pub reinsert_bytes: u64,
     pub reinsert_skipped: u64,
     pub reinsert_budget_skipped: u64,
+    pub reinsert_budget_filtered: u64,
 }
 
 pub struct RegionReinsertRecord<'a> {

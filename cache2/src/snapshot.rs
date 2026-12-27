@@ -251,7 +251,7 @@ pub struct CacheReclaimSnapshot {
     pub bytes_read: u64,
     /// Encoded records examined during reclaim.
     pub records_scanned: u64,
-    /// Current index mappings removed as cold during reclaim.
+    /// Current index mappings removed during reclaim without rewriting them.
     pub index_entries_removed: u64,
     /// Referenced records physically rewritten during reclaim.
     pub reinsert_records: u64,
@@ -261,6 +261,10 @@ pub struct CacheReclaimSnapshot {
     pub reinsert_skipped: u64,
     /// Valid referenced records dropped specifically because the byte budget was exhausted.
     pub reinsert_budget_skipped: u64,
+    /// Hot records excluded before payload validation because their footer size
+    /// class exceeds the remaining rewrite budget. Included in `reinsert_skipped`
+    /// and separate from `reinsert_budget_skipped`.
+    pub reinsert_budget_filtered: u64,
 }
 
 /// Current L1 occupancy and fixed metadata footprint.

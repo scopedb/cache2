@@ -41,11 +41,13 @@ use crate::memory::HIGH_HIT_RATE_L1_ENTRY_LIMIT;
 use crate::memory::MEMORY_ENTRY_OVERHEAD_BYTES;
 use crate::region::index::packed::MAX_PACKED_REGION_COUNT;
 use crate::region::index::packed::MAX_PACKED_REGION_SIZE;
+use crate::region::record::MAX_KEY_SIZE;
 
 const MIB: usize = 1024 * 1024;
 const TIB: u64 = 1024 * 1024 * 1024 * 1024;
 const DEFAULT_CONCURRENCY: usize = 16;
 const TIGHT_MEMORY_THRESHOLD_BYTES: usize = 128 * MIB;
+const REGION_BUDGET_DIVISOR: usize = 8;
 const MULTI_RECLAIM_CAPACITY_THRESHOLD_BYTES: u64 = 3 * TIB;
 const MAX_L1_MEMORY_PERCENT: u8 = 80;
 const DEFAULT_L1_MEMORY_PERCENT: u8 = 25;
@@ -80,7 +82,8 @@ pub struct SizingOptions {
     pub memory_budget_bytes: usize,
     /// Expected average key size in bytes (at most 4 KiB). Defaults to 32.
     pub avg_key_bytes: usize,
-    /// Expected average value size in bytes. Defaults to 16 KiB.
+    /// Expected average value size in bytes, used to estimate index density.
+    /// Defaults to 16 KiB. Larger records must still fit in one Region.
     pub avg_value_bytes: usize,
     /// Expected peak concurrent L2 operations. Defaults to 16.
     pub concurrency: usize,
@@ -169,6 +172,10 @@ impl CacheConfig {
     /// - `config.minimum_memory_bytes() <= config.runtime().managed_memory_limit_bytes <=
     ///   sizing.memory_budget_bytes`
     ///
+    /// Sizing compares usable L2 layouts before adding append shards and
+    /// reclaim workers. Increasing memory can change the Region size and
+    /// therefore the space left over after allocating whole Regions.
+    ///
     /// # Errors
     ///
     /// Returns [`ErrorOperation::BuildConfig`] with
@@ -234,154 +241,130 @@ fn plan_inner(sizing: SizingOptions) -> io::Result<CacheConfig> {
     } else {
         record_bytes
     };
-    let tight = sizing.memory_budget_bytes <= TIGHT_MEMORY_THRESHOLD_BYTES;
     let smallest_preferred_region = REGION_SIZE_LADDER
         .into_iter()
         .rev()
         .find(|&size| size >= preferred_min_region)
         .unwrap_or(MAX_PACKED_REGION_SIZE);
-    let max_preferred_region =
-        ((sizing.memory_budget_bytes as u64) / 8).max(smallest_preferred_region);
-    let preferred_headroom = if tight {
-        (4 * MIB).min(sizing.memory_budget_bytes / 8)
-    } else {
-        0
-    };
-
-    // Pass 1: full Format v2 index density, >= 2 records per Region, balanced Region cap.
-    if let Some(config) = search_candidates(
-        sizing,
-        record_bytes,
-        data_stride,
-        preferred_min_region,
-        max_preferred_region,
-        tight,
-        preferred_headroom,
-    ) {
-        return Ok(config);
-    }
-
-    // Pass 2: relax Region cap and allow single-record Regions down to `record_bytes`.
-    if let Some(config) = search_candidates(
-        sizing,
-        record_bytes,
-        data_stride,
-        record_bytes,
-        MAX_PACKED_REGION_SIZE,
-        tight,
-        0,
-    ) {
-        return Ok(config);
-    }
-
-    // Pass 3: step down to tight POSIX workers and immediate read admission.
-    if !tight
-        && let Some(config) = search_candidates(
+    let search = |compact: bool, memory: usize| {
+        let max_region = ((memory as u64).min(sizing.disk_budget_bytes)
+            / REGION_BUDGET_DIVISOR as u64)
+            .max(smallest_preferred_region);
+        search_candidates(
             sizing,
             record_bytes,
             data_stride,
-            record_bytes,
-            MAX_PACKED_REGION_SIZE,
-            true,
-            0,
+            max_region,
+            compact,
+            memory,
         )
+    };
+    let memory = sizing.memory_budget_bytes;
+    if memory > TIGHT_MEMORY_THRESHOLD_BYTES
+        && let Some(standard) = search(false, memory)
     {
-        return Ok(config);
+        // Keep a viable low-memory layout until the larger pools can support
+        // it. Cap this comparison at the transition so extra memory can grow
+        // the pools instead of perpetually favoring fewer workers.
+        let transition = TIGHT_MEMORY_THRESHOLD_BYTES
+            .max(REGION_BUDGET_DIVISOR * smallest_preferred_region as usize);
+        // A smaller Region can fill the same disk but hold fewer large
+        // values. Full-density slot counts capture that difference.
+        let compact_region_limit = (transition / REGION_BUDGET_DIVISOR) as u64;
+        if (!disk_full(sizing, standard.storage())
+            || standard.storage().region_size_bytes() < compact_region_limit)
+            && let Some(compact) = search(true, memory.min(transition))
+            && compact.storage().index_slots() > standard.storage().index_slots()
+        {
+            return Ok(compact);
+        }
+        return Ok(standard);
     }
+    search(true, memory).ok_or_else(|| {
+        invalid_config("disk and memory budgets are below the minimum viable cache footprint")
+    })
+}
 
-    Err(invalid_config(
-        "disk and memory budgets are below the minimum viable cache footprint",
-    ))
+fn disk_full(sizing: SizingOptions, storage: &StorageLayout) -> bool {
+    sizing.disk_budget_bytes - storage.peak_disk_bytes() < storage.region_size_bytes()
 }
 
 fn search_candidates(
     sizing: SizingOptions,
     record_bytes: u64,
     data_stride: u64,
-    min_region_size: u64,
     max_region_size: u64,
     tight_topology: bool,
-    extra_spare_bytes: usize,
+    storage_memory: usize,
 ) -> Option<CacheConfig> {
-    let (target_read, target_write, target_shards, read_admission) = if tight_topology {
+    let (read_workers, write_workers, target_shards, read_admission) = if tight_topology {
         (2_usize, 1_usize, 4_u32, ReadAdmission::Immediate)
     } else {
-        let read_workers = sizing.concurrency.clamp(4, 32);
-        let write_workers = (sizing.concurrency / 4).clamp(2, 8);
-        let target_shards = (sizing.concurrency / 4).clamp(1, 8) as u32;
         (
-            read_workers,
-            write_workers,
-            target_shards,
+            sizing.concurrency.clamp(4, 32),
+            (sizing.concurrency / 4).clamp(2, 8),
+            (sizing.concurrency / 4).clamp(1, 8) as u32,
             ReadAdmission::Wait {
                 timeout: PLANNED_READ_WAIT_TIMEOUT,
                 max_waiters: Some(PLANNED_READ_MAX_WAITERS),
             },
         )
     };
-
-    let shard_ladder = shard_candidates(target_shards);
-    let multi_reclaim_shards = shard_candidates(target_shards.max(2));
-
-    for region_size in REGION_SIZE_LADDER {
-        if region_size < min_region_size || region_size > max_region_size {
-            continue;
-        }
+    let posix = PosixIoOptions {
+        read_workers,
+        write_workers,
+        reclaim_workers: 1,
+    };
+    let build = |region_size| {
         let entries_per_region = estimate_region_entries(region_size, record_bytes, data_stride);
-        if entries_per_region == 0 {
+        try_build_candidate(
+            sizing,
+            region_size,
+            entries_per_region,
+            data_stride,
+            target_shards,
+            posix,
+            read_admission,
+            tight_topology,
+            storage_memory,
+        )
+    };
+    let mut best: Option<CacheConfig> = None;
+    for region_size in REGION_SIZE_LADDER {
+        if region_size < record_bytes || region_size > max_region_size {
             continue;
         }
-        if !tight_topology {
-            for &append_shards in &multi_reclaim_shards {
-                if append_shards < 2 {
-                    continue;
-                }
-                let posix = PosixIoOptions {
-                    read_workers: target_read,
-                    write_workers: target_write,
-                    reclaim_workers: 2,
-                };
-                if let Some(config) = try_build_candidate(
-                    sizing,
-                    region_size,
-                    entries_per_region,
-                    data_stride,
-                    append_shards,
-                    posix,
-                    read_admission,
-                    tight_topology,
-                    extra_spare_bytes,
-                ) && config.storage().capacity_bytes() >= MULTI_RECLAIM_CAPACITY_THRESHOLD_BYTES
-                {
-                    return Some(config);
-                }
-            }
+        let Some(config) = build(region_size) else {
+            continue;
+        };
+        let storage = config.storage();
+        // Prefer large Regions on ties.
+        if best
+            .as_ref()
+            .is_some_and(|current| storage.capacity_bytes() <= current.storage().capacity_bytes())
+        {
+            continue;
         }
-        for &append_shards in &shard_ladder {
-            if append_shards == 0 {
-                continue;
-            }
-            let posix = PosixIoOptions {
-                read_workers: target_read,
-                write_workers: target_write,
-                reclaim_workers: 1,
-            };
-            if let Some(config) = try_build_candidate(
-                sizing,
-                region_size,
-                entries_per_region,
-                data_stride,
-                append_shards,
-                posix,
-                read_admission,
-                tight_topology,
-                extra_spare_bytes,
-            ) {
-                return Some(config);
-            }
+        if !disk_full(sizing, storage) {
+            best = Some(config);
+            continue;
         }
+
+        // A disk-limited 8 MiB Region would reject an 8 MiB chunk. Use tail
+        // space for the key and header if we can keep every Region and shard.
+        let memory_cap = (storage_memory / REGION_BUDGET_DIVISOR) as u64;
+        if sizing.disk_budget_bytes < storage_memory as u64
+            && let Ok((_, padded)) = format_v2_record_stride(MAX_KEY_SIZE, region_size as usize)
+            && padded <= memory_cap.min(MAX_PACKED_REGION_SIZE)
+            && let Some(larger) = build(padded)
+            && larger.storage().region_count() == storage.region_count()
+            && larger.runtime().append_shards >= config.runtime().append_shards
+        {
+            return Some(larger);
+        }
+        return Some(config);
     }
-    None
+    best
 }
 
 const fn shard_candidates(target: u32) -> [u32; 4] {
@@ -415,13 +398,15 @@ fn try_build_candidate(
     region_size: u64,
     entries_per_region: u64,
     data_stride: u64,
-    append_shards: u32,
+    target_shards: u32,
     posix: PosixIoOptions,
     read_admission: ReadAdmission,
     tight_topology: bool,
-    extra_spare_bytes: usize,
+    storage_memory: usize,
 ) -> Option<CacheConfig> {
-    let min_regions = append_shards.checked_add(1)?.max(2);
+    // One append shard and one reclaimer give the capacity ceiling at
+    // this read depth. Additional workers must fit the same storage.
+    let min_regions = 2;
     let max_regions = u32::try_from(
         (sizing.disk_budget_bytes / region_size).min(u64::from(MAX_PACKED_REGION_COUNT)),
     )
@@ -437,7 +422,7 @@ fn try_build_candidate(
         io_mode: sizing.io_mode,
         read_admission,
         cache_policy: CachePolicy::LowLatency,
-        append_shards,
+        append_shards: 1,
         l1_capacity_bytes: 0,
         l1_shards: 1,
         managed_memory_limit_bytes: sizing.memory_budget_bytes,
@@ -452,11 +437,22 @@ fn try_build_candidate(
         posix.read_workers,
         read_admission,
     );
-    let required_spare = required_read_headroom.max(extra_spare_bytes);
+    // Grow the optional tight-budget cushion from genuinely spare memory.
+    // Applying it all at once as soon as a layout fits creates a capacity cliff.
+    let cushion = if storage_memory <= TIGHT_MEMORY_THRESHOLD_BYTES && entries_per_region > 1 {
+        let minimum = build_storage_for_regions(region_size, min_regions, entries_per_region)?;
+        let floor = CacheConfig::new(minimum, base_runtime.clone())
+            .ok()?
+            .minimum_memory_bytes();
+        (storage_memory.checked_sub(floor)? / 8).min(4 * MIB)
+    } else {
+        0
+    };
+    let required_spare = required_read_headroom.max(cushion);
 
-    let (storage, base_config) = max_feasible_storage(
+    let base = max_feasible_storage(
         sizing.disk_budget_bytes,
-        sizing.memory_budget_bytes,
+        storage_memory,
         region_size,
         min_regions,
         max_regions,
@@ -465,17 +461,55 @@ fn try_build_candidate(
         required_spare,
     )?;
 
+    let config = fit_workers(base, posix, target_shards, tight_topology, required_spare);
     Some(attach_l1(
         sizing,
-        storage,
-        base_runtime,
-        base_config,
-        region_size,
+        config,
         data_stride,
         posix.read_workers,
         required_read_headroom,
         tight_topology,
     ))
+}
+
+/// Tries the preferred worker counts without shrinking the chosen layout.
+fn fit_workers(
+    base: CacheConfig,
+    posix: PosixIoOptions,
+    target_shards: u32,
+    tight_topology: bool,
+    required_spare: usize,
+) -> CacheConfig {
+    let storage = base.storage();
+    let max_reclaim =
+        if !tight_topology && storage.capacity_bytes() >= MULTI_RECLAIM_CAPACITY_THRESHOLD_BYTES {
+            2
+        } else {
+            1
+        };
+    for reclaim_workers in (1..=max_reclaim).rev() {
+        let min_shards = reclaim_workers as u32;
+        for append_shards in shard_candidates(target_shards.max(min_shards)) {
+            if append_shards <= 1 {
+                break;
+            }
+            let runtime = RuntimeOptions {
+                io_engine: IoEngineOptions::Posix(PosixIoOptions {
+                    reclaim_workers,
+                    ..posix
+                }),
+                append_shards,
+                ..base.runtime().clone()
+            };
+            if let Ok(config) = CacheConfig::new(storage.clone(), runtime)
+                && config.runtime().managed_memory_limit_bytes - config.minimum_memory_bytes()
+                    >= required_spare
+            {
+                return config;
+            }
+        }
+    }
+    base
 }
 
 fn required_dynamic_read_headroom(
@@ -523,22 +557,22 @@ fn max_feasible_storage(
     entries_per_region: u64,
     base_runtime: &RuntimeOptions,
     required_spare_bytes: usize,
-) -> Option<(StorageLayout, CacheConfig)> {
+) -> Option<CacheConfig> {
     let mut lo = min_regions;
     let mut hi = max_regions;
-    let mut best: Option<(StorageLayout, CacheConfig)> = None;
+    let mut best = None;
 
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
         let feasible = build_storage_for_regions(region_size, mid, entries_per_region)
             .filter(|layout| layout.peak_disk_bytes() <= disk_budget_bytes)
             .and_then(|layout| {
-                let config = CacheConfig::new(layout.clone(), base_runtime.clone()).ok()?;
-                let spare = memory_budget_bytes.saturating_sub(config.minimum_memory_bytes());
-                (spare >= required_spare_bytes).then_some((layout, config))
+                let config = CacheConfig::new(layout, base_runtime.clone()).ok()?;
+                let spare = memory_budget_bytes.checked_sub(config.minimum_memory_bytes())?;
+                (spare >= required_spare_bytes).then_some(config)
             });
-        if let Some(pair) = feasible {
-            best = Some(pair);
+        if let Some(config) = feasible {
+            best = Some(config);
             if mid == u32::MAX {
                 break;
             }
@@ -566,21 +600,16 @@ fn build_storage_for_regions(
     StorageLayout::new(capacity_bytes, region_size, index_slots).ok()
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal pure L1 sizing helper keeps budget inputs explicit"
-)]
 fn attach_l1(
     sizing: SizingOptions,
-    storage: StorageLayout,
-    base_runtime: RuntimeOptions,
     base_config: CacheConfig,
-    region_size: u64,
     data_stride: u64,
     read_workers: usize,
     required_read_headroom: usize,
     tight_topology: bool,
 ) -> CacheConfig {
+    let storage = base_config.storage();
+    let region_size = storage.region_size_bytes();
     let spare_memory = sizing
         .memory_budget_bytes
         .saturating_sub(base_config.minimum_memory_bytes());
@@ -659,7 +688,7 @@ fn attach_l1(
             } else {
                 CachePolicy::LowLatency
             },
-            ..base_runtime.clone()
+            ..base_config.runtime().clone()
         };
 
         if let Ok(config) = CacheConfig::new(storage.clone(), runtime)
@@ -791,6 +820,65 @@ mod tests {
                     reclaim_workers: 1,
                 })
             );
+        }
+    }
+
+    #[test]
+    fn increasing_memory_preserves_capacity_up_to_whole_region_rounding() {
+        for (disk, value, concurrency) in [
+            (500 * GIB, 64 * 1024, 16),
+            (TIB, 16 * 1024, 32),
+            (4 * TIB, 256 * 1024, 16),
+            (4 * TIB, 4 * MIB, 16),
+            (4 * TIB, 16 * MIB, 16),
+        ] {
+            let mut previous = 0;
+            for memory_mib in [
+                112, 128, 129, 144, 152, 160, 176, 192, 224, 255, 256, 304, 320, 384, 512,
+            ] {
+                let sizing = SizingOptions::new(disk, memory_mib * MIB)
+                    .avg_value_bytes(value)
+                    .concurrency(concurrency)
+                    .io_mode(IoMode::Buffered);
+                let config = CacheConfig::plan(sizing).unwrap();
+                assert_invariants(sizing, &config);
+                let storage = config.storage();
+                let capacity = storage.capacity_bytes();
+                // Disk rounding can account for less than one Region.
+                if capacity < previous {
+                    assert!(
+                        previous - capacity < storage.region_size_bytes()
+                            && disk - storage.peak_disk_bytes() < storage.region_size_bytes(),
+                        "{memory_mib} MiB, value={value}: capacity fell from {previous} to {capacity}"
+                    );
+                }
+                previous = capacity;
+            }
+        }
+    }
+
+    #[test]
+    fn tight_budget_growth_preserves_the_estimated_working_set() {
+        for (disk, value, concurrency, before, after) in [
+            (500 * GIB, 64 * 1024, 16, 14, 15),
+            (4 * TIB, 16 * MIB, 16, 106, 107),
+            (TIB, 8 * MIB, 16, 128, 129),
+            (TIB, 2 * MIB, 32, 128, 129),
+        ] {
+            let plan = |memory_mib| {
+                let sizing = SizingOptions::new(disk, memory_mib * MIB)
+                    .avg_value_bytes(value)
+                    .concurrency(concurrency)
+                    .io_mode(IoMode::Buffered);
+                let config = CacheConfig::plan(sizing).unwrap();
+                assert_invariants(sizing, &config);
+                config
+            };
+            let smaller = plan(before);
+            let larger = plan(after);
+            // Smaller Regions can consume more disk while holding fewer
+            // values. Compare the full-density entry counts as well.
+            assert!(larger.storage().index_slots() >= smaller.storage().index_slots());
         }
     }
 

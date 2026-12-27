@@ -56,6 +56,7 @@ pub struct RuntimeMetrics {
     reclaim_reinsert_bytes: AtomicU64,
     reclaim_reinsert_skipped: AtomicU64,
     reclaim_reinsert_budget_skipped: AtomicU64,
+    reclaim_reinsert_budget_filtered: AtomicU64,
 }
 
 #[derive(Default)]
@@ -108,6 +109,7 @@ impl RuntimeMetrics {
             reclaim_reinsert_bytes: AtomicU64::new(0),
             reclaim_reinsert_skipped: AtomicU64::new(0),
             reclaim_reinsert_budget_skipped: AtomicU64::new(0),
+            reclaim_reinsert_budget_filtered: AtomicU64::new(0),
         })
     }
 
@@ -157,6 +159,8 @@ impl RuntimeMetrics {
             .fetch_add(stats.reinsert_skipped, Ordering::Relaxed);
         self.reclaim_reinsert_budget_skipped
             .fetch_add(stats.reinsert_budget_skipped, Ordering::Relaxed);
+        self.reclaim_reinsert_budget_filtered
+            .fetch_add(stats.reinsert_budget_filtered, Ordering::Relaxed);
     }
 
     pub fn snapshot(
@@ -238,6 +242,9 @@ impl RuntimeMetrics {
                 reinsert_skipped: self.reclaim_reinsert_skipped.load(Ordering::Relaxed),
                 reinsert_budget_skipped: self
                     .reclaim_reinsert_budget_skipped
+                    .load(Ordering::Relaxed),
+                reinsert_budget_filtered: self
+                    .reclaim_reinsert_budget_filtered
                     .load(Ordering::Relaxed),
             },
             managed_memory_bytes: memory.current_bytes,

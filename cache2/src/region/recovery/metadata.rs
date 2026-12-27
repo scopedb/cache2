@@ -1246,7 +1246,7 @@ mod tests {
                 image_identity: id(4),
                 image_generation: 5,
                 storage_fingerprint: 6,
-                index_slots: 508,
+                index_slots: 1008,
                 index_page_count: 2,
                 region_size: 32 * 1024 * 1024,
                 region_count: 4,
@@ -1307,7 +1307,7 @@ mod tests {
                     first_index_page: 1,
                     index_page_count: 1,
                     first_slot: 504,
-                    slot_count: 4,
+                    slot_count: 504,
                     physical_value_slots: 1,
                     physical_deleted_slots: 0,
                 },
@@ -1384,6 +1384,27 @@ mod tests {
         let encoded = expected.encode().unwrap();
         let golden = assert_golden(&encoded, include_str!("format_v2/region_metadata.golden"));
         assert_eq!(RegionMetadata::decode(&golden).unwrap(), expected);
+    }
+
+    #[test]
+    fn recovery_rejects_an_independently_routed_partial_index_page() {
+        let mut encoded = sample_with_index_slots(2 * INDEX_IMAGE_SLOTS_PER_PAGE)
+            .encode()
+            .unwrap();
+        let root = page_mut(&mut encoded, 0).unwrap();
+        // Earlier images routed half the hashes to a four-slot final page.
+        put_u64(
+            page_payload_mut(root, 0, REGION_METADATA_ROOT_SIZE),
+            ROOT_INDEX_SLOTS_OFFSET,
+            INDEX_IMAGE_SLOTS_PER_PAGE as u64 + 4,
+        );
+        finish_page(root);
+        assert_eq!(
+            RegionMetadata::decode_owned(encoded),
+            Err(RegionMetadataError::InvalidField(
+                "canonical_partition_directory"
+            ))
+        );
     }
 
     #[test]

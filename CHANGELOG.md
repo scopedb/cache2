@@ -12,6 +12,7 @@
 
 ### Bug fixes
 
+- Avoid premature L2 evictions when a small final index page would otherwise receive as many keys as a full page.
 - Preserve unrelated files at the `.state`, `.image`, and `.image.next` paths. Opening a cache rejects unrecognized nonzero sidecars with `InvalidInput` and locked files with `Busy`. A conflicting image path created after open makes `close_warm` fail with `Busy`.
 
 ## v0.7.0
@@ -24,7 +25,7 @@
 
 ### New features
 
-- Add pure deterministic `CacheConfig::plan(SizingOptions)` sizing from explicit disk and managed-memory budgets without host probing, enforcing both `StorageLayout::peak_disk_bytes()` and `RuntimeOptions::managed_memory_limit_bytes`, supporting tight container step-down, multi-TB NVMe defaults, and `SizingOptions::without_l1()` pure NVMe block-cache mode.
+- Add deterministic `CacheConfig::plan(SizingOptions)` sizing from explicit disk and managed-memory budgets without host probing. It reserves read headroom, compares L2 capacity across Region sizes, and adds append shards and reclaim workers when the layout still fits. Use `SizingOptions::without_l1()` for a pure L2 cache.
 - Add `StorageOptions::with_entry_size(capacity_bytes, avg_key_bytes, avg_value_bytes)` and use Format v2 physical record density (including 4 KiB page alignment at `>= 64 KiB`, 16-byte footer entries, 64-byte footer trailers, and single-record footerless Regions) when `StorageOptions::expected_entries` is `None`. Without size hints, Regions too small for the default record count as one entry each.
 - Use `RuntimeOptions::high_hit_rate()` to trade additional cache work and a short L2 admission wait for fewer source reads. Set `RuntimeOptions::cache_policy` to `CachePolicy::HighHitRate` independently to keep immediate admission.
 - Unflushed `put` (including with `l1_capacity_bytes = 0`) and `put_l2` entries are immediately readable lock-free via active and flushing per-shard volatile MemTables with zero disk I/O (counted as `CacheTier::L2` / `l2_hits`), and `delete` appends volatile tombstones so reads stay linearizable across active, flushing, and indexed states; `drain()` is now a storage-flush and L2 index-publication barrier rather than a read-visibility prerequisite.
@@ -37,7 +38,7 @@
 ### Performance improvements
 
 - Make per-shard volatile MemTable lookups lock-free via a cache-line-padded packed atomic slot/epoch word and 64 cache-line-padded reader stripes, decouple L1 promotion from the reader guard, and replace flush-completion spin/yield waits with a Dekker sequentially consistent asynchronous last-reader spare-buffer drain (`15.3x` faster `AppendStaging::lookup_volatile` and `2.47x` faster end-to-end L1-disabled `CacheRuntime::get` on a 16-thread single-hot-shard microbenchmark).
-- Replace full-Region sequential reclaim scans with checksummed Region footers (`CRFTR`) so reclaiming cold sealed Regions performs a single footer read and zero payload disk reads, reading only sorted, gap-coalesced point spans for hot records eligible for reinsertion.
+- Use checksummed Region footers to reclaim cold records without reading their payloads. For hot records, reclaim skips additional reads when the smallest record in the size class exceeds the remaining rewrite budget. `CacheReclaimSnapshot::reinsert_budget_filtered` counts these skips separately from records rejected after validation.
 - Shrink fixed per-reclaimer buffers from `region_size` (up to 32 MiB) to `region_size.min(1 MiB)`, reserving transient managed buffers only for rare hot records exceeding 1 MiB.
 - Replace the fixed 4,096-record staging cap and 4 KiB per-flush record padding with two-ended MemTable layouts, eliminating artificial record caps and padding write amplification.
 - Skip full-Region zeroing on MemTable reset and scale per-shard volatile MemTable lookup buckets dynamically with Region size (`256..=65,536` buckets, `32 KiB` at 32 MiB Regions), cutting rotation CPU overhead and small-Region staging memory.

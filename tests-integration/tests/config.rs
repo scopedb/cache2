@@ -403,6 +403,33 @@ fn default_index_scales_with_regions_smaller_than_the_default_entry() {
 }
 
 #[test]
+fn planning_preserves_large_value_capacity_when_growing_the_io_pools() {
+    const DISK: u64 = 1 << 40;
+    for memory_mib in [128, 129, 144, 160, 208, 224, 256, 320] {
+        let sizing = SizingOptions::new(DISK, memory_mib << 20)
+            .avg_value_bytes(4 << 20)
+            .concurrency(16);
+        let config = CacheConfig::plan(sizing).unwrap();
+        let storage = config.storage();
+        assert!(storage.peak_disk_bytes() <= DISK);
+        assert!(
+            DISK - storage.capacity_bytes() <= storage.region_size_bytes(),
+            "{memory_mib} MiB left most of the disk unused: {storage:?}"
+        );
+        if memory_mib > 128 {
+            assert!(matches!(
+                config.runtime().read_admission,
+                ReadAdmission::Wait { .. }
+            ));
+            let IoEngineOptions::Posix(io) = config.runtime().io_engine else {
+                panic!("expected a POSIX pool");
+            };
+            assert_eq!((io.read_workers, io.write_workers), (16, 4));
+        }
+    }
+}
+
+#[test]
 fn config_plan_satisfies_budgets_across_small_and_multi_tb_matrix() {
     const MIB: usize = 1024 * 1024;
     const GIB: u64 = 1024 * 1024 * 1024;

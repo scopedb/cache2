@@ -30,10 +30,11 @@
 //! tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 //! ```
 //!
-//! Build a storage layout, combine it with runtime options, and open a cache
-//! file. This example reserves 1 GiB of Region capacity plus metadata and
-//! recovery space. The parent directory must exist, and the filesystem must
-//! support physical file preallocation.
+//! This example allows 1 GiB for all cache files and 128 MiB of managed memory.
+//! Replace the 64 KiB average with your workload's average value size. The
+//! planner sizes the index and partitions it automatically. The parent
+//! directory must exist, and the filesystem must support physical file
+//! preallocation.
 //!
 //! Run this example in a dedicated directory. In addition to `cache.data`,
 //! reserve `cache.data.state`, `cache.data.image`, and `cache.data.image.next`
@@ -44,13 +45,12 @@
 //! use cache2::CacheConfig;
 //! use cache2::Error;
 //! use cache2::ErrorKind;
-//! use cache2::RuntimeOptions;
-//! use cache2::StorageOptions;
+//! use cache2::SizingOptions;
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Error> {
-//!     let storage = StorageOptions::new(1024 * 1024 * 1024).build()?;
-//!     let config = CacheConfig::new(storage, RuntimeOptions::default())?;
+//!     let sizing = SizingOptions::new(1 << 30, 128 << 20).avg_value_bytes(64 * 1024);
+//!     let config = CacheConfig::plan(sizing)?;
 //!     let cache = Cache::open("cache.data", config).await?;
 //!
 //!     // Fill with bytes already obtained from the authoritative source.

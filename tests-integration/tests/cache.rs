@@ -425,6 +425,46 @@ async fn small_regions_retain_distinct_l2_entries_with_implicit_index_sizing() {
 }
 
 #[tokio::test]
+async fn partial_index_pages_retain_l2_entries_across_warm_reopen() {
+    async fn retained_keys(cache: &Cache, records: u64) -> Vec<u64> {
+        let mut retained = Vec::new();
+        for key in 0..records {
+            if let Some(hit) = cache.get(key.to_le_bytes()).await.unwrap() {
+                assert_eq!(hit.as_ref(), key.to_le_bytes());
+                retained.push(key);
+            }
+        }
+        retained
+    }
+
+    for (expected_entries, records) in [(254, 250_u64), (758, 750)] {
+        let files = TestCache::new("partial-index-page");
+        let mut storage = StorageOptions::new(8 * 1024 * 1024);
+        storage.region_size_bytes = 1024 * 1024;
+        storage.expected_entries = Some(expected_entries);
+        let mut runtime = test_runtime_options(1, 1);
+        runtime.l1_capacity_bytes = 0;
+        let config = CacheConfig::new(storage.build().unwrap(), runtime).unwrap();
+        let cache = Cache::open(&files.data, config.clone()).await.unwrap();
+        for key in 0..records {
+            eventually_admitted(|| cache.put_l2(key.to_le_bytes(), key.to_le_bytes()));
+        }
+        cache.drain().await.unwrap();
+        assert_eq!(cache.snapshot().unwrap().reclaim.regions, 0);
+        let retained = retained_keys(&cache, records).await;
+        // Allow bounded-probe collisions, but never lose a quarter or half
+        // of this working set to a partition with just four slots.
+        assert!(retained.len() as u64 >= records * 95 / 100);
+        cache.close_warm().await.unwrap();
+
+        let reopened = Cache::open(&files.data, config).await.unwrap();
+        assert_eq!(reopened.startup_mode(), StartupMode::Warm);
+        assert_eq!(retained_keys(&reopened, records).await, retained);
+        reopened.close_fast().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn l2_only_put_survives_warm_recovery() {
     let files = TestCache::new("l2-only-warm-recovery");
     let cache = Cache::open(&files.data, test_config(2)).await.unwrap();
@@ -1062,6 +1102,41 @@ async fn reported_peak_disk_bytes_covers_atomic_warm_publication() {
     .sum::<u64>();
 
     assert_eq!(logical_bytes, peak_disk_bytes);
+}
+
+#[tokio::test]
+async fn planned_small_cache_can_store_a_large_chunk_among_small_values() {
+    const LARGE: usize = 8 * 1024 * 1024;
+    let files = TestCache::new("planned-mixed-values");
+    let sizing = SizingOptions::new(64 << 20, 128 << 20)
+        .avg_value_bytes((99 * 4096 + LARGE) / 100)
+        .without_l1()
+        .io_mode(IoMode::Buffered);
+    let config = CacheConfig::plan(sizing).unwrap();
+    assert!(config.storage().peak_disk_bytes() <= sizing.disk_budget_bytes);
+    assert!(config.minimum_memory_bytes() <= sizing.memory_budget_bytes);
+    // Keep seven chunks while leaving room for a maximum-length key.
+    assert!(config.storage().capacity_bytes() >= 7 * LARGE as u64);
+    assert!(config.storage().index_slots() >= 2 * 100);
+    let cache = Cache::open(&files.data, config).await.unwrap();
+    let small = [0x31; 4096];
+    let large = vec![0x72; LARGE];
+    let long_key = [0x42; 4096];
+    for key in 0_u64..99 {
+        eventually_admitted(|| cache.put_l2(key.to_le_bytes(), small.as_slice()));
+    }
+    cache.drain().await.unwrap();
+    let first = cache.get(0_u64.to_le_bytes()).await.unwrap().unwrap();
+    assert_eq!(first.as_ref(), small);
+    drop(first);
+
+    // The large chunk can rotate the shard and reclaim earlier records.
+    eventually_admitted(|| cache.put_l2(long_key.as_slice(), &large));
+    cache.drain().await.unwrap();
+    let chunk = cache.get(long_key.as_slice()).await.unwrap().unwrap();
+    assert_eq!(chunk.as_ref(), large);
+    drop(chunk);
+    cache.close_fast().await.unwrap();
 }
 
 #[tokio::test]
