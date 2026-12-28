@@ -52,6 +52,7 @@ use crate::region::index::packed::MAX_INDEX_PARTITIONS;
 use crate::region::index::storage::ANONYMOUS_INDEX_BACKING_NAME;
 use crate::region::index::storage::INDEX_COPY_ON_WRITE;
 use crate::region::index::storage::IndexImageBinding;
+use crate::region::index::storage::IndexStorageError;
 use crate::region::index::storage::PartitionedIndexStorage;
 use crate::region::index::storage::WARM_INDEX_BACKING_NAME;
 use crate::region::index::storage::WARM_INDEX_RECOVERY_FAILURE_REASON;
@@ -681,6 +682,11 @@ impl<F: FileSystem> RegionPersistence<F> {
             &partition_stats,
         ) {
             Ok(index) => index,
+            // A failed mapping or allocation says nothing about the CLEAN
+            // image. Only a short image read is evidence of truncation.
+            Err(IndexStorageError::Io(error)) if error.kind() != io::ErrorKind::UnexpectedEof => {
+                return Err(error);
+            }
             Err(error) => {
                 self.log_cold_recovery_error(
                     WARM_INDEX_RECOVERY_FAILURE_REASON,

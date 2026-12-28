@@ -167,6 +167,10 @@ impl Cache {
     /// `.image`, and `.image.next` for this cache. Keep the files in a
     /// dedicated directory and leave them untouched while the cache is open.
     ///
+    /// A compatible clean image remains available for retry if index mapping
+    /// or runtime resource preparation fails. A failure while publishing the
+    /// new session state can still lead to a cold start.
+    ///
     /// # Errors
     ///
     /// Returns [`ErrorOperation::Open`] for file locking, recovery, allocation,
