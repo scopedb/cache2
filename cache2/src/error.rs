@@ -152,6 +152,24 @@ impl Error {
         self.operation
     }
 
+    /// Returns whether temporary pressure or contention warrants a bounded
+    /// retry with the same inputs.
+    ///
+    /// Returns `true` for [`ErrorKind::Overloaded`] and for [`ErrorKind::Busy`]
+    /// during [`ErrorOperation::Open`]. Both close operations are final even
+    /// on failure. Other errors may require intervention before trying again.
+    ///
+    /// Keep retries within the original deadline and preserve mutation order.
+    /// A retry is a new operation. Check
+    /// [`CacheHealth::is_terminal`](crate::CacheHealth::is_terminal) separately
+    /// to decide whether to replace an instance.
+    pub const fn is_retryable(&self) -> bool {
+        matches!(
+            (self.operation, self.kind),
+            (_, ErrorKind::Overloaded) | (ErrorOperation::Open, ErrorKind::Busy)
+        )
+    }
+
     /// Returns the underlying standard-library I/O error kind.
     ///
     /// Prefer [`Self::kind`] for application policy; reserve this method for
@@ -284,30 +302,29 @@ mod tests {
 
     #[test]
     fn request_pressure_and_open_contention_are_distinct() {
-        assert_eq!(
-            error(ErrorOperation::Put, io::ErrorKind::WouldBlock).kind(),
-            ErrorKind::Overloaded
-        );
-        assert_eq!(
-            error(ErrorOperation::Open, io::ErrorKind::WouldBlock).kind(),
-            ErrorKind::Busy
-        );
-        assert_eq!(
-            error(ErrorOperation::Snapshot, io::ErrorKind::WouldBlock).kind(),
-            ErrorKind::Internal
-        );
+        for (operation, kind, retryable) in [
+            (ErrorOperation::Put, ErrorKind::Overloaded, true),
+            (ErrorOperation::PutL2, ErrorKind::Overloaded, true),
+            (ErrorOperation::Delete, ErrorKind::Overloaded, true),
+            (ErrorOperation::Drain, ErrorKind::Overloaded, true),
+            (ErrorOperation::Open, ErrorKind::Busy, true),
+            (ErrorOperation::CloseWarm, ErrorKind::Busy, false),
+            (ErrorOperation::Snapshot, ErrorKind::Internal, false),
+        ] {
+            let failure = error(operation, io::ErrorKind::WouldBlock);
+            assert_eq!(failure.kind(), kind, "{operation}");
+            assert_eq!(failure.is_retryable(), retryable, "{operation}");
+        }
     }
 
     #[test]
     fn request_deadline_and_device_completion_timeout_are_distinct() {
-        assert_eq!(
-            error(ErrorOperation::Get, io::ErrorKind::TimedOut).kind(),
-            ErrorKind::Overloaded
-        );
-        assert_eq!(
-            error(ErrorOperation::Drain, io::ErrorKind::TimedOut).kind(),
-            ErrorKind::Io
-        );
+        let read = error(ErrorOperation::Get, io::ErrorKind::TimedOut);
+        assert_eq!(read.kind(), ErrorKind::Overloaded);
+        assert!(read.is_retryable());
+        let drain = error(ErrorOperation::Drain, io::ErrorKind::TimedOut);
+        assert_eq!(drain.kind(), ErrorKind::Io);
+        assert!(!drain.is_retryable());
     }
 
     #[test]
@@ -316,10 +333,9 @@ mod tests {
             error(ErrorOperation::Get, io::ErrorKind::OutOfMemory).kind(),
             ErrorKind::Overloaded
         );
-        assert_eq!(
-            error(ErrorOperation::Open, io::ErrorKind::OutOfMemory).kind(),
-            ErrorKind::ResourceExhausted
-        );
+        let open = error(ErrorOperation::Open, io::ErrorKind::OutOfMemory);
+        assert_eq!(open.kind(), ErrorKind::ResourceExhausted);
+        assert!(!open.is_retryable());
     }
 
     #[test]
@@ -332,7 +348,9 @@ mod tests {
             (io::ErrorKind::PermissionDenied, ErrorKind::Io),
             (io::ErrorKind::Other, ErrorKind::Internal),
         ] {
-            assert_eq!(error(ErrorOperation::Drain, io_kind).kind(), expected);
+            let failure = error(ErrorOperation::Drain, io_kind);
+            assert_eq!(failure.kind(), expected);
+            assert!(!failure.is_retryable());
         }
 
         assert_eq!(

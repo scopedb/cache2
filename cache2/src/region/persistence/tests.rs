@@ -2270,12 +2270,15 @@ fn every_prepublication_failure_leaves_no_selectable_clean_state() {
 }
 
 #[test]
-fn concrete_running_barrier_failures_abort_before_runtime_start() {
+fn running_barrier_failures_abort_prepared_workers_and_release_ownership() {
+    // An error before the first write preserves CLEAN. Once a RUNNING
+    // generation has been written, the failed open must not roll it back.
     let cases = [
         (
             FaultEvent::Write(WritePoint::State),
             1,
             FaultAction::Error(5),
+            StartupMode::Warm,
         ),
         (
             FaultEvent::Write(WritePoint::State),
@@ -2284,18 +2287,24 @@ fn concrete_running_barrier_failures_abort_before_runtime_start() {
                 bytes: 128,
                 raw_os_error: 5,
             },
+            StartupMode::Cold,
         ),
         (
             FaultEvent::Sync(SyncPoint::RunningState),
             1,
             FaultAction::Error(5),
+            StartupMode::Cold,
         ),
     ];
 
-    for (case, (event, occurrence, action)) in cases.into_iter().enumerate() {
+    for (event, occurrence, action, expected) in cases {
         let directory = TestDirectory::new("region");
         let index_slots = 8;
         let data = test_data_superblock();
+        let mut first = CacheSession::for_test(directory.paths.clone(), data, index_slots).unwrap();
+        eventually_admitted(|| first.put_value(b"key", b"value"));
+        first.close_warm().unwrap();
+        let before = fs::read(&directory.paths.data).unwrap();
         let (file_system, faults) = FaultFileSystem::new();
         faults.arm(event, occurrence, action);
         let opened = CacheSession::for_test_with_file_system(
@@ -2304,38 +2313,106 @@ fn concrete_running_barrier_failures_abort_before_runtime_start() {
             index_slots,
             file_system,
         );
-        assert!(opened.is_err(), "RUNNING barrier case {case}");
+        assert_eq!(opened.err().unwrap().raw_os_error(), Some(5));
         faults.assert_triggered();
-        assert!(
-            !faults.events().contains(&FaultEvent::CloneDataHandles),
-            "runtime paths must not be requested before RUNNING is durable"
-        );
-
-        let mut cold = CacheSession::for_test(directory.paths.clone(), data, index_slots).unwrap();
-        assert!(matches!(cold.startup(), StartupMode::Cold));
-        cold.close_fast().unwrap();
+        assert!(fs::read(&directory.paths.data).unwrap() == before);
+        let mut retry = CacheSession::for_test(directory.paths.clone(), data, index_slots).unwrap();
+        assert_eq!(retry.startup(), expected);
+        if expected == StartupMode::Warm {
+            assert_eq!(retry.get_value(b"key").unwrap().unwrap().value(), b"value");
+        }
+        retry.close_fast().unwrap();
     }
 }
 
 #[test]
-fn runtime_file_failure_after_running_releases_ownership_and_reopens_cold() {
+fn metadata_validation_distinguishes_corruption_from_scratch_exhaustion() {
+    assert!(
+        metadata_rejection_reason(RegionMetadataError::ChecksumMismatch, "metadata_invalid")
+            .is_ok()
+    );
+    let failure = metadata_rejection_reason(
+        RegionMetadataError::Allocation,
+        "append_shards_rebind_invalid",
+    )
+    .unwrap_err();
+    let error = from_io(ErrorOperation::Open, failure);
+    assert_eq!(error.kind(), ErrorKind::ResourceExhausted);
+    assert!(!error.is_retryable());
+}
+
+#[test]
+fn recovery_reads_and_handle_failures_preserve_the_clean_image_for_retry() {
     let directory = TestDirectory::new("region");
     let data = test_data_superblock();
+    let mut session = CacheSession::for_test(directory.paths.clone(), data, 8).unwrap();
+    eventually_admitted(|| session.put_value(b"key", b"value"));
+    session.close_warm().unwrap();
+    let state = fs::read(&directory.paths.state).unwrap();
+    let image = fs::read(&directory.paths.image).unwrap();
     let (file_system, faults) = FaultFileSystem::new();
-    faults.arm(FaultEvent::CloneDataHandles, 1, FaultAction::Error(5));
-    let opened =
-        CacheSession::for_test_with_file_system(directory.paths.clone(), data, 8, file_system);
-    assert_eq!(opened.err().unwrap().raw_os_error(), Some(5));
-    assert!(faults.events().contains(&FaultEvent::CloneDataHandles));
-    assert!(
-        faults
-            .events()
-            .contains(&FaultEvent::Sync(SyncPoint::RunningState))
-    );
+    let fail_open = |event, occurrence| {
+        faults.arm(event, occurrence, FaultAction::Error(5));
+        let opened = CacheSession::for_test_with_file_system(
+            directory.paths.clone(),
+            data,
+            8,
+            file_system.clone(),
+        );
+        faults.assert_triggered();
+        assert_eq!(opened.err().unwrap().raw_os_error(), Some(5));
+        assert!(fs::read(&directory.paths.state).unwrap() == state);
+        assert!(fs::read(&directory.paths.image).unwrap() == image);
+    };
+    // Stop after restoring the Active Regions, then fail each read in
+    // that recovery in turn without assuming a particular I/O count.
+    fail_open(FaultEvent::CloneDataHandles, 1);
+    let reads = faults
+        .events()
+        .iter()
+        .filter(|event| **event == FaultEvent::Read)
+        .count();
+    assert!(reads > 0);
+    for occurrence in 1..=reads {
+        fail_open(FaultEvent::Read, occurrence);
+    }
+    let mut retry = CacheSession::for_test(directory.paths.clone(), data, 8).unwrap();
+    assert_eq!(retry.startup(), StartupMode::Warm);
+    assert_eq!(retry.get_value(b"key").unwrap().unwrap().value(), b"value");
+    retry.close_fast().unwrap();
+}
 
-    let mut cold = CacheSession::for_test(directory.paths.clone(), data, 8).unwrap();
-    assert_eq!(cold.startup(), StartupMode::Cold);
-    cold.close_fast().unwrap();
+#[cfg(unix)]
+#[test]
+fn private_mapping_failure_does_not_reject_a_valid_image() {
+    let directory = TestDirectory::new("region");
+    let data = test_data_superblock();
+    let mut session = CacheSession::for_test(directory.paths.clone(), data, 8).unwrap();
+    eventually_admitted(|| session.put_value(b"key", b"value"));
+    session.close_warm().unwrap();
+
+    let mut persistence = RegionPersistence::new(directory.paths.clone(), data, OsFileSystem);
+    persistence.acquire_exclusive(IoMode::Buffered).unwrap();
+    let config = cache_config(data.geometry, 8, RuntimeOptions::default());
+    let InspectOutcome::Warm(mut image) = persistence.inspect_recovery(&config).unwrap() else {
+        panic!("expected a clean image");
+    };
+    // A write-only descriptor fails mmap without touching the image bytes.
+    image.file = File::options()
+        .write(true)
+        .open(&directory.paths.image)
+        .unwrap();
+    let error = persistence
+        .recover_regions(*image)
+        .err()
+        .expect("mapping must fail");
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    persistence.release_exclusive().unwrap();
+
+    let mut retry = CacheSession::for_test(directory.paths.clone(), data, 8).unwrap();
+    assert_eq!(retry.startup(), StartupMode::Warm);
+    assert_eq!(retry.get_value(b"key").unwrap().unwrap().value(), b"value");
+    retry.close_fast().unwrap();
 }
 
 #[test]

@@ -80,19 +80,21 @@ pub struct StatsOptions {
 
 impl Default for StatsOptions {
     fn default() -> Self {
-        Self {
-            activity_counters: false,
-            request_counters: false,
-            l1_latency: LatencyMode::Off,
-            l2_latency: LatencyMode::Off,
-            mutation_latency: LatencyMode::Off,
-            io_latency: false,
-            shards: 16,
-        }
+        Self::DEFAULT
     }
 }
 
 impl StatsOptions {
+    pub(crate) const DEFAULT: Self = Self {
+        activity_counters: false,
+        request_counters: false,
+        l1_latency: LatencyMode::Off,
+        l2_latency: LatencyMode::Off,
+        mutation_latency: LatencyMode::Off,
+        io_latency: false,
+        shards: 16,
+    };
+
     pub(crate) fn requests_enabled(self) -> bool {
         self.request_counters
             || self.l1_latency != LatencyMode::Off

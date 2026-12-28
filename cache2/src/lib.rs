@@ -43,7 +43,6 @@
 //! use cache2::Cache;
 //! use cache2::CacheConfig;
 //! use cache2::Error;
-//! use cache2::ErrorKind;
 //! use cache2::SizingOptions;
 //!
 //! #[tokio::main]
@@ -55,8 +54,8 @@
 //!     // Fill with bytes already obtained from the authoritative source.
 //!     match cache.put(b"chunk:42", b"cached bytes") {
 //!         Ok(_) => {}
-//!         Err(error) if error.kind() == ErrorKind::Overloaded => {
-//!             // Skipping a cache fill must not fail the application request.
+//!         Err(error) if error.is_retryable() => {
+//!             // Skip this optional fill while the cache is under pressure.
 //!         }
 //!         Err(error) => return Err(error),
 //!     }
@@ -90,7 +89,8 @@
 //! | Wait for publication | [`Cache::drain`] flushes accepted writes to storage and waits for L2 index publication; it is a persistence and index-publication barrier rather than a read-visibility requirement, and does not publish a restart image. |
 //!
 //! A miss and [`ErrorKind::Overloaded`] are expected outcomes of bounded
-//! resources. Fall through to the authoritative source or use a bounded retry.
+//! resources. Use [`Error::is_retryable`] to decide whether to try again
+//! within the original request deadline.
 //! The default [`ReadAdmission::Immediate`] turns read-engine or buffer pressure
 //! into a miss; [`ReadAdmission::Wait`] can instead return explicit overload.
 //! See [`Error`] for the classification table, handling policy, and diagnostic
@@ -112,6 +112,8 @@
 //! Use [`Cache::config`] to inspect the effective configuration.
 //! For mixed sizes, [`SizingOptions::avg_value_bytes`] guides index density
 //! and [`SizingOptions::max_value_bytes`] ensures that larger values fit.
+//! Use [`SizingOptions::stats`] to budget counters and latency histograms
+//! while keeping automatic layout reuse.
 //!
 //! For manual control, [`StorageOptions`] selects
 //! persistent capacity, Region size, and index size, and its
@@ -153,9 +155,9 @@
 //! - [`Cache::detailed_snapshot`] scans metadata for periodic diagnostics. Keep it off the request
 //!   path.
 //!
-//! Applications own metric export and the global `log` logger. Inspect
-//! [`CacheHealth`] to distinguish normal operation, background I/O recovery,
-//! and terminal failure.
+//! Applications own metric export and the global `log` logger. Use
+//! [`CacheHealth::is_terminal`] on the snapshot to identify instances that
+//! require replacement, even when reads return ordinary misses.
 //!
 //! # Platforms and optional features
 //!

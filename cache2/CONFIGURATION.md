@@ -37,7 +37,9 @@ If you know the average bytes per cached value, set `avg_value_bytes`. Using the
 
 For mixed sizes, use `.avg_value_bytes(4096).max_value_bytes(8 << 20)` when values average 4 KiB and can reach 8 MiB. The planner sizes the index from the average and leaves room in a Region for the largest value, a 4 KiB key, and record overhead. The maximum caps the average estimate when it is smaller than the supplied or default average. It applies only during sizing. Writes can still store larger values if the encoded record fits in a Region.
 
-The planner compares Region sizes from 32 MiB down to 2 MiB. For each size it finds the largest L2 layout that fits the disk budget, the full index, and the required read buffers. It adds append shards and reclaim workers only if they fit without shrinking that layout. A memory-limited cache may have one append shard even with many read workers. At 3 TiB and above the planner tries to fit two reclaim workers. Disk capacity is allocated in whole Regions, so changing the Region size can change the unused space at the end of the disk budget.
+The planner compares Region sizes from 32 MiB down to 2 MiB. For each size it finds the largest L2 layout that fits the disk budget, the full index, and the required read buffers. Disk capacity is allocated in whole Regions, so changing the Region size can change the unused space at the end of the disk budget.
+
+For a new or recovered layout, the planner estimates how many average-sized L2 reads fit with one append shard and one reclaim worker. It accounts for the indexed size class and I/O alignment, up to the requested concurrency and the selected read pool's capacity. Extra append shards, reclaim workers, and L1 must leave room for that batch. At 3 TiB and above the planner tries to fit two reclaim workers. A memory-limited cache may have one append shard even with many read workers. Larger records, retained values, and concurrent reclaim can still exhaust read memory.
 
 At or below 128 MiB the planner uses a smaller POSIX pool, `ReadAdmission::Immediate`, and no automatic L1. Above 128 MiB it normally selects `ReadAdmission::Wait` with a 2 ms timeout and up to 16 waiters. It can keep the smaller pool and immediate admission when moving to the larger pool would reduce the working set supported at the low-memory transition. Check `config.runtime()` for the resolved concurrency and admission mode. Budgets below the physical floor (about 12–13 MiB for small records) return `ErrorKind::InvalidInput`.
 
@@ -333,9 +335,20 @@ IOPOLL busy-polls completions and consumes CPU while requests are outstanding. I
 
 ### Statistics
 
-Health and managed-resource gauges are always available. Enable `RuntimeOptions::stats.activity_counters` while tuning to obtain cumulative request, index, L1, and I/O counters. Enabled counters add relaxed atomic work on active paths, so measure the overhead before leaving all activity statistics enabled in a latency-critical deployment.
+Use `SizingOptions::stats` to enable statistics while retaining automatic layout reuse. The planner includes recorder memory in the budget for both new and existing caches.
 
-`RuntimeOptions::stats` groups the independent controls: `request_counters` records all terminal public results; `l1_latency`, `l2_latency`, and `mutation_latency` independently select `LatencyMode::Off`, `Full`, or `Sampled { interval }`; `io_latency` records every engine completion by role; and `shards` selects a power of two from 1 through 64 (default 16). All collection is disabled by default. `activity_counters` does not enable request/latency recorders, and those recorders do not implicitly enable activity counters. Construct `RuntimeOptions::default()` and assign `options.stats` fields directly; `StatsOptions` is also non-exhaustive.
+```rust
+use cache2::{CacheConfig, SizingOptions, StatsOptions};
+
+let mut stats = StatsOptions::default();
+stats.activity_counters = true;
+stats.request_counters = true;
+let config = CacheConfig::plan(SizingOptions::new(1 << 30, 256 << 20).stats(stats))?;
+```
+
+With a manual layout, assign the same `StatsOptions` to `RuntimeOptions::stats`. Health and managed-resource gauges are always available. Enable `activity_counters` while tuning to obtain cumulative request, index, L1, and I/O counters. Enabled counters add relaxed atomic work on active paths, so measure the overhead before leaving all activity statistics enabled in a latency-critical deployment.
+
+All collection is disabled by default. Request and latency recording are independent of `activity_counters`. Use `request_counters` to record all terminal public results. The fields `l1_latency`, `l2_latency`, and `mutation_latency` independently select `LatencyMode::Off`, `Full`, or `Sampled { interval }`. Enable `io_latency` to record every engine completion by role. For `shards`, use a power of two from 1 through 64 (default 16).
 
 Request counters distinguish original L1/L2 hits, misses, accepted mutations, overload, invalid input, unavailable mutations, other errors and cancelled gets. Never-polled futures contribute nothing; cancelled durations are partial lifetimes. L1 timing covers successful L1 lookups from the first poll. L2 timing begins immediately after L1 miss and covers index lookup, admission waiting, I/O and promotion, excluding the initial L1 lookup; early misses before L1 lookup contribute only to request counters. L1 miss discards the L1 timer and makes an independent L2 sampling decision. Put timing ends at acceptance, not publication or durability. I/O timing reuses engine timestamps and covers slot reservation through terminal completion, including engine queueing rather than just device service. An I/O histogram may complete after its caller has cancelled.
 

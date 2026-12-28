@@ -14,7 +14,7 @@
 
 //! Owns one open cache session and orders restart recovery, execution, and close.
 //!
-//! RUNNING is durable before workers start. CLEAN is published only after
+//! RUNNING is durable before workers can process data. CLEAN is published only after
 //! mutation quiescence and a durable recovery image. Every terminal path
 //! releases file ownership unless an issued write still requires the lock.
 
@@ -88,8 +88,7 @@ impl<F: FileSystem> CacheSession<F> {
 
         let opened = (|| {
             let opened = persistence.open_regions(config)?;
-            persistence.publish_running()?;
-            let runtime = CacheRuntime::start(
+            let prepared = CacheRuntime::prepare(
                 Arc::new(opened.regions),
                 persistence.data_superblock()?,
                 persistence.clone_data_handles()?,
@@ -97,7 +96,8 @@ impl<F: FileSystem> CacheSession<F> {
                 opened.managed_memory,
                 opened.staging,
             )?;
-            Ok((runtime, opened.startup))
+            persistence.publish_running()?;
+            Ok((prepared.activate(), opened.startup))
         })();
 
         match opened {

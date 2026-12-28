@@ -136,7 +136,7 @@ impl PackedLocation {
 /// bound. Sizes through 1 KiB remain exact; classes above 64 KiB (`121..=255`)
 /// align strictly to 4 KiB page boundaries while keeping over-read below 7%
 /// across the complete 32 MiB Region limit.
-fn record_size_class(record_len: u32) -> Option<u8> {
+pub fn record_size_class(record_len: u32) -> Option<u8> {
     if record_len == 0
         || record_len > MAX_RECORD_LEN
         || !record_len.is_multiple_of(RECORD_LEN_ALIGNMENT)

@@ -39,6 +39,20 @@ pub enum CacheHealth {
     Failed,
 }
 
+impl CacheHealth {
+    /// Returns whether the instance needs replacement to resume normal service.
+    ///
+    /// [`Self::MissOnly`] and [`Self::Failed`] are terminal. An instance that
+    /// is recovering or draining can resume service without reopening.
+    /// Use [`Error::is_retryable`](crate::Error::is_retryable) for a failed request.
+    pub const fn is_terminal(self) -> bool {
+        match self {
+            Self::MissOnly | Self::Failed => true,
+            Self::Running | Self::Recovering | Self::Draining => false,
+        }
+    }
+}
+
 /// Admission pressure, independent of terminal cache health.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]

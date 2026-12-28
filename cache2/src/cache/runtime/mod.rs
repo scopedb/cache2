@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
@@ -441,6 +442,46 @@ struct RuntimeWorkers {
     state: Arc<RuntimeState>,
     append_workers: Vec<JoinHandle<io::Result<()>>>,
     reclaim_workers: Vec<JoinHandle<io::Result<()>>>,
+}
+
+/// Owns all startup resources while the previous CLEAN image is still valid.
+/// No request handle escapes and no append or reclaim work can run until
+/// the session has made both RUNNING slots durable.
+pub struct PreparedRuntime {
+    data: DataSuperblock,
+    workers: Option<RuntimeWorkers>,
+    activation: Arc<OnceLock<bool>>,
+}
+
+impl PreparedRuntime {
+    pub fn activate(mut self) -> CacheRuntime {
+        let workers = self.workers.take().expect("prepared workers");
+        let runtime = CacheRuntime {
+            data: self.data,
+            state: Arc::clone(&workers.state),
+            workers: Arc::new(Mutex::new(Some(workers))),
+        };
+        self.activation.set(true).expect("single activation");
+        runtime
+    }
+}
+
+impl Drop for PreparedRuntime {
+    fn drop(&mut self) {
+        let Some(workers) = self.workers.take() else {
+            return;
+        };
+        // A partial spawn or failed RUNNING barrier must release all file
+        // handles before the session unlocks, without draining or sealing.
+        self.activation.set(false).expect("unactivated workers");
+        for worker in workers
+            .append_workers
+            .into_iter()
+            .chain(workers.reclaim_workers)
+        {
+            let _ = worker.join();
+        }
+    }
 }
 
 struct RuntimeState {
@@ -894,14 +935,14 @@ impl CacheRuntime {
         &self.state.metrics.stats
     }
 
-    pub fn start(
+    pub fn prepare(
         regions: Arc<RegionStore>,
         data: DataSuperblock,
         handles: DataFileHandles,
         config: CacheConfig,
         managed_memory: ManagedMemory,
         staging: AppendStaging,
-    ) -> io::Result<Self> {
+    ) -> io::Result<PreparedRuntime> {
         // Recovery supplies independently validated metadata. It must still
         // match the configuration selected for this open.
         let storage = config.storage();
@@ -919,7 +960,7 @@ impl CacheRuntime {
         let reclaim_worker_count = IoPoolTopology::reclaim(options.io_engine).max_in_flight();
         regions.configure_reclaim_workers(reclaim_worker_count)?;
         regions.set_index_activity_counters_enabled(options.stats.activity_counters);
-        let workers = start_workers(
+        prepare_workers(
             regions,
             data,
             handles,
@@ -927,13 +968,7 @@ impl CacheRuntime {
             managed_memory,
             staging,
             reclaim_worker_count,
-        )?;
-        let state = Arc::clone(&workers.state);
-        Ok(Self {
-            data,
-            state,
-            workers: Arc::new(Mutex::new(Some(workers))),
-        })
+        )
     }
 
     pub fn start_close(&self) {
@@ -1707,28 +1742,19 @@ fn add_io_direction(aggregate: &mut CacheIoDirectionSnapshot, snapshot: CacheIoD
         .saturating_add(snapshot.request_time_ns);
 }
 
-fn abort_worker_start(
-    state: &RuntimeState,
-    append_workers: Vec<JoinHandle<io::Result<()>>>,
-    reclaim_workers: Vec<JoinHandle<io::Result<()>>>,
-) {
-    let _ = state.reclaim_control.stop();
-    for worker in reclaim_workers {
-        let _ = worker.join();
-    }
-    for shard in &state.append_controls {
-        let _ = shard.stop(false);
-    }
-    for worker in append_workers {
-        let _ = worker.join();
-    }
-    state.staging.close();
-    for engine in state.engines() {
-        let _ = engine.shutdown();
-    }
+fn spawn_paused_worker(
+    activation: &Arc<OnceLock<bool>>,
+    name: String,
+    work: impl FnOnce() -> io::Result<()> + Send + 'static,
+) -> io::Result<JoinHandle<io::Result<()>>> {
+    let activation = Arc::clone(activation);
+    thread::Builder::new()
+        .name(name)
+        .stack_size(CACHE_THREAD_STACK_BYTES)
+        .spawn(move || if *activation.wait() { work() } else { Ok(()) })
 }
 
-fn start_workers(
+fn prepare_workers(
     regions: Arc<RegionStore>,
     data: DataSuperblock,
     handles: DataFileHandles,
@@ -1736,7 +1762,7 @@ fn start_workers(
     managed_memory: ManagedMemory,
     staging: AppendStaging,
     reclaim_worker_count: usize,
-) -> io::Result<RuntimeWorkers> {
+) -> io::Result<PreparedRuntime> {
     let shard_count = regions.shard_count();
     let options = config.runtime();
     let l1_entry_capacity = config.l1_entry_capacity();
@@ -1861,7 +1887,9 @@ fn start_workers(
     });
     // Inspect the recovered queue before workers can contend with foreground
     // mutations. Fresh caches have no sealed Regions and need no wakeup.
-    let reclaim_on_start = state.regions.reclaim_needed()?;
+    if state.regions.reclaim_needed()? {
+        state.reclaim_control.notify()?;
+    }
     let mut reclaim_workers = Vec::new();
     reclaim_workers
         .try_reserve_exact(reclaim_worker_count)
@@ -1872,42 +1900,33 @@ fn start_workers(
     append_workers.try_reserve_exact(shard_count).map_err(|_| {
         io::Error::new(io::ErrorKind::OutOfMemory, "cannot allocate worker handles")
     })?;
+    let mut prepared = PreparedRuntime {
+        data,
+        workers: Some(RuntimeWorkers {
+            state,
+            append_workers,
+            reclaim_workers,
+        }),
+        activation: Arc::new(OnceLock::new()),
+    };
+    let workers = prepared.workers.as_mut().expect("prepared workers");
     for shard_id in 0..shard_count {
-        let worker_state = Arc::clone(&state);
-        match thread::Builder::new()
-            .name(format!("cache2-shard-{shard_id}"))
-            .stack_size(CACHE_THREAD_STACK_BYTES)
-            .spawn(move || append_worker(worker_state, shard_id))
-        {
-            Ok(worker) => append_workers.push(worker),
-            Err(error) => {
-                abort_worker_start(&state, append_workers, reclaim_workers);
-                return Err(error);
-            }
-        }
+        let state = Arc::clone(&workers.state);
+        workers.append_workers.push(spawn_paused_worker(
+            &prepared.activation,
+            format!("cache2-shard-{shard_id}"),
+            move || append_worker(state, shard_id),
+        )?);
     }
     for (worker_id, buffer) in reclaim_buffers.into_iter().enumerate() {
-        let reclaim_shared = Arc::clone(&state);
-        match thread::Builder::new()
-            .name(format!("cache2-reclaim-{worker_id}"))
-            .stack_size(CACHE_THREAD_STACK_BYTES)
-            .spawn(move || reclaim_worker(reclaim_shared, buffer, worker_id))
-        {
-            Ok(worker) => reclaim_workers.push(worker),
-            Err(error) => {
-                abort_worker_start(&state, append_workers, reclaim_workers);
-                return Err(error);
-            }
-        }
+        let state = Arc::clone(&workers.state);
+        workers.reclaim_workers.push(spawn_paused_worker(
+            &prepared.activation,
+            format!("cache2-reclaim-{worker_id}"),
+            move || reclaim_worker(state, buffer, worker_id),
+        )?);
     }
-    if reclaim_on_start {
-        state.reclaim_control.notify()?;
-    }
-    Ok(RuntimeWorkers {
-        state,
-        append_workers,
-        reclaim_workers,
-    })
+    Ok(prepared)
 }
 
 fn build_engine_pool(
