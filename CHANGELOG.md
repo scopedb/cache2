@@ -4,6 +4,7 @@
 
 ### New features
 
+- Use `Error::is_retryable()` to identify temporary request pressure and open contention. Use `CacheHealth::is_terminal()` to decide when to replace a cache instance.
 - Sample foreground read, write, and reclaim slot occupancy and queued reads with `Cache::io_pressure()`, even with statistics disabled. Set `RuntimeOptions::background_io_yield_at_reads` to let ordinary flushes and ahead reclaim yield briefly to active reads without changing foreground admission.
 
 ### Performance improvements

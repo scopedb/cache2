@@ -2,7 +2,12 @@
 
 C² separates normal cache outcomes from failures. A miss, stale hit, L1 bypass, eviction, rejected recovery image, or transition to read miss-only mode is not an error. Public operations return `Result<T, Error>`, where `Error` is the C² error type.
 
-An error has three independent pieces of information:
+Use two checks for routine error handling.
+
+- `error.is_retryable()` returns `true` for `Overloaded` and for `Busy` during `open`. Bound retries by the original deadline and back off between attempts. A retry is a new operation, so preserve the order of writes and deletes for the same key. A failed `close_warm` is final even when it reports `Busy`.
+- `cache.snapshot()?.health.is_terminal()` returns `true` for `MissOnly` and `Failed`. Replace these instances. Check health during monitoring because a failed read can appear as an ordinary miss. An invalid key or value can fail a request while the instance remains healthy.
+
+For diagnostics, inspect the structured cause.
 
 - `Error::kind()` is the stable, actionable C² classification.
 - `Error::operation()` identifies the public operation that failed.
@@ -15,16 +20,12 @@ Display text is intended for people and logs. Do not parse it or use it as a met
 `Overloaded` is an expected result of bounded admission. A lookaside-cache caller should normally continue through its authoritative data path or perform a bounded retry rather than fail the application request.
 
 ```rust
-use cache2::{Cache, Error, ErrorKind};
+use cache2::{Cache, Error};
 
 fn cache_value(cache: &Cache, key: &[u8], value: &[u8]) -> Result<(), Error> {
     match cache.put(key, value) {
         Ok(_) => Ok(()),
-        Err(error) if error.kind() == ErrorKind::Overloaded => {
-            // Cache admission is saturated. The authoritative write can still
-            // proceed, so skipping this cache fill is safe.
-            Ok(())
-        }
+        Err(error) if error.is_retryable() => Ok(()), // Skip this optional fill.
         Err(error) => Err(error),
     }
 }

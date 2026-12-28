@@ -225,6 +225,7 @@ fn recovery_rejects_fills_preserves_reads_and_waits_for_all_workers() {
         assert!(second.next_deadline(Instant::now()).is_some());
         let snapshot = runtime.snapshot();
         assert_eq!(snapshot.health, CacheHealth::Recovering);
+        assert!(!snapshot.health.is_terminal());
         if fill_control != FillControlOptions::Disabled {
             assert_eq!(snapshot.fill_control.pressure, FillPressure::Paused);
         }
@@ -297,7 +298,9 @@ fn worker_failure_takes_precedence_over_fill_pressure() {
         }
         eventually_admitted(|| runtime.put_l2(b"first", b"value"));
         assert!(runtime.drain().is_err());
-        assert_eq!(runtime.snapshot().health, CacheHealth::Failed);
+        let health = runtime.snapshot().health;
+        assert_eq!(health, CacheHealth::Failed);
+        assert!(health.is_terminal());
         for result in [
             runtime.put(b"key", b"value"),
             runtime.put_l2(b"key", b"value"),

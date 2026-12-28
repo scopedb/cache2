@@ -34,7 +34,7 @@ The on-disk format is versioned. During 0.x, deployments should expect cold star
 
 ## Health and background pressure
 
-`Cache::snapshot()` reports `CacheHealth`. Treat health separately from request outcomes: overload can occur while the cache is healthy, and a terminal cache failure can become a read miss instead of an application error.
+Check `cache.snapshot()?.health.is_terminal()` during routine monitoring. Replace instances in `MissOnly` or `Failed`, even if lookups still return ordinary misses. `Running`, `Recovering`, and `Draining` are nonterminal. Use `Error::is_retryable()` separately for individual operations. A healthy cache can reject a request under pressure.
 
 A timed-out background write or reclaim enters `CacheHealth::Recovering`: new fills return overload while reads and deletes continue. Fills resume when the original operations finish. `RuntimeOptions::io_recovery_timeout` defaults to `None`, waiting for completion or close; a finite recovery budget can terminate the instance. See [background I/O recovery](CONFIGURATION.md#background-io-recovery) and [Error handling](ERRORS.md#transient-background-timeouts) for the boundaries.
 

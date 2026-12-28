@@ -261,25 +261,14 @@ async fn warm_close_with_retained_arc_fences_operations_and_recovers() {
         retained.put("key", "replacement").unwrap_err(),
         retained.put_l2("key", "replacement").unwrap_err(),
         retained.delete("key").unwrap_err(),
+        retained.drain().await.unwrap_err(),
+        retained.snapshot().unwrap_err(),
+        retained.detailed_snapshot().unwrap_err(),
+        retained.close_fast().await.unwrap_err(),
     ] {
         assert_eq!(error.kind(), ErrorKind::Unavailable);
+        assert!(!error.is_retryable());
     }
-    assert_eq!(
-        retained.drain().await.unwrap_err().kind(),
-        ErrorKind::Unavailable
-    );
-    assert_eq!(
-        retained.snapshot().unwrap_err().kind(),
-        ErrorKind::Unavailable
-    );
-    assert_eq!(
-        retained.detailed_snapshot().unwrap_err().kind(),
-        ErrorKind::Unavailable
-    );
-    assert_eq!(
-        retained.close_fast().await.unwrap_err().kind(),
-        ErrorKind::Unavailable
-    );
 
     let reopened = Cache::open(&files.data, test_config(2)).await.unwrap();
     assert_eq!(reopened.startup_mode(), StartupMode::Warm);
@@ -344,11 +333,14 @@ async fn concurrent_open_reports_structured_busy_error() {
     let error = Cache::open(&files.data, test_config(1)).await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Busy);
     assert_eq!(error.operation(), ErrorOperation::Open);
+    assert!(error.is_retryable());
     assert!(error.raw_os_error().is_some());
     #[cfg(unix)]
     assert_eq!(error.io_kind(), io::ErrorKind::WouldBlock);
 
     cache.close_fast().await.unwrap();
+    let retry = Cache::open(&files.data, test_config(1)).await.unwrap();
+    retry.close_fast().await.unwrap();
 }
 
 #[tokio::test]
@@ -991,6 +983,9 @@ async fn public_key_and_record_size_limits_are_enforced() {
     let error = cache.put(b"too-large", &oversized_value).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidInput);
     assert_eq!(error.operation(), ErrorOperation::Put);
+    assert!(!error.is_retryable());
+    assert!(!cache.snapshot().unwrap().health.is_terminal());
+    cache.put("fits", b"value").unwrap();
 
     let error = cache.put_l2(&oversized_key, b"value").unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidInput);
@@ -1340,6 +1335,7 @@ async fn planned_reopen_rejects_incompatible_inputs_without_losing_the_clean_ima
         let error = Cache::open(&files.data, incompatible).await.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
         assert_eq!(error.operation(), ErrorOperation::Open);
+        assert!(!error.is_retryable());
         assert_eq!(fs::metadata(&files.data).unwrap().len(), data_len);
         assert_eq!(fs::read(files.sidecar(".state")).unwrap(), state);
         assert_eq!(fs::read(files.sidecar(".image")).unwrap(), image);
@@ -1683,9 +1679,40 @@ async fn read_io_failure_is_counted_and_latches_miss_only() {
     assert!(cache.get("key").await.unwrap().is_none());
     let snapshot = cache.snapshot().unwrap();
     assert_eq!(snapshot.health, CacheHealth::MissOnly);
+    assert!(snapshot.health.is_terminal());
     assert_eq!(snapshot.l1_misses, 1);
     assert_eq!(snapshot.l2_misses, 1);
     assert_eq!(snapshot.io_failures, 1);
+    cache.close_fast().await.unwrap();
+}
+
+#[tokio::test]
+async fn read_pressure_can_be_retried_after_releasing_a_retained_value() {
+    let files = TestCache::new("read-retry");
+    let mut runtime = test_runtime_options(1, 1);
+    runtime.l1_capacity_bytes = 0;
+    runtime.read_admission = ReadAdmission::Wait {
+        timeout: Duration::from_secs(1),
+        max_waiters: None,
+    };
+    // At the memory floor there is room for one Region of foreground
+    // reads. Keep more than half of that allowance in the first result.
+    runtime.managed_memory_limit_bytes = CacheConfig::new(test_storage(), runtime.clone())
+        .unwrap()
+        .minimum_memory_bytes();
+    let config = CacheConfig::new(test_storage(), runtime).unwrap();
+    let cache = Cache::open(&files.data, config).await.unwrap();
+    let bytes = vec![7; 320 * 1024];
+    cache.put_l2("key", &bytes).unwrap();
+    cache.drain().await.unwrap();
+
+    let held = cache.get("key").await.unwrap().unwrap();
+    let error = cache.get("key").await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Overloaded);
+    assert!(error.is_retryable());
+    assert!(!cache.snapshot().unwrap().health.is_terminal());
+    drop(held);
+    assert_eq!(cache.get("key").await.unwrap().unwrap().as_ref(), bytes);
     cache.close_fast().await.unwrap();
 }
 
@@ -2131,6 +2158,11 @@ async fn warm_close_preserves_sidecar_conflicts_created_after_open() {
             let error = cache.close_warm().await.unwrap_err();
             assert_eq!(error.operation(), ErrorOperation::CloseWarm);
             assert_eq!(error.kind(), ErrorKind::Busy);
+            assert!(!error.is_retryable());
+            assert_eq!(
+                cache.close_warm().await.unwrap_err().kind(),
+                ErrorKind::Unavailable
+            );
             assert_eq!(fs::read(&path).unwrap(), marker);
             fs::remove_file(path).unwrap();
             let reopened = Cache::open(&files.data, test_config(1)).await.unwrap();

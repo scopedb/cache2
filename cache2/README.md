@@ -22,7 +22,6 @@ Run this example in a dedicated directory. In addition to `cache.data`, reserve 
 use cache2::Cache;
 use cache2::CacheConfig;
 use cache2::Error;
-use cache2::ErrorKind;
 use cache2::SizingOptions;
 
 #[tokio::main]
@@ -34,8 +33,8 @@ async fn main() -> Result<(), Error> {
     // Fill with bytes already obtained from the authoritative source.
     match cache.put(b"chunk:42", b"cached bytes") {
         Ok(_) => {}
-        Err(error) if error.kind() == ErrorKind::Overloaded => {
-            // Skipping a cache fill must not fail the application request.
+        Err(error) if error.is_retryable() => {
+            // Skip this optional fill while the cache is under pressure.
         }
         Err(error) => return Err(error),
     }
@@ -56,7 +55,7 @@ If you know the average value size, set `sizing.avg_value_bytes(bytes)` before p
 ## Integration contract
 
 - Keys and values are bytes. Keys may be at most 4 KiB, and each encoded key/value record must fit in one Region. Use keys that identify the version of the source data when freshness matters.
-- Misses, eviction, L1 bypass, and overload are normal cache outcomes. Keep the authoritative path available and bound retries. See [Error handling](ERRORS.md) for the complete policy.
+- Misses, eviction, L1 bypass, and overload are normal cache outcomes. Keep the authoritative path available. Use `error.is_retryable()` for bounded retries and `snapshot.health.is_terminal()` to decide when to replace the cache. See [Error handling](ERRORS.md).
 - When the source is expensive, try [`RuntimeOptions::high_hit_rate()`](CONFIGURATION.md#hit-rate-oriented). It enables extra bounded work and a short L2 queue. Handle explicit overload and measure end-to-end latency.
 - Successful `put` (including with `l1_capacity_bytes = 0`) and `put_l2` calls write into the shard's active/flushing volatile MemTables and become immediately readable lock-free with zero disk I/O (reported as `CacheTier::L2` and `l2_hits`). `drain` is a storage-flush and L2 index-publication barrier rather than a read-visibility prerequisite, and does not publish a restart image.
 - `close_warm` publishes a clean recovery image. `close_fast`, drop, and an unclean exit make the next open a cold start. Prefer explicit async close because drop can block. See [Operating a cache](OPERATIONS.md#shutdown-and-restart).
