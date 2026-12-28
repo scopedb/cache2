@@ -58,6 +58,7 @@ use cache2::RequestOutcome;
 use cache2::RuntimeOptions;
 use cache2::SizingOptions;
 use cache2::StartupMode;
+use cache2::StatsOptions;
 use cache2::StorageOptions;
 use cache2::Value;
 use crc_fast::crc32_iscsi;
@@ -1102,6 +1103,84 @@ async fn reported_peak_disk_bytes_covers_atomic_warm_publication() {
     .sum::<u64>();
 
     assert_eq!(logical_bytes, peak_disk_bytes);
+}
+
+#[tokio::test]
+async fn planned_warm_reopen_keeps_a_full_batch_of_indexed_read_buffers() {
+    // A non-power-of-two chunk needs a larger buffer than its encoded
+    // length once the durable index has rounded it to a size class.
+    const CHUNK: usize = (2 << 20) + (128 << 10);
+    const BATCH: usize = 32;
+    let sizing = |disk, memory| {
+        SizingOptions::new(disk, memory)
+            .avg_value_bytes(CHUNK)
+            .concurrency(BATCH)
+            .without_l1()
+            .io_mode(IoMode::Buffered)
+    };
+    let files = TestCache::new("planned-batch");
+    let initial = CacheConfig::plan(sizing(64 << 20, 128 << 20)).unwrap();
+    let storage = initial.storage().clone();
+    let cache = Cache::open(&files.data, initial).await.unwrap();
+    cache.put_l2(b"chunk", vec![0x5a; CHUNK]).unwrap();
+    cache.close_warm().await.unwrap();
+    drop(cache);
+
+    let next = CacheConfig::plan(sizing(128 << 20, 160 << 20)).unwrap();
+    assert_ne!(next.storage(), &storage);
+    let cache = Cache::open(&files.data, next).await.unwrap();
+    assert_eq!(cache.startup_mode(), StartupMode::Warm);
+    assert_eq!(cache.config().storage(), &storage);
+    assert_eq!(cache.io_pressure().unwrap().read.capacity, BATCH);
+    // Hold the batch until all reads finish, independent of I/O scheduling.
+    let mut values = Vec::new();
+    for _ in 0..BATCH {
+        values.push(cache.get(b"chunk").await.unwrap().unwrap());
+    }
+    assert!(values.iter().all(|value| value.len() == CHUNK));
+    drop(values);
+    cache.close_fast().await.unwrap();
+}
+
+#[tokio::test]
+async fn planned_statistics_follow_the_saved_layout_across_budget_changes() {
+    let files = TestCache::new("planned-statistics");
+    let sizing = |memory| {
+        SizingOptions::new(256 << 20, memory)
+            .without_l1()
+            .io_mode(IoMode::Buffered)
+    };
+    let initial = CacheConfig::plan(sizing(128 << 20)).unwrap();
+    let storage = initial.storage().clone();
+    let cache = Cache::open(&files.data, initial).await.unwrap();
+    cache.put_l2(b"saved", b"value").unwrap();
+    cache.close_warm().await.unwrap();
+
+    let mut stats = StatsOptions::default();
+    stats.activity_counters = true;
+    stats.request_counters = true;
+    stats.l2_latency = LatencyMode::Full;
+    let config = CacheConfig::plan(sizing(256 << 20).stats(stats)).unwrap();
+    assert_ne!(config.storage(), &storage);
+    let cache = Cache::open(&files.data, config).await.unwrap();
+    assert_eq!(cache.startup_mode(), StartupMode::Warm);
+    assert_eq!(cache.config().storage(), &storage);
+    assert_eq!(
+        cache.get(b"saved").await.unwrap().unwrap().as_ref(),
+        b"value"
+    );
+    let snapshot = cache.stats_snapshot().unwrap();
+    assert_eq!(snapshot.options, stats);
+    assert_eq!(snapshot.summary.l2_hits, 1);
+    assert!(snapshot.recorder_bytes > 0);
+    let mut unrecorded = cache.config().runtime().clone();
+    unrecorded.stats = StatsOptions::default();
+    let baseline = CacheConfig::new(storage, unrecorded).unwrap();
+    assert_eq!(
+        cache.config().minimum_memory_bytes(),
+        baseline.minimum_memory_bytes() + snapshot.recorder_bytes
+    );
+    cache.close_fast().await.unwrap();
 }
 
 #[tokio::test]

@@ -112,6 +112,8 @@
 //! Use [`Cache::config`] to inspect the effective configuration.
 //! For mixed sizes, [`SizingOptions::avg_value_bytes`] guides index density
 //! and [`SizingOptions::max_value_bytes`] ensures that larger values fit.
+//! Use [`SizingOptions::stats`] to budget counters and latency histograms
+//! while keeping automatic layout reuse.
 //!
 //! For manual control, [`StorageOptions`] selects
 //! persistent capacity, Region size, and index size, and its

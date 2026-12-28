@@ -17,6 +17,7 @@
 use std::io;
 use std::time::Duration;
 
+use crate::StatsOptions;
 use crate::config::CacheConfig;
 use crate::config::StorageLayout;
 use crate::config::invalid_config;
@@ -36,14 +37,20 @@ use crate::config::storage::format_v2_record_stride;
 use crate::error::Error;
 use crate::error::ErrorOperation;
 use crate::error::from_io;
+use crate::io::file::DIRECT_IO_ALIGNMENT;
 use crate::managed_memory::BUFFER_ALIGNMENT;
 use crate::memory::DEFAULT_L1_ENTRY_LIMIT;
 use crate::memory::HIGH_HIT_RATE_L1_ENTRY_LIMIT;
 use crate::memory::MEMORY_ENTRY_OVERHEAD_BYTES;
 use crate::region::index::packed::MAX_PACKED_REGION_COUNT;
 use crate::region::index::packed::MAX_PACKED_REGION_SIZE;
+use crate::region::index::packed::record_size_class;
+use crate::region::index::packed::record_size_class_upper_bound;
 use crate::region::record::MAX_KEY_SIZE;
+use crate::region::record::PAGE_ALIGN_RECORD_THRESHOLD;
+use crate::region::record::RECORD_ALIGNMENT;
 use crate::region::record::codec::required_record_bytes;
+use crate::stats::recording::Recorder;
 
 const MIB: usize = 1024 * 1024;
 const TIB: u64 = 1024 * 1024 * 1024 * 1024;
@@ -92,11 +99,16 @@ pub struct SizingOptions {
     /// This sizes Regions without imposing a write limit. The planner caps
     /// the estimated average at this size when it is smaller.
     pub max_value_bytes: Option<usize>,
-    /// Expected peak concurrent L2 operations. Defaults to 16.
+    /// Expected peak concurrent L2 operations. Defaults to 16. The planner
+    /// budgets read buffers using average record sizes up to this concurrency
+    /// and the selected read pool's capacity. Larger or retained values can
+    /// still exhaust the managed-memory budget.
     pub concurrency: usize,
     /// Record I/O mode. Defaults to [`IoMode::Direct`] on Linux and
     /// [`IoMode::Buffered`] on other platforms.
     pub io_mode: IoMode,
+    /// Statistics charged to the managed-memory budget. Disabled by default.
+    pub stats: StatsOptions,
     /// Optional target percentage of [`Self::memory_budget_bytes`] allocated to
     /// L1 retained bytes (`0..=80`). `Some(0)` disables L1; `None` selects an
     /// automatic share and disables L1 under tight memory or oversized entries.
@@ -117,6 +129,7 @@ impl SizingOptions {
             max_value_bytes: None,
             concurrency: DEFAULT_CONCURRENCY,
             io_mode: default_sizing_io_mode(),
+            stats: StatsOptions::DEFAULT,
             l1_memory_percent: None,
         }
     }
@@ -151,6 +164,12 @@ impl SizingOptions {
     /// Selects buffered or direct record I/O.
     pub const fn io_mode(mut self, io_mode: IoMode) -> Self {
         self.io_mode = io_mode;
+        self
+    }
+
+    /// Configures statistics for new caches and clean restarts.
+    pub const fn stats(mut self, stats: StatsOptions) -> Self {
+        self.stats = stats;
         self
     }
 
@@ -199,6 +218,8 @@ impl CacheConfig {
     ///   sizing.memory_budget_bytes`
     ///
     /// New caches prefer 32 MiB Regions and step down for smaller budgets.
+    /// Within a layout, the planner fits buffers for average-sized L2 reads
+    /// before adding append shards, extra reclaim workers, and L1 capacity.
     /// On a clean restart, [`Cache::open`](crate::Cache::open) keeps the saved
     /// layout and fits runtime resources to the new budgets. If the saved
     /// layout cannot fit, open fails without discarding the clean image.
@@ -269,8 +290,7 @@ fn fit_runtime(
             ),
         ));
     }
-    let (record_bytes, data_stride) =
-        format_v2_record_stride(sizing.avg_key_bytes, sizing.avg_value_bytes)?;
+    let (record_bytes, _) = format_v2_record_stride(sizing.avg_key_bytes, sizing.avg_value_bytes)?;
     let required_bytes = record_bytes.max(sizing.max_record_bytes()?);
     let region_size = storage.region_size_bytes();
     if required_bytes > region_size {
@@ -290,19 +310,11 @@ fn fit_runtime(
         let Ok(base) = CacheConfig::new(storage.clone(), runtime) else {
             continue;
         };
-        let headroom = workers.read_headroom(sizing, region_size, data_stride);
+        let headroom = workers.read_headroom(sizing, region_size, record_bytes);
         if sizing.memory_budget_bytes - base.minimum_memory_bytes() < headroom {
             continue;
         }
-        let config = fit_workers(base, workers, available_shards, headroom);
-        return Ok(attach_l1(
-            sizing,
-            config,
-            data_stride,
-            workers.posix.read_workers,
-            headroom,
-            tight,
-        ));
+        return Ok(workers.fit(sizing, base, available_shards, record_bytes, headroom, 0));
     }
 
     // The memory floor already reserves one full Region for a foreground read.
@@ -322,6 +334,9 @@ fn plan_inner(sizing: SizingOptions) -> io::Result<CacheConfig> {
     if sizing.concurrency == 0 {
         return Err(invalid_config("concurrency must be non-zero"));
     }
+    // Report invalid recorder settings before the layout search treats
+    // rejected candidates as a shortage of memory.
+    Recorder::allocation_bytes(sizing.stats)?;
     if let Some(percent) = sizing.l1_memory_percent
         && percent > MAX_L1_MEMORY_PERCENT
     {
@@ -440,6 +455,7 @@ impl WorkerTargets {
         RuntimeOptions {
             io_engine: IoEngineOptions::Posix(self.posix),
             io_mode: sizing.io_mode,
+            stats: sizing.stats,
             read_admission: self.read_admission,
             cache_policy: CachePolicy::LowLatency,
             append_shards: 1,
@@ -452,15 +468,57 @@ impl WorkerTargets {
         }
     }
 
-    fn read_headroom(self, sizing: SizingOptions, region_size: u64, data_stride: u64) -> usize {
+    fn read_headroom(self, sizing: SizingOptions, region_size: u64, record_bytes: u64) -> usize {
         required_dynamic_read_headroom(
             sizing.memory_budget_bytes,
             region_size,
-            data_stride,
+            record_bytes,
             self.posix.read_workers,
             self.read_admission,
         )
     }
+
+    /// Keep the read batch that already fits with one writer and one reclaimer.
+    /// The capped allowance used to select storage must not let additional
+    /// MemTables or L1 displace buffers once the layout is known.
+    fn fit(
+        self,
+        sizing: SizingOptions,
+        base: CacheConfig,
+        available_shards: u32,
+        record_bytes: u64,
+        read_headroom: usize,
+        worker_cushion: usize,
+    ) -> CacheConfig {
+        let region = base.storage().region_size_bytes() as usize;
+        let buffer = read_buffer_bytes(record_bytes as u32, sizing.io_mode).min(region);
+        let available = sizing.memory_budget_bytes - base.minimum_memory_bytes() + region;
+        let target = self.posix.read_workers.min(sizing.concurrency);
+        let batch = target.min(available / buffer) * buffer;
+        // One Region of read space is already part of the memory floor.
+        let read_headroom = read_headroom.max(batch.saturating_sub(region));
+        let config = fit_workers(
+            base,
+            self,
+            available_shards,
+            read_headroom.max(worker_cushion),
+        );
+        attach_l1(sizing, config, read_headroom, self.tight)
+    }
+}
+
+fn read_buffer_bytes(record_bytes: u32, io_mode: IoMode) -> usize {
+    let upper = record_size_class(record_bytes)
+        .and_then(record_size_class_upper_bound)
+        .expect("validated average record fits a Region") as usize;
+    // Small records can start anywhere on a 32-byte boundary. A Direct
+    // read includes the prefix back to the start of the first page.
+    let prefix = if io_mode == IoMode::Direct && record_bytes < PAGE_ALIGN_RECORD_THRESHOLD {
+        DIRECT_IO_ALIGNMENT - RECORD_ALIGNMENT as usize
+    } else {
+        0
+    };
+    (upper + prefix).next_multiple_of(BUFFER_ALIGNMENT)
 }
 
 fn search_candidates(
@@ -479,7 +537,7 @@ fn search_candidates(
             sizing,
             region_size,
             entries_per_region,
-            data_stride,
+            record_bytes,
             workers,
             storage_memory,
         )
@@ -555,7 +613,7 @@ fn try_build_candidate(
     sizing: SizingOptions,
     region_size: u64,
     entries_per_region: u64,
-    data_stride: u64,
+    record_bytes: u64,
     workers: WorkerTargets,
     storage_memory: usize,
 ) -> Option<CacheConfig> {
@@ -571,7 +629,7 @@ fn try_build_candidate(
     }
 
     let base_runtime = workers.runtime(sizing, region_size);
-    let required_read_headroom = workers.read_headroom(sizing, region_size, data_stride);
+    let required_read_headroom = workers.read_headroom(sizing, region_size, record_bytes);
     // Grow the optional tight-budget cushion from genuinely spare memory.
     // Applying it all at once as soon as a layout fits creates a capacity cliff.
     let cushion = if storage_memory <= TIGHT_MEMORY_THRESHOLD_BYTES && entries_per_region > 1 {
@@ -583,8 +641,6 @@ fn try_build_candidate(
     } else {
         0
     };
-    let required_spare = required_read_headroom.max(cushion);
-
     let base = max_feasible_storage(
         sizing.disk_budget_bytes,
         storage_memory,
@@ -593,17 +649,16 @@ fn try_build_candidate(
         max_regions,
         entries_per_region,
         &base_runtime,
-        required_spare,
+        required_read_headroom.max(cushion),
     )?;
 
-    let config = fit_workers(base, workers, u32::MAX, required_spare);
-    Some(attach_l1(
+    Some(workers.fit(
         sizing,
-        config,
-        data_stride,
-        workers.posix.read_workers,
+        base,
+        u32::MAX,
+        record_bytes,
         required_read_headroom,
-        workers.tight,
+        cushion,
     ))
 }
 
@@ -652,16 +707,16 @@ fn fit_workers(
 fn required_dynamic_read_headroom(
     memory_budget_bytes: usize,
     region_size: u64,
-    data_stride: u64,
+    record_bytes: u64,
     read_workers: usize,
     read_admission: ReadAdmission,
 ) -> usize {
-    let per_read_buf = usize::try_from(data_stride)
+    let per_read_buf = usize::try_from(record_bytes)
         .unwrap_or(usize::MAX)
         .max(BUFFER_ALIGNMENT)
         .next_multiple_of(BUFFER_ALIGNMENT);
-    // `minimum_memory_bytes()` already reserves one `region_size` foreground
-    // read allowance. Ensure concurrent read buffers above that allowance fit.
+    // Bound the extra allowance while searching for a viable layout.
+    // WorkerTargets::fit protects the batch that fits the chosen layout.
     let extra_read_buffers = read_workers
         .saturating_mul(per_read_buf)
         .saturating_sub(region_size as usize)
@@ -740,13 +795,10 @@ fn build_storage_for_regions(
 fn attach_l1(
     sizing: SizingOptions,
     base_config: CacheConfig,
-    data_stride: u64,
-    read_workers: usize,
     required_read_headroom: usize,
     tight_topology: bool,
 ) -> CacheConfig {
     let storage = base_config.storage();
-    let region_size = storage.region_size_bytes();
     let spare_memory = sizing
         .memory_budget_bytes
         .saturating_sub(base_config.minimum_memory_bytes());
@@ -764,17 +816,7 @@ fn attach_l1(
     let need_high_hit_rate = sizing.avg_value_bytes >= DEFAULT_L1_ENTRY_LIMIT
         || expected_l1_entry_bytes > DEFAULT_L1_ENTRY_LIMIT;
 
-    let per_read_buf = usize::try_from(data_stride)
-        .unwrap_or(usize::MAX)
-        .max(BUFFER_ALIGNMENT)
-        .next_multiple_of(BUFFER_ALIGNMENT);
-    let extra_read_headroom = read_workers
-        .saturating_mul(per_read_buf)
-        .saturating_sub(region_size as usize);
-    let dynamic_headroom = extra_read_headroom
-        .max(spare_memory / 5)
-        .min(spare_memory / 2)
-        .max(required_read_headroom);
+    let dynamic_headroom = (spare_memory / 5).max(required_read_headroom);
 
     let l1_storage_cap = usize::try_from(storage.capacity_bytes()).unwrap_or(usize::MAX);
     let (target_l1, min_l1_floor) = match sizing.l1_memory_percent {
@@ -938,7 +980,14 @@ mod tests {
 
     #[test]
     fn saved_layout_fits_at_the_one_reader_memory_floor() {
-        let sizing = SizingOptions::new(GIB, 512 * MIB).io_mode(IoMode::Buffered);
+        let stats = StatsOptions {
+            io_latency: true,
+            request_counters: true,
+            ..StatsOptions::default()
+        };
+        let sizing = SizingOptions::new(GIB, 512 * MIB)
+            .io_mode(IoMode::Buffered)
+            .stats(stats);
         let original = CacheConfig::plan(sizing).unwrap();
         let storage = original.storage();
         assert_eq!(storage.region_size_bytes(), DEFAULT_REGION_SIZE);
@@ -951,6 +1000,7 @@ mod tests {
             append_shards: 1,
             l1_capacity_bytes: 0,
             l1_shards: 1,
+            stats,
             ..RuntimeOptions::default()
         };
         let floor = CacheConfig::new(storage.clone(), minimum)
@@ -966,6 +1016,7 @@ mod tests {
         };
         let fitted = reopen(floor).unwrap();
         assert_eq!(fitted.storage(), storage);
+        assert_eq!(fitted.runtime().stats, stats);
         assert_eq!(fitted.minimum_memory_bytes(), floor);
         assert_eq!(fitted.runtime().l1_capacity_bytes, 0);
         assert_eq!(

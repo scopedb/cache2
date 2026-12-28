@@ -403,6 +403,67 @@ fn default_index_scales_with_regions_smaller_than_the_default_entry() {
 }
 
 #[test]
+fn planner_validates_and_budgets_statistics_when_sizing_a_new_cache() {
+    let sizing = SizingOptions::new(1 << 30, 256 << 20).without_l1();
+    let mut stats = sizing.stats;
+    stats.shards = 3;
+    let error = CacheConfig::plan(sizing.stats(stats)).unwrap_err();
+    assert_eq!(error.operation(), ErrorOperation::BuildConfig);
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+
+    stats.shards = 64;
+    stats.io_latency = true;
+    stats.request_counters = true;
+    let config = CacheConfig::plan(sizing.stats(stats)).unwrap();
+    assert_eq!(config.runtime().stats, stats);
+    let mut unrecorded = config.runtime().clone();
+    unrecorded.stats = sizing.stats;
+    let baseline = CacheConfig::new(config.storage().clone(), unrecorded).unwrap();
+    assert!(config.minimum_memory_bytes() > baseline.minimum_memory_bytes());
+    assert!(config.minimum_memory_bytes() <= sizing.memory_budget_bytes);
+}
+
+#[test]
+fn increasing_memory_keeps_room_for_a_batch_of_large_l2_reads() {
+    let value_bytes = 8 << 20;
+    let concurrency = 32;
+    let plan = |memory_mib: usize| {
+        let memory = memory_mib << 20;
+        let config = CacheConfig::plan(
+            SizingOptions::new(1 << 30, memory)
+                .avg_value_bytes(value_bytes)
+                .concurrency(concurrency),
+        )
+        .unwrap();
+        let IoEngineOptions::Posix(pool) = config.runtime().io_engine else {
+            panic!("expected a POSIX pool");
+        };
+        assert_eq!(pool.read_workers, concurrency);
+        // Each 8 MiB chunk needs one more page for the key and header.
+        // The memory floor already includes one Region of read space.
+        let batch = |config: &CacheConfig| {
+            let available = memory - config.minimum_memory_bytes()
+                + config.storage().region_size_bytes() as usize;
+            (available / (value_bytes + 4096)).min(concurrency)
+        };
+        let mut single = config.runtime().clone();
+        single.append_shards = 1;
+        let baseline = CacheConfig::new(config.storage().clone(), single).unwrap();
+        assert_eq!(batch(&config), batch(&baseline), "{memory_mib} MiB");
+        (batch(&config), config.runtime().append_shards)
+    };
+    let (partial, _) = plan(256);
+    assert!((1..concurrency).contains(&partial));
+    let writers = [416, 424, 448, 512, 540, 640].map(|memory| {
+        let (batch, writers) = plan(memory);
+        assert_eq!(batch, concurrency);
+        writers
+    });
+    assert!(writers.is_sorted());
+    assert!(writers[writers.len() - 1] > writers[0]);
+}
+
+#[test]
 fn planning_preserves_large_value_capacity_when_growing_the_io_pools() {
     const DISK: u64 = 1 << 40;
     for memory_mib in [128, 129, 144, 160, 208, 224, 256, 320] {
