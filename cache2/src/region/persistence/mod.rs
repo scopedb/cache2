@@ -485,11 +485,8 @@ impl<F: FileSystem> RegionPersistence<F> {
             return self.cold_recovery("image_truncated", true);
         }
         let mut header_page = [0_u8; RECOVERY_PAGE_SIZE];
-        if let Err(error) = read_exact_at(image, &mut header_page, 0) {
-            if error.kind() == io::ErrorKind::UnexpectedEof {
-                return self.cold_recovery("image_truncated", true);
-            }
-            return Err(error);
+        if !read_recovery_bytes(image, &mut header_page, 0)? {
+            return self.cold_recovery("image_truncated", true);
         }
         let header = match RecoveryImageHeader::probe(&header_page) {
             RecoveryImageHeaderProbe::Valid(header) => header,
@@ -560,29 +557,15 @@ impl<F: FileSystem> RegionPersistence<F> {
                 )
             })?;
         metadata_bytes.resize(metadata_len, 0);
-        if let Err(error) = read_exact_at(image, &mut metadata_bytes, header.region_table_offset) {
-            if error.kind() == io::ErrorKind::UnexpectedEof {
-                return self.cold_recovery("metadata_truncated", true);
-            }
-            return Err(error);
+        if !read_recovery_bytes(image, &mut metadata_bytes, header.region_table_offset)? {
+            return self.cold_recovery("metadata_truncated", true);
         }
         let metadata = match RegionMetadata::decode_owned(metadata_bytes) {
             Ok(metadata) => metadata,
-            Err(RegionMetadataError::UnsupportedVersion(version)) => {
-                let reason = if is_legacy_metadata_version(version) {
-                    "legacy_format_dropped"
-                } else {
-                    "metadata_version_unsupported"
-                };
+            Err(error) => {
+                let reason = metadata_rejection_reason(error, "metadata_invalid")?;
                 return self.cold_recovery(reason, true);
             }
-            Err(RegionMetadataError::Allocation) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    "cannot decode Region metadata",
-                ));
-            }
-            Err(_) => return self.cold_recovery("metadata_invalid", true),
         };
         if !metadata.matches_image(data, header) {
             return self.cold_recovery("metadata_identity_mismatch", true);
@@ -658,8 +641,9 @@ impl<F: FileSystem> RegionPersistence<F> {
                 self.log_cold_recovery("append_shards_rebind_insufficient_free_regions");
                 return Ok(None);
             }
-            if image.metadata.rebind_append_shards(append_shards).is_err() {
-                self.log_cold_recovery("append_shards_rebind_invalid");
+            if let Err(error) = image.metadata.rebind_append_shards(append_shards) {
+                let reason = metadata_rejection_reason(error, "append_shards_rebind_invalid")?;
+                self.log_cold_recovery(reason);
                 return Ok(None);
             }
             self.log_append_shards_rebind_planned(previous_append_shards, append_shards);
@@ -1123,6 +1107,39 @@ fn inspect_or_format_data<D: StorageFile>(
     }
 }
 
+/// Only a short read invalidates a recovery extent. Other I/O failures
+/// abort this open and leave the image available for another attempt.
+fn read_recovery_bytes(file: &dyn PositionedIo, bytes: &mut [u8], offset: u64) -> io::Result<bool> {
+    match read_exact_at(file, bytes, offset) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Decoding and rebinding both allocate scratch space to validate the
+/// recovered queues. A failed allocation gives no reason to discard them.
+fn metadata_rejection_reason(
+    error: RegionMetadataError,
+    invalid: &'static str,
+) -> io::Result<&'static str> {
+    match error {
+        RegionMetadataError::Allocation => Err(region_metadata_io_error(error)),
+        RegionMetadataError::UnsupportedVersion(version) => {
+            Ok(if is_legacy_metadata_version(version) {
+                "legacy_format_dropped"
+            } else {
+                "metadata_version_unsupported"
+            })
+        }
+        RegionMetadataError::InvalidLength
+        | RegionMetadataError::InvalidMagic
+        | RegionMetadataError::ChecksumMismatch
+        | RegionMetadataError::InvalidField(_)
+        | RegionMetadataError::ArithmeticOverflow => Ok(invalid),
+    }
+}
+
 /// Restores each Active Region directly into its reserved MemTable. Nothing
 /// is shared with workers until all footers and partial pages have validated.
 fn restore_active_memtables(
@@ -1157,11 +1174,8 @@ fn restore_active_memtables(
             return Ok(false);
         };
         let footer = &mut buffer[offset..];
-        if let Err(error) = read_exact_at(data_file, footer, footer_abs) {
-            if error.kind() == io::ErrorKind::UnexpectedEof {
-                return Ok(false);
-            }
-            return Err(error);
+        if !read_recovery_bytes(data_file, footer, footer_abs)? {
+            return Ok(false);
         }
         let Some((entries, trailer_bytes)) = footer.split_last_chunk::<FOOTER_TRAILER_SIZE>()
         else {
@@ -1194,11 +1208,8 @@ fn restore_active_memtables(
             else {
                 return Ok(false);
             };
-            if let Err(error) = read_exact_at(data_file, tail, tail_abs) {
-                if error.kind() == io::ErrorKind::UnexpectedEof {
-                    return Ok(false);
-                }
-                return Err(error);
+            if !read_recovery_bytes(data_file, tail, tail_abs)? {
+                return Ok(false);
             }
         }
         staging

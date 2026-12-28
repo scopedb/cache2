@@ -13,7 +13,7 @@
 
 ### Bug fixes
 
-- Preserve a compatible clean cache for retry if index mapping, data handle acquisition, I/O engine setup, or worker creation fails during open.
+- Preserve a compatible clean cache for retry if changing append shards runs out of memory or if index mapping, data handle acquisition, I/O engine setup, or worker creation fails during open.
 - Avoid premature L2 evictions when a small final index page would otherwise receive as many keys as a full page.
 - Preserve unrelated files at the `.state`, `.image`, and `.image.next` paths. Opening a cache rejects unrecognized nonzero sidecars with `InvalidInput` and locked files with `Busy`. A conflicting image path created after open makes `close_warm` fail with `Busy`.
 

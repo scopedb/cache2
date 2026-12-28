@@ -2326,7 +2326,23 @@ fn running_barrier_failures_abort_prepared_workers_and_release_ownership() {
 }
 
 #[test]
-fn runtime_file_failure_preserves_the_clean_image_for_retry() {
+fn metadata_validation_distinguishes_corruption_from_scratch_exhaustion() {
+    assert!(
+        metadata_rejection_reason(RegionMetadataError::ChecksumMismatch, "metadata_invalid")
+            .is_ok()
+    );
+    let failure = metadata_rejection_reason(
+        RegionMetadataError::Allocation,
+        "append_shards_rebind_invalid",
+    )
+    .unwrap_err();
+    let error = from_io(ErrorOperation::Open, failure);
+    assert_eq!(error.kind(), ErrorKind::ResourceExhausted);
+    assert!(!error.is_retryable());
+}
+
+#[test]
+fn recovery_reads_and_handle_failures_preserve_the_clean_image_for_retry() {
     let directory = TestDirectory::new("region");
     let data = test_data_superblock();
     let mut session = CacheSession::for_test(directory.paths.clone(), data, 8).unwrap();
@@ -2335,13 +2351,31 @@ fn runtime_file_failure_preserves_the_clean_image_for_retry() {
     let state = fs::read(&directory.paths.state).unwrap();
     let image = fs::read(&directory.paths.image).unwrap();
     let (file_system, faults) = FaultFileSystem::new();
-    faults.arm(FaultEvent::CloneDataHandles, 1, FaultAction::Error(5));
-    let opened =
-        CacheSession::for_test_with_file_system(directory.paths.clone(), data, 8, file_system);
-    assert_eq!(opened.err().unwrap().raw_os_error(), Some(5));
-    assert!(faults.events().contains(&FaultEvent::CloneDataHandles));
-    assert!(fs::read(&directory.paths.state).unwrap() == state);
-    assert!(fs::read(&directory.paths.image).unwrap() == image);
+    let fail_open = |event, occurrence| {
+        faults.arm(event, occurrence, FaultAction::Error(5));
+        let opened = CacheSession::for_test_with_file_system(
+            directory.paths.clone(),
+            data,
+            8,
+            file_system.clone(),
+        );
+        faults.assert_triggered();
+        assert_eq!(opened.err().unwrap().raw_os_error(), Some(5));
+        assert!(fs::read(&directory.paths.state).unwrap() == state);
+        assert!(fs::read(&directory.paths.image).unwrap() == image);
+    };
+    // Stop after restoring the Active Regions, then fail each read in
+    // that recovery in turn without assuming a particular I/O count.
+    fail_open(FaultEvent::CloneDataHandles, 1);
+    let reads = faults
+        .events()
+        .iter()
+        .filter(|event| **event == FaultEvent::Read)
+        .count();
+    assert!(reads > 0);
+    for occurrence in 1..=reads {
+        fail_open(FaultEvent::Read, occurrence);
+    }
     let mut retry = CacheSession::for_test(directory.paths.clone(), data, 8).unwrap();
     assert_eq!(retry.startup(), StartupMode::Warm);
     assert_eq!(retry.get_value(b"key").unwrap().unwrap().value(), b"value");

@@ -104,7 +104,7 @@ async fn flush_cache(cache: Cache) -> std::io::Result<()> {
 
 A plan that fits a new cache can still return `Open` with `InvalidInput` when the saved layout exceeds the new disk or memory budget, or a saved Region cannot hold the requested average or maximum record. The clean image remains available. Retry with suitable inputs. Use an explicit layout through `CacheConfig::new` only if replacing incompatible contents is acceptable.
 
-`Cache::open` and `Cache::open_with_handle` report `Open`. If mapping a compatible clean image, acquiring data handles, allocating runtime buffers, or starting the selected I/O engine or workers fails, correct the resource problem and retry with the same files. A failed session-state write or sync can still cause a cold start. Check `Cache::startup_mode()` after reopening.
+`Cache::open` and `Cache::open_with_handle` report `Open`. A compatible clean image remains available if metadata validation runs out of memory, including when changing append shards. Other setup failures such as index mapping, handle acquisition, or worker startup also preserve the image. For `ResourceExhausted`, `is_retryable()` returns `false`. Correct the resource problem before opening the same files again. A failed session-state write or sync can still cause a cold start. Check `Cache::startup_mode()` after reopening.
 
 An unrecognized nonzero file at the data path or any of its `.state`, `.image`, and `.image.next` paths causes `InvalidInput` before any cache file is created, truncated, or removed. A conflicting owner causes `Busy`. If a new file occupies a reserved image path after open, `close_warm` reports `Busy` and leaves that file in place. Check ownership of all four paths before reopening.
 
