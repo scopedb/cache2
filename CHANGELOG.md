@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## v0.8.0
+## v0.8.0 (2026-12-29)
 
 ### Breaking changes
 
