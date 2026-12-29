@@ -780,7 +780,7 @@ fn write_ordinals(
     for ordinal in ordinals {
         let key = benchmark_key(ordinal);
         value[..8].copy_from_slice(&(ordinal as u64).to_le_bytes());
-        let (receipt, attempts) = put_eventually(
+        let attempts = put_eventually(
             cache,
             black_box(&key),
             black_box(&*value),
@@ -791,7 +791,7 @@ fn write_ordinals(
         totals.throttled += usize::from(attempts > 1);
         totals.checksum = totals
             .checksum
-            .wrapping_add(receipt.rotate_left((ordinal % 64) as u32));
+            .wrapping_add((ordinal as u64).rotate_left((ordinal % 64) as u32));
     }
     Ok(totals)
 }

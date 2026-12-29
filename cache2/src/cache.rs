@@ -68,16 +68,14 @@ pub mod session;
 
 /// Storage tier that served a lookup.
 ///
-/// An L2 hit (from a lock-free volatile MemTable or a validated Region read)
-/// that is promoted to L1 before return still reports [`CacheTier::L2`],
-/// matching the hit counters.
+/// A hit reports its original tier even if the cache also promotes the
+/// value to L1 before returning it.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum CacheTier {
     /// Process-local in-memory storage.
     L1,
-    /// A validated Region or lock-free volatile MemTable lookup, including a
-    /// value promoted to L1.
+    /// File-backed tier. A hit can come from buffered writes without disk I/O.
     L2,
 }
 
@@ -114,11 +112,7 @@ impl fmt::Debug for Value {
 }
 
 impl Value {
-    /// Returns the storage tier that served this lookup.
-    ///
-    /// An L2 hit (from a volatile MemTable or Region) successfully promoted
-    /// before return still reports [`CacheTier::L2`], matching the hit
-    /// counters.
+    /// Returns the tier that served this lookup, before any promotion.
     pub const fn tier(&self) -> CacheTier {
         if self.inner.is_l1() {
             CacheTier::L1
@@ -317,69 +311,66 @@ impl Cache {
         self.startup
     }
 
-    /// Stores a value and returns its monotonic mutation sequence.
+    /// Requests an L2 write and best-effort L1 admission.
     ///
-    /// Stages the value for L2 and attempts L1 admission. Reads can hit a
-    /// staged value before [`Self::drain`], even with L1 disabled. A staged
-    /// hit requires no disk I/O and reports [`CacheTier::L2`].
-    ///
-    /// A later lookup can still miss or return an older value. Use versioned
-    /// keys when freshness matters.
-    ///
-    /// Keys are limited to 4 KiB. The complete encoded record must fit in one
-    /// Region; the Region fit determines the value limit.
+    /// `Ok(())` means the cache accepted the request for background processing.
+    /// Borrowed input buffers can be reused immediately. A subsequent
+    /// [`Self::get`] may miss or return an older value, even after [`Self::drain`].
+    /// Use versioned keys when freshness matters.
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for an oversized key or
-    /// record and [`ErrorKind::Overloaded`](crate::ErrorKind::Overloaded) when bounded mutation
-    /// admission is busy. Returns [`ErrorKind::Unavailable`](crate::ErrorKind::Unavailable) after
-    /// close starts or a background worker fails. Runtime and device failures use their
-    /// corresponding structured classifications.
-    pub fn put(&self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<u64, Error> {
+    /// - [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) if the key exceeds 4 KiB or
+    ///   the encoded record exceeds one Region.
+    /// - [`ErrorKind::Overloaded`](crate::ErrorKind::Overloaded) if the cache cannot accept the
+    ///   request under current pressure or during a drain.
+    /// - [`ErrorKind::ResourceExhausted`](crate::ErrorKind::ResourceExhausted) if allocation fails.
+    /// - [`ErrorKind::Unavailable`](crate::ErrorKind::Unavailable) after close starts or the cache
+    ///   enters a [terminal state](crate::CacheHealth::is_terminal).
+    pub fn put(&self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<(), Error> {
         self.mutate(ErrorOperation::Put, RequestOperation::Put, || {
             self.runtime.put(key.as_ref(), value.as_ref())
         })
     }
 
-    /// Stages a value directly for L2 and returns its monotonic mutation
-    /// sequence.
+    /// Requests an L2 write without admitting the value to L1 on write.
     ///
-    /// Skips L1 admission for this write and removes an older L1 value on a
-    /// best-effort basis. A later [`Self::get`] can hit the staged value before
-    /// [`Self::drain`] and promote it to L1. Use the same key and record limits
-    /// and freshness precautions as for [`Self::put`].
+    /// The cache attempts to remove an older L1 value for this key. A later
+    /// [`Self::get`] can promote the new value to L1. The acceptance and
+    /// freshness rules of [`Self::put`] apply.
     ///
     /// # Errors
     ///
-    /// Uses the same input, overload, runtime, and device classifications as
-    /// [`Self::put`], including [`ErrorKind::Unavailable`](crate::ErrorKind::Unavailable)
-    /// after close starts or a background worker fails, with [`ErrorOperation::PutL2`] as its
-    /// context.
-    pub fn put_l2(&self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<u64, Error> {
+    /// Uses the same error classifications as [`Self::put`] with
+    /// [`ErrorOperation::PutL2`] as the operation.
+    pub fn put_l2(&self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<(), Error> {
         self.mutate(ErrorOperation::PutL2, RequestOperation::PutL2, || {
             self.runtime.put_l2(key.as_ref(), value.as_ref())
         })
     }
 
-    /// Deletes a key and returns its monotonic mutation sequence.
+    /// Requests best-effort removal of a key from both tiers.
     ///
-    /// This removes the L2 mapping and cleans L1 on a best-effort basis using bounded in-memory
-    /// work. Keys are limited to 4 KiB.
+    /// `Ok(())` means the cache accepted the request. A later lookup can
+    /// still return a cached value, even after [`Self::drain`]. Use versioned
+    /// keys to prevent reuse of stale data.
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for an oversized key and
-    /// [`ErrorKind::Overloaded`](crate::ErrorKind::Overloaded) when bounded mutation admission is
-    /// busy. Returns [`ErrorKind::Unavailable`](crate::ErrorKind::Unavailable) after close starts
-    /// or a background worker fails. Runtime and device failures remain explicit.
-    pub fn delete(&self, key: impl AsRef<[u8]>) -> Result<u64, Error> {
+    /// A key longer than 4 KiB returns
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput). Other
+    /// admission errors follow [`Self::put`] with [`ErrorOperation::Delete`]
+    /// as the operation. Fill control does not pause deletions.
+    pub fn delete(&self, key: impl AsRef<[u8]>) -> Result<(), Error> {
         self.mutate(ErrorOperation::Delete, RequestOperation::Delete, || {
             self.runtime.delete(key.as_ref())
         })
     }
 
     /// Looks up a value in L1 and then L2.
+    ///
+    /// A hit matches the key but may be stale. A miss can occur even after
+    /// a successful write. Lookups do not wait for pending mutations.
     ///
     /// [`CachePolicy::LowLatency`](crate::CachePolicy::LowLatency) allows at
     /// most one on-disk record read. With
@@ -394,7 +385,7 @@ impl Cache {
     /// error. Only execution slots have a wait queue. A key longer than 4 KiB
     /// is always a miss.
     ///
-    /// Once close starts, every lookup returns a miss.
+    /// Lookups started after close begins return a miss.
     ///
     /// # Errors
     ///
@@ -438,12 +429,12 @@ impl Cache {
         result
     }
 
-    /// Waits until all accepted mutations have flushed to storage and published
-    /// their L2 index mappings.
+    /// Waits for previously accepted mutations and their L2 writes to finish.
     ///
-    /// Staged writes are visible to lookups before this call. Draining keeps
-    /// the cache open and does not provide crash durability. Use
-    /// [`Self::close_warm`] to publish a recovery image.
+    /// While draining, new mutations can return
+    /// [`ErrorKind::Overloaded`](crate::ErrorKind::Overloaded). Reads continue.
+    /// Success does not guarantee a hit, freshness, or crash durability.
+    /// Use [`Self::close_warm`] to publish a recovery image.
     ///
     /// # Errors
     ///
@@ -457,8 +448,8 @@ impl Cache {
 
     /// Samples logical pool occupancy and waiting reads without scanning cache metadata.
     ///
-    /// Callers can sample this before admitting a batch. The result does not reserve
-    /// slots or guarantee that the next read can acquire one.
+    /// This sample reserves no capacity. Free write I/O slots do not indicate
+    /// how many more mutations the cache can accept.
     ///
     /// # Errors
     ///
@@ -469,7 +460,9 @@ impl Cache {
         Ok(self.runtime.io_pressure())
     }
 
-    /// Returns a point-in-time operational snapshot.
+    /// Samples health, resource usage, and activity for this open.
+    ///
+    /// Concurrent updates can appear in different fields at different times.
     ///
     /// Activity and I/O counters are cumulative for this open and are populated
     /// only when `RuntimeOptions::stats.activity_counters` is enabled; health
@@ -477,8 +470,7 @@ impl Cache {
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::Unavailable`](crate::ErrorKind::Unavailable) after close starts, or a
-    /// structured runtime failure if the snapshot cannot be read.
+    /// Returns [`ErrorKind::Unavailable`](crate::ErrorKind::Unavailable) after close starts.
     pub fn snapshot(&self) -> Result<CacheSnapshot, Error> {
         self.ensure_open(ErrorOperation::Snapshot)?;
         Ok(self.runtime.snapshot())
@@ -493,7 +485,7 @@ impl Cache {
     ///
     /// # Errors
     ///
-    /// Uses the same availability and runtime failures as [`Self::snapshot`].
+    /// Uses the same availability check as [`Self::snapshot`].
     pub fn stats_snapshot(&self) -> Result<CacheStatsSnapshot, Error> {
         Ok(self.runtime.stats_recorder().snapshot(self.snapshot()?))
     }
@@ -518,7 +510,7 @@ impl Cache {
         )
     }
 
-    /// Stops on Tokio's blocking pool and makes the next open a cold start.
+    /// Finishes accepted work and closes the cache for a cold start.
     ///
     /// Calling this method immediately rejects new operations through every
     /// shared handle; unique [`Arc`] ownership is not required. The first close
@@ -533,13 +525,11 @@ impl Cache {
         self.close(false)
     }
 
-    /// Publishes a clean recovery image on Tokio's blocking pool.
+    /// Finishes accepted mutations and publishes a recovery image for warm restart.
     ///
     /// Calling this method immediately rejects new operations through every
-    /// shared handle; unique [`Arc`] ownership is not required. Accepted
-    /// mutations and their submitted writes are fenced before the image is
-    /// frozen. The first close call wins and continues even if the returned
-    /// future is dropped.
+    /// shared handle. The first close call wins and continues even if the
+    /// returned future is dropped. A separate [`Self::drain`] is unnecessary.
     ///
     /// # Errors
     ///
@@ -559,8 +549,8 @@ impl Cache {
         &self,
         operation: ErrorOperation,
         stats_operation: RequestOperation,
-        mutation: impl FnOnce() -> io::Result<u64>,
-    ) -> Result<u64, Error> {
+        mutation: impl FnOnce() -> io::Result<()>,
+    ) -> Result<(), Error> {
         let guard = self
             .mutation_recording
             .then(|| self.runtime.stats_recorder().begin(stats_operation));

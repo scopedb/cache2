@@ -24,13 +24,14 @@ rust-version = "1.98"
 
 [workspace.dependencies]
 # Workspace crates
-cache2 = { path = "cache2", version = "0.7.0" }
+cache2 = { path = "cache2", version = "0.8.0" }
 
 # Crates.io dependencies
 asyncband = { version = "0.8.0", features = ["barrier", "event", "semaphore"] }
 cargo_metadata = { version = "0.23.1" }
 clap = { version = "4.6.7", features = ["derive"] }
 crc-fast = { version = "1.10.0", default-features = false, features = ["std"] }
+crossbeam-queue = "0.3.14"
 hashcrew = { version = "0.3.0", features = ["std", "crc", "xxhash"] }
 io-uring = { version = "0.7.16" }
 libc = { version = "0.2.191" }

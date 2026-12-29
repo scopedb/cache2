@@ -40,8 +40,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     runtime.stats.io_latency = true;
     let cache = Cache::open(path, CacheConfig::new(storage, runtime)?).await?;
     cache.put("example", "value")?;
-    let _value = cache.get("example").await?;
     cache.drain().await?;
+    let _value = cache.get("example").await?;
     // Pass this owned, cumulative snapshot to the application's metrics adapter.
     // It carries collection modes/scopes; bucket bounds and sums use nanoseconds.
     let stats = cache.stats_snapshot()?;

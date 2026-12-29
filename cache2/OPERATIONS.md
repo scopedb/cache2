@@ -8,17 +8,17 @@ Give each cache a dedicated directory. A data path of `a` reserves `a.state`, `a
 
 C² accepts one data-file path and creates associated state and recovery files. Reserve space using `StorageLayout::peak_disk_bytes()`, which includes more than the requested Region capacity. One open instance exclusively owns those files. For multiple homogeneous SSDs, expose RAID0 or an equivalent striped block device below the filesystem; losing any member discards the complete cache.
 
-The managed-memory limit covers cache-managed allocations, including the index, L1, append and reclaim buffers, metadata, cache-owned threads, recovery scratch, and transient reads. It is not an RSS limit: allocator metadata, Tokio, application overhead, mapped-file residency, and the kernel page cache are outside it. Leave dynamic headroom above `CacheConfig::minimum_memory_bytes()` for concurrent reads and values retained by callers. See the [resource model](CONFIGURATION.md#resource-model) for sizing interactions.
+The managed-memory limit covers cache-managed allocations, including the index, L1, append and reclaim buffers, metadata, cache-owned threads, recovery scratch, and transient reads. It is not an RSS limit: allocator metadata, Tokio, application overhead, mapped-file residency, and the kernel page cache are outside it. Leave headroom above `CacheConfig::minimum_memory_bytes()` for pending writes, concurrent reads and values retained by callers. See the [resource model](CONFIGURATION.md#resource-model) for sizing interactions.
 
 ## Shutdown and restart
 
-Choose the shutdown operation according to whether the next open should reuse cached data:
+Use `drain()` to finish a batch while keeping the cache open. It can temporarily reject new mutations with `Overloaded`. Reads can still miss or return an older value after a successful drain. Both close methods wait for accepted mutations, so a separate drain before closing is unnecessary.
 
 | Operation    | Completion and restart behavior                                                                                                   |
 | ------------ | --------------------------------------------------------------------------------------------------------------------------------- |
-| `drain`      | Waits for accepted Region writes and L2 index publication; keeps the cache open and does not publish a recovery image.            |
-| `close_warm` | Fences accepted persistent work and publishes a clean recovery image for the next open.                                           |
-| `close_fast` | Fences accepted persistent work and makes the next open start empty.                                                              |
+| `drain`      | Finishes previously accepted mutations and writes. Keeps the cache open without publishing a recovery image.                      |
+| `close_warm` | Finishes accepted work and publishes a recovery image for the next open.                                                          |
+| `close_fast` | Finishes accepted work and makes the next open start empty.                                                                       |
 | Drop         | Performs a synchronous fast close and can block the dropping thread.                                                              |
 | Unclean exit | The next open starts empty. Mutations do not provide crash durability.                                                            |
 
@@ -38,7 +38,7 @@ Check `cache.snapshot()?.health.is_terminal()` during routine monitoring. Replac
 
 A timed-out background write or reclaim enters `CacheHealth::Recovering`: new fills return overload while reads and deletes continue. Fills resume when the original operations finish. `RuntimeOptions::io_recovery_timeout` defaults to `None`, waiting for completion or close; a finite recovery budget can terminate the instance. See [background I/O recovery](CONFIGURATION.md#background-io-recovery) and [Error handling](ERRORS.md#transient-background-timeouts) for the boundaries.
 
-Optional `FillControlOptions::Observe` reports pre-timeout fill pressure without rejecting fills. `Adaptive` also pauses new fills and paces non-essential flushes. These pauses do not change `CacheHealth::Running`. Inspect `CacheSnapshot::fill_control` to distinguish a controller pause from staging pressure. See [adaptive fill admission](CONFIGURATION.md#adaptive-fill-admission) for tuning.
+Optional `FillControlOptions::Observe` reports pre-timeout fill pressure without rejecting fills. `Adaptive` also pauses new fills and paces non-essential flushes. These pauses do not change `CacheHealth::Running`. Inspect `CacheSnapshot::fill_control` to distinguish a controller pause from mutation queue pressure. See [adaptive fill admission](CONFIGURATION.md#adaptive-fill-admission) for tuning.
 
 ## Metrics
 
@@ -46,12 +46,12 @@ Choose the snapshot API according to the information and collection cost:
 
 | API                        | Information                                                                                                      | Collection policy                                                                                  |
 | -------------------------- | ---------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `Cache::io_pressure`       | Foreground read, write and reclaim occupancy, queued reads and background deferral counts.                       | Always available while open. Cost scales with the number of I/O lanes.                             |
+| `Cache::io_pressure`       | Read, background write and reclaim I/O occupancy, queued reads and background deferral counts.                   | Always available while open. Cost scales with the number of I/O lanes.                             |
 | `Cache::snapshot`          | Health and resource gauges; cumulative activity and I/O counters when enabled.                                   | Gauges are always available; enable `RuntimeOptions::stats.activity_counters` for activity series. |
 | `Cache::stats_snapshot`    | The summary plus optional public request outcomes and request/I/O latency histograms, without scanning metadata. | Configure `StatsOptions` before opening; repeated readers do not reset counters.                   |
 | `Cache::detailed_snapshot` | L1, index, write-buffer pressure, I/O, and Region metadata in addition to the summary.                           | Use for periodic diagnostics; it scans metadata and should stay off the request path.              |
 
-For client batch admission, sample `Cache::io_pressure()` once per scheduling decision. `read.capacity - read.in_flight` estimates unused execution slots. Check `read_waiters` for queued demand. The sample reserves no capacity and does not measure device bandwidth or queue delay. Use changes in `flush_deferrals` and `reclaim_deferrals` to count scheduling decisions since the previous sample, even if another wake shortened a wait.
+For read batch admission, sample `Cache::io_pressure()` once per scheduling decision. `read.capacity - read.in_flight` estimates unused execution slots. Check `read_waiters` for queued demand. The sample reserves no capacity. Write occupancy describes background I/O. It cannot predict whether the next mutation will succeed. Use changes in `flush_deferrals` and `reclaim_deferrals` to count scheduling decisions since the previous sample, even if another wake shortened a wait.
 
 `StatsOptions` independently enables request outcomes, L1-hit, L2-lookup and mutation latency (`Off`, `Full`, or `Sampled`), and full I/O latency by read/write/reclaim role. Structured request rows include their timing scope and collection mode. Full timing avoids sampling work; sampled histograms retain actual sample counts and cannot guarantee observation of rare tail events. Recorder storage is preallocated, bounded, and charged to managed memory.
 
@@ -64,7 +64,8 @@ cargo run --package examples --example stats -- <cache-data-path>
 An OpenTelemetry or Prometheus adapter can export:
 
 - Get outcomes from `l1_hits`, `l2_hits`, `l2_misses`, and `l2_read_overloads`.
-- Mutation volume and `write_rejections`.
+- Mutation acceptance from `puts`, `deletes` and `written_bytes`. These include pending work. Mutation latency covers calls through acceptance or rejection. Include `drain()` when measuring completed batches.
+- Mutation overloads from `write_rejections`. The subset `write_buffer_rejections` in the detailed snapshot counts write capacity and managed-memory pressure. Check for a concurrent drain, recovery, or fill control pause when these counts diverge.
 - I/O requests, operations, bytes, request time, and slot-wait time.
 - Reclaim progress, managed memory, and cache health.
 

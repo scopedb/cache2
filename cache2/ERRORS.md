@@ -1,11 +1,13 @@
 # Error handling
 
-C² separates normal cache outcomes from failures. A miss, stale hit, L1 bypass, eviction, rejected recovery image, or transition to read miss-only mode is not an error. Public operations return `Result<T, Error>`, where `Error` is the C² error type.
+A cache miss, stale hit, or eviction is a normal outcome. Public operations return `Result<T, Error>`. A cache failure can also appear as an ordinary miss, so check instance health separately from request results.
 
 Use two checks for routine error handling.
 
 - `error.is_retryable()` returns `true` for `Overloaded` and for `Busy` during `open`. Bound retries by the original deadline and back off between attempts. A retry is a new operation, so preserve the order of writes and deletes for the same key. A failed `close_warm` is final even when it reports `Busy`.
 - `cache.snapshot()?.health.is_terminal()` returns `true` for `MissOnly` and `Failed`. Replace these instances. Check health during monitoring because a failed read can appear as an ordinary miss. An invalid key or value can fail a request while the instance remains healthy.
+
+In either terminal state (`CacheHealth::MissOnly` or `CacheHealth::Failed`), new valid mutations return `ErrorKind::Unavailable`. Replace the instance even if reads continue to return ordinary misses.
 
 For diagnostics, inspect the structured cause.
 
@@ -31,9 +33,11 @@ fn cache_value(cache: &Cache, key: &[u8], value: &[u8]) -> Result<(), Error> {
 }
 ```
 
+For `put`, `put_l2`, and `delete`, `Overloaded` means the cache did not accept the request. Limited write capacity, managed-memory pressure, or a concurrent `drain()` can cause this result. A system allocation failure while copying the input returns `ResourceExhausted`. Once a request is accepted, a later background failure can surface through instance health or `drain()`.
+
 With immediate read admission, read-pool or buffer pressure returns `Ok(None)`. With waiting enabled, queue saturation, buffer pressure and deadline expiry return `ErrorKind::Overloaded`. Reads wait only for execution slots. Buffer pressure can cause immediate overload even for staged values. Check `cache.config().runtime().read_admission` after automatic sizing. The [`RuntimeOptions::high_hit_rate()` preset](CONFIGURATION.md#hit-rate-oriented) enables waiting. Its optional second read after Region reuse requires immediate capacity and can also return overload. Bound application retries against the full request deadline.
 
-With `FillControlOptions::Adaptive`, new fills also return `ErrorKind::Overloaded` during controller pauses or paced-flush back-pressure; inspect `CacheSnapshot::fill_control` to distinguish controller pauses from staging pressure. Pre-timeout pauses leave `CacheHealth::Running` unchanged and do not affect reads or deletes.
+With `FillControlOptions::Adaptive`, a controller pause rejects new fills with `ErrorKind::Overloaded`. Check `CacheSnapshot::fill_control` for pauses. Reads and deletions bypass fill control but remain subject to their own capacity limits.
 
 ## Classifications
 
@@ -43,13 +47,13 @@ With `FillControlOptions::Adaptive`, new fills also return `ErrorKind::Overloade
 | `Unsupported`       | The selected I/O engine, mode, or platform capability is unavailable.                   | Select a supported configuration or build target; inspect the I/O source for the missing requirement. |
 | `Busy`              | `open` or `close_warm` encountered a file ownership conflict.                           | Resolve the conflict before opening the cache again.                                                  |
 | `Overloaded`        | A bounded request-path slot, queue, buffer, or deadline is exhausted.                   | Fall through to the authoritative path or retry with a bound.                                         |
-| `ResourceExhausted` | Startup or lifecycle work could not satisfy a required allocation/resource requirement. | Reduce the configured footprint or provide more resources.                                            |
+| `ResourceExhausted` | A required allocation or system resource is unavailable.                                | Reduce the configured footprint or provide more resources.                                            |
 | `Unavailable`       | The runtime, worker, or required service has stopped or was interrupted.                | Stop using this cache instance and reopen or replace it.                                              |
 | `CorruptData`       | Cache data or internal structure failed validation.                                     | Treat the cache as disposable; inspect logs/device health and reopen it.                              |
 | `Io`                | A filesystem or device operation failed.                                                | Inspect `io_kind()`, `raw_os_error()`, and the source chain.                                          |
 | `Internal`          | A worker, synchronization primitive, or internal invariant failed without an OS error.  | Record diagnostics and replace the cache instance.                                                    |
 
-The classification is contextual. For example, `WouldBlock` during `open` is `Busy`, while `WouldBlock` during `put` is `Overloaded`. A managed read-buffer allocation failure during `get` is also `Overloaded`; the same low-level kind during startup is `ResourceExhausted`. A `get` wait-deadline expiry is `Overloaded`, while a device completion timeout reported by `drain` or close is `Io`.
+Error classification depends on the operation. A file lock conflict during `open` is `Busy`. Temporary pressure during a mutation or a read admission timeout is `Overloaded`. A read that cannot reserve a buffer returns a miss with immediate admission or `Overloaded` with waiting enabled. A device completion timeout reported by `drain` or close is `Io`.
 
 ## Operation context
 
@@ -109,7 +113,5 @@ A plan that fits a new cache can still return `Open` with `InvalidInput` when th
 An unrecognized nonzero file at the data path or any of its `.state`, `.image`, and `.image.next` paths causes `InvalidInput` before any cache file is created, truncated, or removed. A conflicting owner causes `Busy`. If a new file occupies a reserved image path after open, `close_warm` reports `Busy` and leaves that file in place. Check ownership of all four paths before reopening.
 
 ## Transient background timeouts
-
-Once a background worker fails and health becomes `CacheHealth::Failed`, subsequent valid mutations return `ErrorKind::Unavailable` even if fill control or recovery is still paused. Replace the failed cache instance.
 
 A background write or reclaim timeout enters `CacheHealth::Recovering` instead of failing the cache immediately: new fills return `ErrorKind::Overloaded` while reads and deletes continue, and fills resume after the timed-out background operations finish. `RuntimeOptions::io_recovery_timeout` defaults to `None` (wait until completion or close); set `Some(duration)` to limit the additional recovery wait, or `Some(Duration::ZERO)` to cancel immediately. Finite-budget exhaustion, actual I/O errors, and invalid completions remain terminal failures.

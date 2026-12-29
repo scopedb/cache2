@@ -66,7 +66,8 @@ pub struct StatsOptions {
     /// Excludes the initial L1 lookup. Early misses before L1 lookup are not
     /// timed.
     pub l2_latency: LatencyMode,
-    /// Time `put`, `put_l2`, and `delete` from entry to their terminal result.
+    /// Time `put`, `put_l2`, and `delete` through acceptance or rejection.
+    /// Excludes subsequent background processing.
     pub mutation_latency: LatencyMode,
     /// Observe engine requests from slot reservation to terminal completion.
     ///
@@ -117,11 +118,11 @@ impl StatsOptions {
 pub enum RequestOperation {
     /// Lookup, starting at first poll; an unpolled future is not a request.
     Get,
-    /// Acceptance into staging with best-effort L1 admission.
+    /// A [`Cache::put`](crate::Cache::put) request.
     Put,
-    /// Acceptance into staging without L1 admission.
+    /// A [`Cache::put_l2`](crate::Cache::put_l2) request.
     PutL2,
-    /// Bounded index deletion and best-effort L1 cleanup.
+    /// A [`Cache::delete`](crate::Cache::delete) request.
     Delete,
 }
 
@@ -153,7 +154,7 @@ pub enum RequestOutcome {
     L2Hit,
     /// No value returned, including fail-open and post-close gets.
     Miss,
-    /// Mutation accepted; does not imply flush or durability.
+    /// Mutation accepted for background processing. Completion and visibility are separate.
     Accepted,
     /// Explicit bounded admission or deadline rejection.
     Overloaded,
@@ -314,7 +315,7 @@ pub enum RequestLatencyScope {
     ///
     /// This is not the full public `get` duration.
     L2Lookup,
-    /// Public `put`, `put_l2`, or `delete` entry through its terminal result.
+    /// Entry to return of `put`, `put_l2`, or `delete`, including rejected calls.
     Mutation,
 }
 

@@ -174,9 +174,9 @@ impl SizingOptions {
         self
     }
 
-    /// Disables the in-memory L1 tier (`l1_capacity_bytes = 0`) for a pure L2
-    /// NVMe block cache backed by lock-free volatile MemTables for unflushed
-    /// reads.
+    /// Disables L1 so that all hits come from L2.
+    ///
+    /// L2 can still serve buffered writes without disk I/O.
     pub const fn without_l1(mut self) -> Self {
         self.l1_memory_percent = Some(0);
         self
@@ -508,7 +508,10 @@ impl WorkerTargets {
             available_shards,
             read_headroom.max(worker_cushion),
         );
-        attach_l1(sizing, config, read_headroom, self.tight)
+        let mut config = attach_l1(sizing, config, read_headroom, self.tight);
+        // Optional write buffer reuse must leave the planned read batch intact.
+        config.planned_read_headroom = read_headroom;
+        config
     }
 }
 

@@ -10,7 +10,7 @@ Add the cache and a Tokio runtime to your application:
 
 ```toml
 [dependencies]
-cache2 = "0.7"
+cache2 = "0.8"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 ```
 
@@ -30,21 +30,28 @@ async fn main() -> Result<(), Error> {
     let config = CacheConfig::plan(sizing)?;
     let cache = Cache::open("cache.data", config).await?;
 
-    // Fill with bytes already obtained from the authoritative source.
-    match cache.put(b"chunk:42", b"cached bytes") {
-        Ok(_) => {}
-        Err(error) if error.is_retryable() => {
-            // Skip this optional fill while the cache is under pressure.
-        }
+    let key = b"chunk:42:v3";
+    let hit = match cache.get(key).await {
+        Ok(value) => value,
+        Err(error) if error.is_retryable() => None,
         Err(error) => return Err(error),
-    }
+    };
 
-    match cache.get(b"chunk:42").await {
-        Ok(Some(value)) => println!("cache hit: {} bytes", value.len()),
-        Ok(None) => println!("cache miss: read from the authoritative source"),
-        Err(error) if error.is_retryable() => println!("cache busy: read from the source"),
-        Err(error) => return Err(error),
-    }
+    let bytes = match hit.as_deref() {
+        Some(bytes) => bytes,
+        None => {
+            // Fetch this version from the authoritative source.
+            let bytes = b"source bytes";
+            // A rejected fill need not delay use of the source bytes.
+            if let Err(error) = cache.put(key, bytes) {
+                if !error.is_retryable() {
+                    return Err(error);
+                }
+            }
+            bytes
+        }
+    };
+    println!("chunk length = {}", bytes.len());
 
     cache.close_warm().await
 }
@@ -56,10 +63,11 @@ If you know the average value size, pass the updated options to the planner with
 
 ## Integration contract
 
-- Keys and values are bytes. Keys may be at most 4 KiB, and each encoded key/value record must fit in one Region. Use keys that identify the version of the source data when freshness matters.
+- Keys and values are bytes. Keys may be at most 4 KiB, and each encoded key/value record must fit in one Region. Include the source version in the key when freshness matters.
 - Misses, eviction, L1 bypass, and overload are normal cache outcomes. Keep the authoritative path available. Use `error.is_retryable()` for bounded retries and `snapshot.health.is_terminal()` to decide when to replace the cache. See [Error handling](ERRORS.md).
-- When the source is expensive, try [`RuntimeOptions::high_hit_rate()`](CONFIGURATION.md#hit-rate-oriented). It enables extra bounded work and a short L2 queue. Handle explicit overload and measure end-to-end latency.
-- `put` and `put_l2` stage writes for L2. Only `put` attempts L1 admission on write. A read can hit a staged value without disk I/O even with L1 disabled. This counts as an L2 hit and can promote the value to L1 when enabled. `drain` waits for writes and L2 index publication. It provides no crash durability.
+- When the source is expensive, try [`RuntimeOptions::high_hit_rate()`](CONFIGURATION.md#hit-rate-oriented). It enables extra bounded work and a short wait for L2 read capacity. Handle explicit overload and measure end-to-end latency.
+- `put`, `put_l2`, and `delete` report whether the cache accepted a request for background processing. Only `put` attempts to populate L1 on write. Deletion is best effort. A subsequent lookup may miss or return a previous value, even after `drain()`.
+- `drain()` waits for accepted work to finish. New mutations can return `ErrorKind::Overloaded` during a drain. Draining provides no crash durability.
 - `close_warm` publishes a clean recovery image. `close_fast`, drop, and an unclean exit make the next open a cold start. Prefer explicit async close because drop can block. See [Operating a cache](OPERATIONS.md#shutdown-and-restart).
 - Configuration construction performs no file access and needs no runtime. Use `CacheConfig::plan(SizingOptions)` for deterministic sizing from explicit disk and memory budgets, or inspect `StorageLayout::peak_disk_bytes()` and `CacheConfig::minimum_memory_bytes()` before opening and leave memory headroom for concurrent reads and retained values. See [Configuration](CONFIGURATION.md).
 
@@ -69,7 +77,7 @@ C² requires Rust 1.98.0 and supports 64-bit Linux, macOS, and Windows. `SizingO
 
 ## Formal verification
 
-Core Format v2 invariants are mechanized in Lean 4 under `formal/` in the repository (`Cache2Protocol`, 7 theorems with zero `sorry` and zero custom axioms, plus an executable trace verifier replaying 28 exported Rust execution traces and 5 negative counterexamples in CI).
+The Lean 4 suite checks the [storage protocol model](ARCHITECTURE.md#formal-protocol-verification). CI also replays traces from Rust tests. These checks do not guarantee that a lookup observes a particular write or deletion.
 
 ## Reference benchmarks (v0.7.0)
 

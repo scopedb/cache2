@@ -676,7 +676,7 @@ fn populate_for_warm_reopen(context: &SoakContext<'_>) -> io::Result<u64> {
         let key = soak_key(key_index as u64);
         loop {
             match context.cache.put(key, &value[..value_bytes]) {
-                Ok(_) => break,
+                Ok(()) => break,
                 Err(error) if error.kind() == ErrorKind::Overloaded => {
                     thread::sleep(OVERLOAD_DELAY);
                 }
@@ -727,7 +727,7 @@ fn run_writer(
         let put_started =
             should_sample(ordinal, context.config.latency_sample_interval).then(Instant::now);
         match context.cache.put(key, &value[..value_bytes]) {
-            Ok(_) => {
+            Ok(()) => {
                 counters.put_latency.record_sampled(put_started);
                 counters.writes.fetch_add(1, Ordering::Relaxed);
                 written_bytes = written_bytes.saturating_add(value_bytes as u64);
@@ -747,7 +747,7 @@ fn run_writer(
                 should_sample(delete_ordinal, context.config.latency_sample_interval)
                     .then(Instant::now);
             match context.cache.delete(key) {
-                Ok(_) => {
+                Ok(()) => {
                     counters.delete_latency.record_sampled(delete_started);
                     counters.deletes.fetch_add(1, Ordering::Relaxed);
                 }

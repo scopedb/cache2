@@ -255,7 +255,7 @@ pub struct RegionReinsertRecord<'a> {
     pub record_bytes: u32,
     // Constructed only after payload validation; the same borrowed bytes and
     // checksum travel together into staging without a second payload scan.
-    payload: RecordPayload<'a>,
+    pub payload: RecordPayload<'a>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1269,11 +1269,7 @@ impl RegionStore {
         }))
     }
 
-    /// Preflights, reserves, and encodes one value directly into a shard's
-    /// aligned fill buffer. Payload checksums are computed before the shard
-    /// mutation gate; the gate protects reservation, copying and fill commit.
-    /// Region reservation and open-span accounting share one manager try-lock.
-    /// This method performs no device I/O and never publishes an index entry.
+    #[cfg(test)]
     pub fn try_stage_value(
         &self,
         staging: &AppendStaging,
@@ -1283,9 +1279,25 @@ impl RegionStore {
         key: &[u8],
         value: &[u8],
     ) -> io::Result<RegionStageValue> {
-        self.validate_stage(staging, record_bytes)?;
         let payload = RecordPayload::new(key, value);
-        match self.try_stage_record(staging, shard_id, hash, record_bytes, &payload, None)? {
+        self.try_stage_payload(staging, shard_id, hash, record_bytes, &payload)
+    }
+
+    /// Preflights, reserves, and encodes one value directly into a shard's
+    /// aligned fill buffer. Payload checksums are computed before the shard
+    /// mutation gate; the gate protects reservation, copying and fill commit.
+    /// Region reservation and open-span accounting share one manager try-lock.
+    /// This method performs no device I/O and never publishes an index entry.
+    pub fn try_stage_payload(
+        &self,
+        staging: &AppendStaging,
+        shard_id: usize,
+        hash: u64,
+        record_bytes: u32,
+        payload: &RecordPayload<'_>,
+    ) -> io::Result<RegionStageValue> {
+        self.validate_stage(staging, record_bytes)?;
+        match self.try_stage_record(staging, shard_id, hash, record_bytes, payload, None)? {
             RegionStageReinsert::Value(value) => Ok(value),
             RegionStageReinsert::SkippedStale { .. } => {
                 unreachable!("foreground value stage never carries a reinsert guard")

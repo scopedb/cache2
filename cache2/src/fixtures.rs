@@ -196,11 +196,11 @@ pub fn splitmix64(mut value: u64) -> u64 {
 }
 
 #[track_caller]
-pub fn eventually_admitted<T>(mut put: impl FnMut() -> io::Result<T>) -> T {
+pub fn eventually_admitted(mut put: impl FnMut() -> io::Result<()>) {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         match put() {
-            Ok(value) => return value,
+            Ok(()) => return,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 assert!(
                     Instant::now() < deadline,
