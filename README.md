@@ -10,7 +10,7 @@ A validated hit may be stale, and pressure may produce a miss or overload. Use v
 
 ```toml
 [dependencies]
-cache2 = "0.7"
+cache2 = "0.8"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 ```
 
@@ -33,7 +33,7 @@ The guides live with the library so that they are also available in its publishe
 
 ## Formal verification
 
-Core Format v2 invariants live in the Lean 4 `Cache2Protocol` suite under [`formal/`](formal/), proving seven theorems with zero `sorry` and zero custom axioms (two-ended Region/footer packing disjointness and 4 KiB page alignment at `>= 64 KiB`, zero read holes across MemTable seal and index publication, monotonic writes and delete-barrier non-resurrection plus an explicit unguarded-reinsert counterexample, ABA-free generation checks and zero-cold-I/O reclaim, five-state Region pool conservation and reclaim liveness, and dual-slot crash safety with foreign-file protection). Run `./formal/verify.sh` to check all theorems, axiom footprints, built-in valid/negative traces, and exported Rust execution traces (28 traces verified in CI).
+The [Lean 4 suite](formal/) checks a model of record layout, publication, reclamation, and recovery. Its consistency proofs apply to mutations already processed in the model. The public API accepts work for background processing and does not guarantee fresh reads. See the [consistency model](cache2/ARCHITECTURE.md#consistency-model) and [verification procedure](cache2/ARCHITECTURE.md#formal-protocol-verification).
 
 ## Reference benchmarks (v0.7.0)
 

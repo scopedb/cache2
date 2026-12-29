@@ -42,6 +42,7 @@ use crate::IoOutcome;
 use crate::IoRole;
 use crate::StatsOptions;
 use crate::cache::runtime::CacheRead;
+use crate::cache::runtime::CacheRuntime;
 use crate::cache::session::CacheSession;
 use crate::config::runtime::CachePolicy;
 use crate::config::runtime::PosixIoOptions;
@@ -107,7 +108,7 @@ use crate::snapshot::DetailedCacheSnapshot;
 use crate::snapshot::StartupMode;
 
 impl CacheSession {
-    fn put_value(&self, key: &[u8], value: &[u8]) -> io::Result<u64> {
+    fn put_value(&self, key: &[u8], value: &[u8]) -> io::Result<()> {
         self.runtime()?.put(key, value)
     }
 
@@ -3442,6 +3443,25 @@ fn contended_delete_on_footerless_active_never_reports_unrecorded_success() {
     assert_eq!(regions.lookup_snapshot(target_hash), Some(target_entry));
 }
 
+// Keep the partition locked until the single-shard writer has allocated
+// the deletion sequence and released the gate protecting its index probe.
+fn stage_contended_delete(runtime: &CacheRuntime, hash: u64, key: &[u8]) {
+    let regions = runtime.regions();
+    let held = regions.index.storage().write_hash_partition(hash).unwrap();
+    let before = regions.manager.lock().unwrap().next_seqno();
+    eventually_admitted(|| runtime.delete(key));
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while regions.manager.lock().unwrap().next_seqno() == before {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "delete did not reach staging"
+        );
+        thread::yield_now();
+    }
+    drop(regions.lock_append_for_test(regions.append_shard(hash)));
+    drop(held);
+}
+
 #[test]
 fn flushed_tombstone_only_active_region_rotates_cleanly_without_stale_receipt() {
     let directory = TestDirectory::new("runtime-tombstone-only-rotate");
@@ -3484,14 +3504,7 @@ fn flushed_tombstone_only_active_region_rotates_cleanly_without_stale_receipt() 
         // and `drain()` flushes it via `FlushMode::Partial` (`unflushed == 0`).
         let del_key_1 = b"contended-tomb-1";
         let del_hash_1 = hash_key(data.hash_seed, del_key_1);
-        let held_1 = runtime
-            .regions()
-            .index
-            .storage()
-            .write_hash_partition(del_hash_1)
-            .unwrap();
-        eventually_admitted(|| runtime.delete(del_key_1));
-        drop(held_1);
+        stage_contended_delete(&runtime, del_hash_1, del_key_1);
         runtime.drain().unwrap();
 
         let wait_reclaim_idle = || {
@@ -3533,14 +3546,7 @@ fn flushed_tombstone_only_active_region_rotates_cleanly_without_stale_receipt() 
             b"contended-tomb-2b".as_slice(),
         ] {
             let del_hash = hash_key(data.hash_seed, del_key);
-            let held = runtime
-                .regions()
-                .index
-                .storage()
-                .write_hash_partition(del_hash)
-                .unwrap();
-            eventually_admitted(|| runtime.delete(del_key));
-            drop(held);
+            stage_contended_delete(&runtime, del_hash, del_key);
         }
         runtime.drain().unwrap();
 
@@ -3957,13 +3963,11 @@ fn warm_reopen_unaligned_tail_then_append_page_aligned_64k_record() {
         assert_eq!(reopened.startup(), StartupMode::Warm);
         let runtime = reopened.runtime().unwrap().clone();
         eventually_admitted(|| runtime.put_l2(b"post-64k", &large_val));
-        // Volatile read before drain succeeds immediately.
+        runtime.drain().unwrap();
         assert_eq!(
             runtime.get(b"post-64k").unwrap().unwrap().value(),
             large_val.as_slice()
         );
-        runtime.drain().unwrap();
-
         let hash = hash_key(data.hash_seed, b"post-64k");
         let candidate = runtime.regions().begin_point_read(hash).unwrap();
         assert_eq!(candidate.entry.location.region_id(), 0);
@@ -4055,12 +4059,7 @@ fn mixed_small_and_64k_records_reclaim_and_hot_reinsert() {
         unreachable!()
     };
 
-    // Phase 1: insert `hot-small` and `hot-64k` into shard 0's first Region,
-    // `drain()` to publish them to `RegionIndex`, and heat both keys immediately.
-    // Then fill shard 0 until the first `WouldBlock` triggers rotation 1
-    // (`free_regions: 3 -> 2 == ahead_watermark`) and stop immediately without
-    // retrying into the newly swapped active buffer (so a slow `pwrite` can
-    // never cause a 2nd rotation during Phase 1).
+    // Publish and heat both keys in shard 0's first Region.
     let hot_small_key = key_for_shard(0, "hot-sm", 0);
     let hot_large_key = key_for_shard(0, "hot-64k", 0);
     let hot_small_val = vec![0x11_u8; 1024];
@@ -4090,88 +4089,28 @@ fn mixed_small_and_64k_records_reclaim_and_hot_reinsert() {
         );
     }
 
-    let fill_shard_until_rotation = |target_shard: usize,
-                                     sm_prefix: &str,
-                                     lg_prefix: &str,
-                                     target_rotations: u64| {
-        let mut seq = 0_u32;
-        'fill: while runtime.snapshot().region_rotations < target_rotations {
-            let sk = key_for_shard(target_shard, sm_prefix, seq);
-            seq += 1;
-            let lk = key_for_shard(target_shard, lg_prefix, seq);
-            seq += 1;
-            for (key, val) in [
-                (sk.as_bytes(), cold_small_val.as_slice()),
-                (lk.as_bytes(), cold_large_val.as_slice()),
-            ] {
-                loop {
-                    let rotation_started = || {
-                        runtime.snapshot().region_rotations >= target_rotations
-                            || runtime.regions().rotation_requested(target_shard).unwrap()
-                            || u64::from(
-                                runtime
-                                    .detailed_snapshot()
-                                    .unwrap()
-                                    .region
-                                    .free_region_count,
-                            ) <= 3 - target_rotations
-                    };
-                    if rotation_started() {
-                        let rot_deadline = std::time::Instant::now() + Duration::from_secs(5);
-                        while runtime.snapshot().region_rotations < target_rotations
-                            && std::time::Instant::now() < rot_deadline
-                        {
-                            thread::sleep(Duration::from_millis(2));
-                        }
-                        assert!(
-                            runtime.snapshot().region_rotations >= target_rotations,
-                            "shard {target_shard} rotation {target_rotations} did not complete"
-                        );
-                        break 'fill;
-                    }
-                    match runtime.put_l2(key, val) {
-                        Ok(_) => break,
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                            if rotation_started() {
-                                let rot_deadline =
-                                    std::time::Instant::now() + Duration::from_secs(5);
-                                while runtime.snapshot().region_rotations < target_rotations
-                                    && std::time::Instant::now() < rot_deadline
-                                {
-                                    thread::sleep(Duration::from_millis(2));
-                                }
-                                assert!(
-                                    runtime.snapshot().region_rotations >= target_rotations,
-                                    "shard {target_shard} rotation {target_rotations} did not complete"
-                                );
-                                break 'fill;
-                            }
-                            thread::sleep(Duration::from_millis(1));
-                        }
-                        Err(error) => {
-                            panic!("unexpected shard {target_shard} put_l2 error: {error}")
-                        }
-                    }
-                }
-            }
-            assert!(
-                seq < 200,
-                "failed to trigger shard {target_shard} rotation {target_rotations}"
-            );
-        }
-    };
-
-    fill_shard_until_rotation(0, "cold-s0-sm", "cold-s0-64k", 1);
+    // One Region of cold payload plus headers, padding and the two hot
+    // records forces exactly one rotation. A full queue only indicates
+    // admission pressure and tells us nothing about Region boundaries.
+    for n in 0..region_size as usize / cold_large_val.len() {
+        let small = key_for_shard(0, "cold-s0-sm", n as u32);
+        let large = key_for_shard(0, "cold-s0-64k", n as u32);
+        eventually_admitted(|| runtime.put_l2(small.as_bytes(), &cold_small_val));
+        eventually_admitted(|| runtime.put_l2(large.as_bytes(), &cold_large_val));
+    }
     runtime.drain().unwrap();
     assert_eq!(runtime.snapshot().region_rotations, 1);
     assert_eq!(runtime.snapshot().reclaim.regions, 0);
 
-    // Phase 2: fill shard 1's Active Region until the first `WouldBlock`
-    // (`NeedsRotation`) triggers the 2nd rotation, then stop immediately without
-    // retrying or calling `drain()`. That leaves both `append_gates[0]` and the
-    // global `RegionManager` mutex idle when ahead reclaim reinserts `hot-small`
-    // and `hot-64k` onto shard 0.
-    fill_shard_until_rotation(1, "cold-s1-sm", "cold-s1-64k", 2);
+    // At the free watermark a full Region stays active until the next
+    // append. Publish one footerless record, then trigger rotation with
+    // a single small write. Avoid a backlog or a drain fence while the
+    // reclaimer tries to reinsert both hot records on shard 0.
+    let trigger = key_for_shard(1, "rotate-s1", 0);
+    let value = vec![0x55; region_size as usize - RECORD_HEADER_SIZE - trigger.len()];
+    runtime.put_l2(trigger.as_bytes(), &value).unwrap();
+    runtime.drain().unwrap();
+    runtime.put_l2(trigger.as_bytes(), b"next").unwrap();
 
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while runtime.snapshot().reclaim.regions == 0 {
@@ -4344,14 +4283,7 @@ fn contended_delete_tombstone_wakes_worker_and_flushes_without_drain() {
         assert!(runtime.regions().lookup_snapshot(hash).is_some());
 
         // Hold partition write lock so delete stages a tombstone onto the idle shard.
-        let held = runtime
-            .regions()
-            .index
-            .storage()
-            .write_hash_partition(hash)
-            .unwrap();
-        runtime.delete(key).unwrap();
-        drop(held);
+        stage_contended_delete(&runtime, hash, key);
 
         // Without calling `drain()` or any further `put()`, the background append
         // worker MUST wake up and flush the staged tombstone to clear `RegionIndex`.

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## v0.8.0
+
+### Breaking changes
+
+- `put`, `put_l2`, and `delete` now return `Result<(), Error>`. Remove uses of the returned sequence number. `Ok(())` means the cache accepted the request for background processing. Await `drain()` to finish previously accepted work. A lookup can still miss or return an older value. Use versioned keys when freshness matters.
+- Each write shard needs additional memory for pending requests and a worker. Recheck `CacheConfig::minimum_memory_bytes()` for fixed configurations. If a configuration no longer fits, increase the managed-memory budget or reduce `RuntimeOptions::append_shards`.
+
+### Notable changes
+
+- Writes and deletes can return `Overloaded` when a shard runs out of queue capacity. Skip optional fills or retry within a deadline. Mutation latency measures request admission. Include `drain()` when measuring the time to complete a batch.
+
 ## v0.7.0 (2026-12-29)
 
 ### Breaking changes

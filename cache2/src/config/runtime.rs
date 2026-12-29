@@ -17,6 +17,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use crate::StatsOptions;
+use crate::cache::runtime::MutationQueue;
 use crate::cache::runtime::metrics::ActivityMetrics;
 use crate::config::CacheConfig;
 use crate::config::StorageLayout;
@@ -477,10 +478,11 @@ pub struct RuntimeOptions {
     ///
     /// Urgent work, drains, and close bypass the delay. Read admission is unchanged.
     pub background_io_yield_at_reads: Option<usize>,
-    /// Hash-routed append paths, from 1 through 256 (default 4).
+    /// Number of independent write shards, from 1 through 256 (default 4).
     ///
-    /// Each shard needs one Active Region, two Region-sized buffers, and a
-    /// worker; the layout also needs one spare Region.
+    /// More shards can spread write pressure but increase the minimum
+    /// memory budget. The layout needs at least one Region per shard and
+    /// one spare Region.
     pub append_shards: u32,
     /// Retained L1 byte budget, including keys, values, and ownership charges.
     ///
@@ -503,8 +505,9 @@ pub struct RuntimeOptions {
     /// Per-append-shard threshold for requesting a flush, in 4 KiB multiples
     /// through 4 MiB (the default).
     ///
-    /// Partial buffers also flush on a bounded delay, pressure, and completion
-    /// barriers.
+    /// Smaller batches can also flush on a timer, under pressure, or during
+    /// [`Cache::drain`](crate::Cache::drain). This threshold sets neither the
+    /// maximum value size nor a visibility deadline.
     pub write_flush_threshold_bytes: usize,
     /// Activity counters, request outcomes, and latency distributions.
     ///
@@ -644,6 +647,7 @@ impl CacheConfig {
             }
             Ok(Self {
                 sizing: None,
+                planned_read_headroom: 0,
                 storage,
                 runtime,
                 l1_entry_capacity,
@@ -824,8 +828,11 @@ impl RuntimeOptions {
             .map_err(|_| invalid_config("Region size does not fit the memory requirements"))?;
         let write_buffer_reservation = AppendStaging::reservation_bytes(shard_count, region_bytes)
             .ok_or_else(|| invalid_config("write buffer memory requirements overflow"))?;
+        let mutation_queues = MutationQueue::reservation_bytes(shard_count, region_bytes)
+            .ok_or_else(|| invalid_config("mutation queue memory requirements overflow"))?;
         let reserved_memory = fixed_bytes
-            .checked_add(self.l1_capacity_bytes)
+            .checked_add(mutation_queues)
+            .and_then(|bytes| bytes.checked_add(self.l1_capacity_bytes))
             .and_then(|bytes| bytes.checked_add(topology_bytes))
             .ok_or_else(|| invalid_config("reserved memory requirements overflow"))?;
         let reclaim_buffer_bytes = region_bytes.min(RECLAIM_BUFFER_MAX_BYTES);
@@ -861,7 +868,8 @@ fn runtime_topology_memory_bytes(options: &RuntimeOptions) -> Option<usize> {
         .checked_add(write.worker_threads())?
         .checked_add(reclaim.worker_threads())?
         .checked_add(engine_count)?
-        .checked_add(shard_count)?
+        // Each shard runs a writer and a flush worker.
+        .checked_add(shard_count.checked_mul(2)?)?
         .checked_add(reclaim.max_in_flight())?;
     let stacks = stack_count.checked_mul(CACHE_THREAD_STACK_BYTES)?;
     let read_wait_queue = read_io_wait_capacity(options);

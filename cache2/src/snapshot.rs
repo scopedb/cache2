@@ -33,7 +33,8 @@ pub enum CacheHealth {
     Recovering,
     /// New mutations are fenced while accepted work completes.
     Draining,
-    /// Reads fail open as misses and mutations report the terminal failure.
+    /// Reads return misses and valid mutations return
+    /// [`ErrorKind::Unavailable`](crate::ErrorKind::Unavailable).
     MissOnly,
     /// Lifecycle or worker failure prevents normal cache operation.
     Failed,
@@ -88,11 +89,13 @@ pub struct FillControlSnapshot {
     pub dropped_observations: u64,
     /// Background operations awaiting completion or validation.
     pub outstanding_operations: u64,
-    /// Bytes held by those background operations; excludes unflushed staging.
+    /// Bytes in observed background I/O. Excludes writes still awaiting I/O.
     pub outstanding_bytes: u64,
     /// Age of the oldest background operation.
     pub oldest_operation_ns: u64,
-    /// Estimated drain time using validated background throughput since open.
+    /// Estimated time to complete the observed background I/O, in nanoseconds.
+    /// Excludes pending mutations and cannot predict [`Cache::drain`](crate::Cache::drain)
+    /// latency. Zero can mean that no throughput estimate is available.
     pub estimated_drain_ns: u64,
 }
 
@@ -117,14 +120,13 @@ pub struct CacheSnapshot {
     pub puts: u64,
     /// Accepted delete operations.
     pub deletes: u64,
-    /// Input value bytes accepted by `put` and `put_l2`.
+    /// Input value bytes accepted by `put` and `put_l2`, including pending writes.
     pub written_bytes: u64,
     /// Gets satisfied by an L1-resident value.
     pub l1_hits: u64,
     /// Gets not satisfied by L1. These overlap the L2 outcome counters.
     pub l1_misses: u64,
-    /// Gets satisfied by a validated Region value or an unflushed volatile
-    /// MemTable entry.
+    /// Gets served by L2, including hits that required no disk I/O.
     pub l2_hits: u64,
     /// Gets not satisfied by L2 after an L1 miss.
     pub l2_misses: u64,
@@ -145,7 +147,8 @@ pub struct CacheSnapshot {
     pub l1_evictions: u64,
     /// L1 admission attempts that did not retain the supplied value.
     pub l1_bypasses: u64,
-    /// Foreground mutations rejected by bounded admission or staging.
+    /// Calls to `put`, `put_l2`, or `delete` rejected with
+    /// [`ErrorKind::Overloaded`](crate::ErrorKind::Overloaded).
     pub write_rejections: u64,
     /// Runtime I/O or persistent-state failures observed by this instance.
     pub io_failures: u64,
@@ -184,7 +187,7 @@ pub struct IoPoolPressure {
 pub struct IoPressureSnapshot {
     /// Foreground L2 read slots.
     pub read: IoPoolPressure,
-    /// Append worker write slots.
+    /// Background write I/O slots. Pending mutations need not occupy a slot.
     pub write: IoPoolPressure,
     /// Reclaim read slots.
     pub reclaim: IoPoolPressure,
@@ -350,8 +353,8 @@ pub struct RegionSnapshot {
 pub struct DetailedCacheSnapshot {
     /// Operational summary sampled for this diagnostic.
     pub summary: CacheSnapshot,
-    /// Mutations rejected because append capacity or Region rotation needed progress.
-    /// Excludes lock contention; total mutation rejections remain in `summary.write_rejections`.
+    /// Mutations rejected for lack of write buffer space or managed memory.
+    /// Total mutation rejections are reported in `summary.write_rejections`.
     pub write_buffer_rejections: u64,
     /// L1 occupancy and metadata detail.
     pub l1: CacheL1Snapshot,

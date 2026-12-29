@@ -735,7 +735,7 @@ async fn run_worker(
                 let outcome = cache.put(key, &value[..value_size]);
                 result.set_latency.record_sampled(started);
                 match outcome {
-                    Ok(_) => {
+                    Ok(()) => {
                         result.set_accepted = result.set_accepted.saturating_add(1);
                         result.accepted_value_bytes = result
                             .accepted_value_bytes
@@ -753,7 +753,7 @@ async fn run_worker(
                 let outcome = cache.delete(key);
                 result.delete_latency.record_sampled(started);
                 match outcome {
-                    Ok(_) => {
+                    Ok(()) => {
                         result.delete_accepted = result.delete_accepted.saturating_add(1);
                     }
                     Err(error) if error.kind() == ErrorKind::Overloaded => {

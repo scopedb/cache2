@@ -26,7 +26,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! cache2 = "0.7"
+//! cache2 = "0.8"
 //! tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 //! ```
 //!
@@ -51,21 +51,28 @@
 //!     let config = CacheConfig::plan(sizing)?;
 //!     let cache = Cache::open("cache.data", config).await?;
 //!
-//!     // Fill with bytes already obtained from the authoritative source.
-//!     match cache.put(b"chunk:42", b"cached bytes") {
-//!         Ok(_) => {}
-//!         Err(error) if error.is_retryable() => {
-//!             // Skip this optional fill while the cache is under pressure.
-//!         }
+//!     let key = b"chunk:42:v3";
+//!     let hit = match cache.get(key).await {
+//!         Ok(value) => value,
+//!         Err(error) if error.is_retryable() => None,
 //!         Err(error) => return Err(error),
-//!     }
+//!     };
 //!
-//!     match cache.get(b"chunk:42").await {
-//!         Ok(Some(value)) => println!("cache hit: {} bytes", value.len()),
-//!         Ok(None) => println!("cache miss: read from the authoritative source"),
-//!         Err(error) if error.is_retryable() => println!("cache busy: read from the source"),
-//!         Err(error) => return Err(error),
-//!     }
+//!     let bytes = match hit.as_deref() {
+//!         Some(bytes) => bytes,
+//!         None => {
+//!             // Fetch this version from the authoritative source.
+//!             let bytes = b"source bytes";
+//!             // A rejected fill need not delay use of the source bytes.
+//!             if let Err(error) = cache.put(key, bytes) {
+//!                 if !error.is_retryable() {
+//!                     return Err(error);
+//!                 }
+//!             }
+//!             bytes
+//!         }
+//!     };
+//!     println!("chunk length = {}", bytes.len());
 //!
 //!     cache.close_warm().await
 //! }
@@ -78,22 +85,23 @@
 //! # Integrating with the data path
 //!
 //! Keys and values are bytes. Keys may be at most 4 KiB, and each encoded
-//! key/value record must fit in one Region. When freshness matters, use keys
-//! that identify the version of the source data; a cache hit is not a freshness
-//! guarantee.
+//! key/value record must fit in one Region.
 //!
-//! | Task                 | API and behavior                                                |
-//! | -------------------- | --------------------------------------------------------------- |
-//! | Look up a value      | [`Cache::get`] checks L1, staged L2 writes, then disk.          |
-//! | Fill both tiers      | [`Cache::put`] stages an L2 write and attempts L1 admission.    |
-//! | Fill L2 directly     | [`Cache::put_l2`] skips L1 admission for this write.            |
-//! | Remove a mapping     | [`Cache::delete`] removes the L2 mapping and tries to clear L1. |
-//! | Wait for publication | [`Cache::drain`] waits for writes and L2 index publication.     |
+//! | Task                | API and behavior                                                  |
+//! | ------------------- | ----------------------------------------------------------------- |
+//! | Look up a value     | [`Cache::get`] returns a hit, a miss, or an error.                |
+//! | Fill the cache      | [`Cache::put`] requests an L2 write and best-effort L1 admission. |
+//! | Fill L2 only        | [`Cache::put_l2`] skips L1 admission on write.                    |
+//! | Remove a value      | [`Cache::delete`] requests best-effort removal from both tiers.   |
+//! | Finish pending work | [`Cache::drain`] waits for previously accepted mutations.         |
 //!
-//! Reads can hit staged writes without disk I/O or a call to [`Cache::drain`],
-//! even with L1 disabled. These hits count as [`CacheTier::L2`] and can promote
-//! a value to L1 when enabled. A successful write guarantees neither a hit nor
-//! the freshest value on the next lookup.
+//! A successful mutation means the cache accepted the request for background
+//! processing. Lookups do not wait for pending mutations. Even after
+//! [`Cache::drain`], a lookup can miss or return an older value. Use versioned
+//! keys when freshness matters.
+//!
+//! A [`CacheTier::L2`] hit can come from a buffered write without disk I/O,
+//! even with L1 disabled. Promotion to L1 does not change the reported tier.
 //!
 //! A miss and [`ErrorKind::Overloaded`] are expected outcomes of bounded
 //! resources. Use [`Error::is_retryable`] to decide whether to try again
@@ -134,7 +142,7 @@
 //! [`CacheConfig::new`] checks the complete combination without opening files
 //! or requiring Tokio. Inspect [`StorageLayout::peak_disk_bytes`] and
 //! [`CacheConfig::minimum_memory_bytes`] before opening. The minimum memory is
-//! a floor: leave headroom for concurrent reads and values retained by callers.
+//! a floor. Leave headroom for concurrent reads, writes, and retained values.
 //! The managed-memory limit does not cover total process RSS or the kernel
 //! page cache. Each open acquires its own files and resources, even when using
 //! a cloned configuration.

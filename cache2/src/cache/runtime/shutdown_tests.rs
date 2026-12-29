@@ -239,6 +239,7 @@ fn recovery_rejects_fills_preserves_reads_and_waits_for_all_workers() {
         );
         assert_eq!(runtime.get(b"existing").unwrap().unwrap().value(), b"value");
         runtime.delete(b"existing").unwrap();
+        wait_for_staging(&runtime);
         assert!(runtime.get(b"existing").unwrap().is_none());
         first.finish();
         let snapshot = runtime.snapshot();
@@ -296,8 +297,16 @@ fn worker_failure_takes_precedence_over_fill_pressure() {
         for engine in &runtime.state.write_engines {
             engine.shutdown().unwrap();
         }
-        eventually_admitted(|| runtime.put_l2(b"first", b"value"));
+        // Force an I/O failure while the writer has an accepted backlog.
+        // All pending guards must be released or drain and close will hang.
+        let gate = runtime.regions().lock_append_for_test(0);
+        runtime.put_l2(b"first", &[7; 3000]).unwrap();
+        for key in 0_u32..64 {
+            runtime.put_l2(&key.to_le_bytes(), b"value").unwrap();
+        }
+        drop(gate);
         assert!(runtime.drain().is_err());
+        assert_eq!(runtime.state.operations.active_mutations(), 0);
         let health = runtime.snapshot().health;
         assert_eq!(health, CacheHealth::Failed);
         assert!(health.is_terminal());
@@ -343,6 +352,7 @@ fn adaptive_pressure_preserves_reads_and_deletes_and_resumes_fills() {
     );
     assert_eq!(runtime.get(b"existing").unwrap().unwrap().value(), b"value");
     runtime.delete(b"existing").unwrap();
+    wait_for_staging(&runtime);
     assert!(runtime.get(b"existing").unwrap().is_none());
     assert!(runtime.put(b"new", b"value").is_err());
     fill.release_pause();

@@ -140,11 +140,11 @@ fn rewrite_page_version(path: &Path, offset: u64, version: u16) {
     file.sync_all().unwrap();
 }
 
-fn eventually_admitted<T>(mut put: impl FnMut() -> Result<T, Error>) -> T {
+fn eventually_admitted(mut put: impl FnMut() -> Result<(), Error>) {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         match put() {
-            Ok(value) => return value,
+            Ok(()) => return,
             Err(error) if error.kind() == ErrorKind::Overloaded => {
                 assert!(
                     Instant::now() < deadline,
@@ -292,7 +292,7 @@ async fn warm_close_fences_concurrent_arc_mutations() {
         for ordinal in 0_u64..256 {
             loop {
                 match writer_cache.put(ordinal.to_le_bytes(), ordinal.to_le_bytes()) {
-                    Ok(_) => {
+                    Ok(()) => {
                         accepted.push(ordinal);
                         break;
                     }
@@ -348,8 +348,7 @@ async fn l2_only_put_avoids_l1_until_the_first_demand_read() {
     let files = TestCache::new("l2-only-put");
     let cache = Cache::open(&files.data, test_config(2)).await.unwrap();
 
-    let sequence = eventually_admitted(|| cache.put_l2("key", [7_u8; 16 * 1024]));
-    assert_ne!(sequence, 0);
+    eventually_admitted(|| cache.put_l2("key", [7_u8; 16 * 1024]));
     assert_eq!(cache.detailed_snapshot().unwrap().l1.resident_entries, 0);
     cache.drain().await.unwrap();
     assert_eq!(cache.detailed_snapshot().unwrap().l1.resident_entries, 0);
@@ -369,16 +368,16 @@ async fn l2_only_put_best_effort_invalidates_an_older_l1_value() {
     let files = TestCache::new("l2-only-replacement");
     let cache = Cache::open(&files.data, test_config(2)).await.unwrap();
 
-    let old_sequence = eventually_admitted(|| cache.put("key", b"old"));
+    eventually_admitted(|| cache.put("key", b"old"));
+    cache.drain().await.unwrap();
     let old = cache.get("key").await.unwrap().unwrap();
     assert_eq!(old.tier(), CacheTier::L1);
     drop(old);
 
     let new_value = vec![9_u8; 16 * 1024];
-    let new_sequence = eventually_admitted(|| cache.put_l2("key", &new_value));
-    assert!(new_sequence > old_sequence);
-    assert_eq!(cache.detailed_snapshot().unwrap().l1.resident_entries, 0);
+    eventually_admitted(|| cache.put_l2("key", &new_value));
     cache.drain().await.unwrap();
+    assert_eq!(cache.detailed_snapshot().unwrap().l1.resident_entries, 0);
 
     let current = cache.get("key").await.unwrap().unwrap();
     assert_eq!(current.tier(), CacheTier::L2);
@@ -463,8 +462,7 @@ async fn l2_only_put_survives_warm_recovery() {
     let cache = Cache::open(&files.data, test_config(2)).await.unwrap();
     let expected = vec![7_u8; 16 * 1024];
 
-    let sequence = eventually_admitted(|| cache.put_l2("key", &expected));
-    assert_ne!(sequence, 0);
+    eventually_admitted(|| cache.put_l2("key", &expected));
     cache.close_warm().await.unwrap();
 
     let reopened = Cache::open(&files.data, test_config(3)).await.unwrap();
@@ -489,6 +487,7 @@ async fn high_hit_rate_admits_and_promotes_large_chunks_in_roomy_l1_shards() {
     let chunk = vec![42; 256 * 1024];
     let cache = Cache::open(&files.data, config).await.unwrap();
     eventually_admitted(|| cache.put("chunk", &chunk));
+    cache.drain().await.unwrap();
     assert_eq!(
         cache.get("chunk").await.unwrap().unwrap().tier(),
         CacheTier::L1
@@ -527,16 +526,15 @@ async fn write_flush_threshold_does_not_cap_region_sized_staging() {
     let first = vec![1_u8; 200 * 1024];
     let second = vec![2_u8; 200 * 1024];
 
-    let first_seqno = cache.put("key", &first).unwrap();
-    let second_seqno = cache.put("key", &second).unwrap();
-    assert!(second_seqno > first_seqno);
+    cache.put("key", &first).unwrap();
+    cache.put("key", &second).unwrap();
+    cache.drain().await.unwrap();
     assert_eq!(cache.get("key").await.unwrap().unwrap().as_ref(), second);
     assert_eq!(cache.snapshot().unwrap().write_rejections, 0);
     assert_eq!(
         cache.detailed_snapshot().unwrap().write_buffer_rejections,
         0
     );
-    cache.drain().await.unwrap();
     cache.close_fast().await.unwrap();
 }
 
@@ -558,6 +556,7 @@ async fn l1_bypass_may_remain_stale_after_region_completion() {
     cache.drain().await.unwrap();
     let replacement = vec![9_u8; 1024];
     cache.put("key", &replacement).unwrap();
+    cache.drain().await.unwrap();
     assert_eq!(cache.snapshot().unwrap().l1_bypasses, 1);
     let stale = cache.get("key").await.unwrap().unwrap();
     assert_eq!(stale.as_ref(), b"old");
@@ -596,6 +595,7 @@ async fn l1_policy_controls_which_entries_fall_back_to_l2() {
         for key in ["a", "b", "c"] {
             eventually_admitted(|| cache.put(key, [1; 1024]));
         }
+        cache.drain().await.unwrap();
         assert_eq!(cache.get("b").await.unwrap().unwrap().tier(), CacheTier::L1);
         for key in ["d", "e"] {
             eventually_admitted(|| cache.put(key, [1; 1024]));
@@ -822,10 +822,10 @@ async fn append_shards_rebind_across_warm_reopens() {
 }
 
 #[tokio::test]
-async fn delete_is_sequenced_and_warm_recoverable() {
+async fn delete_survives_warm_reopen_and_allows_replacement() {
     let files = TestCache::new("delete-warm-recovery");
     let cache = Cache::open(&files.data, test_config(3)).await.unwrap();
-    let put_sequence = cache.put("key", "one").unwrap();
+    cache.put("key", "one").unwrap();
     cache.drain().await.unwrap();
     let records_before_delete = cache
         .detailed_snapshot()
@@ -833,8 +833,7 @@ async fn delete_is_sequenced_and_warm_recoverable() {
         .region
         .physical_record_count;
 
-    let delete_sequence = cache.delete("key").unwrap();
-    assert!(delete_sequence > put_sequence);
+    cache.delete("key").unwrap();
     cache.drain().await.unwrap();
     assert!(cache.get("key").await.unwrap().is_none());
     assert_eq!(
@@ -851,8 +850,7 @@ async fn delete_is_sequenced_and_warm_recoverable() {
     assert_eq!(reopened.startup_mode(), StartupMode::Warm);
     assert!(reopened.get("key").await.unwrap().is_none());
 
-    let replacement_sequence = reopened.put("key", "new").unwrap();
-    assert!(replacement_sequence > delete_sequence);
+    reopened.put("key", "new").unwrap();
     reopened.drain().await.unwrap();
     assert_eq!(reopened.get("key").await.unwrap().unwrap().as_ref(), b"new");
     reopened.close_fast().await.unwrap();
@@ -1462,6 +1460,7 @@ async fn planned_config_respects_disk_budget_and_recovers_warm() {
 
     let cache = Cache::open(&files.data, config.clone()).await.unwrap();
     cache.put(b"planned-key", &payload).unwrap();
+    cache.drain().await.unwrap();
     assert_eq!(
         cache.get(b"planned-key").await.unwrap().unwrap().as_ref(),
         payload.as_slice()
@@ -1550,12 +1549,12 @@ async fn cache_snapshot_reports_tier_activity_and_resets_on_open() {
     let files = TestCache::new("activity-snapshot");
     let cache = Cache::open(&files.data, test_config(2)).await.unwrap();
     cache.put("key", "value").unwrap();
+    cache.drain().await.unwrap();
     assert_eq!(
         cache.get("key").await.unwrap().unwrap().tier(),
         CacheTier::L1
     );
     assert!(cache.get("missing").await.unwrap().is_none());
-    cache.drain().await.unwrap();
 
     let before_close = cache.snapshot().unwrap();
     assert_eq!(before_close.health, CacheHealth::Running);
@@ -1656,7 +1655,7 @@ async fn buffered_l2_read_reports_the_size_class_upper_bound() {
 }
 
 #[tokio::test]
-async fn read_io_failure_is_counted_and_latches_miss_only() {
+async fn read_io_failure_latches_miss_only_and_rejects_mutations() {
     let files = TestCache::new("snapshot-read-failure");
     let mut runtime = test_runtime_options(1, 2);
     runtime.l1_capacity_bytes = 0;
@@ -1683,6 +1682,20 @@ async fn read_io_failure_is_counted_and_latches_miss_only() {
     assert_eq!(snapshot.l1_misses, 1);
     assert_eq!(snapshot.l2_misses, 1);
     assert_eq!(snapshot.io_failures, 1);
+
+    for (operation, result) in [
+        (ErrorOperation::Put, cache.put("key", "new")),
+        (ErrorOperation::PutL2, cache.put_l2("key", "new")),
+        (ErrorOperation::Delete, cache.delete("key")),
+    ] {
+        let error = result.unwrap_err();
+        assert_eq!(error.operation(), operation);
+        assert_eq!(error.kind(), ErrorKind::Unavailable);
+        assert!(!error.is_retryable());
+    }
+    let after = cache.snapshot().unwrap();
+    assert_eq!(after.puts, snapshot.puts);
+    assert_eq!(after.deletes, snapshot.deletes);
     cache.close_fast().await.unwrap();
 }
 
@@ -1924,6 +1937,7 @@ async fn activity_counters_do_not_enable_request_recorders() {
         let config = CacheConfig::new(test_storage(), options).unwrap();
         let cache = Cache::open(&files.data, config).await.unwrap();
         cache.put(b"key", b"value").unwrap();
+        cache.drain().await.unwrap();
         assert_eq!(cache.get(b"key").await.unwrap().unwrap().as_ref(), b"value");
         let stats = cache.stats_snapshot().unwrap();
         assert_eq!(stats.summary.activity_counters_enabled, activity_counters);
@@ -2270,7 +2284,7 @@ async fn legacy_v1_format_files_are_silently_dropped_cold() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_volatile_memtable_puts_deletes_and_gets_stay_linearizable() {
+async fn concurrent_queued_puts_deletes_and_gets_keep_payloads_intact() {
     const WRITERS: usize = 3;
     const READERS: usize = 3;
     const KEY_COUNT: usize = 48;
@@ -2287,19 +2301,16 @@ async fn concurrent_volatile_memtable_puts_deletes_and_gets_stay_linearizable() 
     let config = CacheConfig::new(storage, runtime).unwrap();
     let cache = Arc::new(Cache::open(&files.data, config).await.unwrap());
 
-    // Deterministic pre-drain volatile read & delete linearizability check.
+    // Ordered mutations share a queue even when L1 is disabled.
     eventually_admitted(|| cache.put_l2(b"volatile-k", b"volatile-v1"));
-    assert_eq!(
-        cache.get(b"volatile-k").await.unwrap().unwrap().as_ref(),
-        b"volatile-v1"
-    );
     eventually_admitted(|| cache.put_l2(b"volatile-k", b"volatile-v2"));
+    cache.drain().await.unwrap();
     assert_eq!(
         cache.get(b"volatile-k").await.unwrap().unwrap().as_ref(),
         b"volatile-v2"
     );
+    eventually_admitted(|| cache.put(b"volatile-k", b"volatile-v3"));
     eventually_admitted(|| cache.delete(b"volatile-k"));
-    assert!(cache.get(b"volatile-k").await.unwrap().is_none());
     cache.drain().await.unwrap();
     assert!(cache.get(b"volatile-k").await.unwrap().is_none());
 
@@ -2375,7 +2386,7 @@ async fn concurrent_volatile_memtable_puts_deletes_and_gets_stay_linearizable() 
 }
 
 #[tokio::test]
-async fn max_region_size_footerless_record_supports_volatile_read_warm_reopen_and_reclaim() {
+async fn max_region_size_footerless_record_supports_queued_write_warm_reopen_and_reclaim() {
     let files = TestCache::new("footerless-full-reclaim");
     let mut storage_options = StorageOptions::new(3 * 64 * 1024);
     storage_options.region_size_bytes = 64 * 1024;
@@ -2389,8 +2400,6 @@ async fn max_region_size_footerless_record_supports_volatile_read_warm_reopen_an
     let value = vec![0xab_u8; 64 * 1024 - 64 - key.len()];
     let cache = Cache::open(&files.data, config.clone()).await.unwrap();
     cache.put_l2(key, &value).unwrap();
-    // Immediate volatile hit BEFORE drain even for a footerless full-Region record.
-    assert_eq!(cache.get(key).await.unwrap().unwrap().as_ref(), value);
     cache.drain().await.unwrap();
     assert_eq!(cache.get(key).await.unwrap().unwrap().as_ref(), value);
     cache.close_warm().await.unwrap();
@@ -2484,7 +2493,7 @@ async fn warm_close_seals_partial_active_region_footer_reopens_and_reclaims() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tombstone_only_active_region_warm_close_reopens_cleanly_and_preserves_delete() {
+async fn warm_close_preserves_queued_delete_across_region_rotation() {
     let files = TestCache::new("tombstone-only-warm-close");
     let mut storage_options = StorageOptions::new(4 * 64 * 1024);
     storage_options.region_size_bytes = 64 * 1024;
@@ -2501,12 +2510,10 @@ async fn tombstone_only_active_region_warm_close_reopens_cleanly_and_preserves_d
     let val = vec![0x55_u8; 30 * 1024];
     eventually_admitted(|| cache.put_l2(b"k-seal-1", &val));
     eventually_admitted(|| cache.put_l2(b"k-seal-2", &val));
-    // Trigger FullSeal without admitting a third record yet; immediately delete
-    // k-seal-1 so a tombstone lands while flushing is active (or right after),
-    // then close_warm before any put lands in the fresh Active Region.
-    let _ = cache.put_l2(b"k-trigger", &val);
+    // The third queued write requires rotation before the delete can run.
+    // Close without a drain to exercise both the queue and flush barriers.
+    eventually_admitted(|| cache.put_l2(b"k-trigger", &val));
     eventually_admitted(|| cache.delete(b"k-seal-1"));
-    assert!(cache.get(b"k-seal-1").await.unwrap().is_none());
     cache.close_warm().await.unwrap();
 
     let reopened = Cache::open(&files.data, config).await.unwrap();

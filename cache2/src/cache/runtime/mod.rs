@@ -14,10 +14,9 @@
 
 //! Cache request execution, L1/L2 coordination, and bounded background workers.
 //!
-//! Foreground writers encode directly into the fixed per-shard write
-//! buffers. Shard workers carry only coalesced control state, so queueing cannot
-//! duplicate payload memory. A fixed age deadline publishes partial batches without adding
-//! a durability sync; CLEAN remains the only steady-state durability boundary.
+//! Producers enqueue owned mutations. A single writer per shard stages them
+//! in FIFO order while a separate worker flushes and publishes completed I/O.
+//! CLEAN remains the only steady-state durability boundary.
 
 use std::io;
 use std::mem;
@@ -76,7 +75,6 @@ use crate::memory::MemoryLookup;
 use crate::memory::MemoryReadToken;
 use crate::memory::MemoryStore;
 use crate::memory::MemoryValue;
-use crate::region::DeleteOutcome;
 use crate::region::FlushMode;
 use crate::region::HotReclaimCandidate;
 use crate::region::RegionReclaimStats;
@@ -100,7 +98,6 @@ use crate::region::reader::ReadDesc;
 use crate::region::reader::describe_read;
 use crate::region::record::MAX_KEY_SIZE;
 use crate::region::record::codec::hash_key;
-use crate::region::record::codec::required_record_bytes;
 use crate::region::recovery::DataSuperblock;
 use crate::region::staging::AppendStaging;
 use crate::region::staging::StagingError;
@@ -116,6 +113,9 @@ use crate::stats::recording::Recorder;
 use crate::stats::recording::RequestGuard;
 
 pub mod metrics;
+
+mod mutation;
+pub use self::mutation::MutationQueue;
 
 #[cfg(test)]
 mod shutdown_tests;
@@ -190,7 +190,7 @@ impl MutationGate {
         }
     }
 
-    fn try_enter(&self) -> Option<MutationGuard<'_>> {
+    fn try_enter(self: &Arc<Self>) -> Option<MutationGuard> {
         let mut state = self.state.load(Ordering::Acquire);
         for _ in 0..MUTATION_ENTER_ATTEMPTS {
             if state & MUTATION_FENCED != 0 || state & MUTATION_COUNT_MASK == MUTATION_COUNT_MASK {
@@ -202,7 +202,11 @@ impl MutationGate {
                 Ordering::Acquire,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return Some(MutationGuard { gate: self }),
+                Ok(_) => {
+                    return Some(MutationGuard {
+                        gate: Arc::clone(self),
+                    });
+                }
                 Err(observed) => state = observed,
             }
         }
@@ -269,11 +273,11 @@ impl MutationGate {
     }
 }
 
-struct MutationGuard<'a> {
-    gate: &'a MutationGate,
+struct MutationGuard {
+    gate: Arc<MutationGate>,
 }
 
-impl Drop for MutationGuard<'_> {
+impl Drop for MutationGuard {
     fn drop(&mut self) {
         self.gate.mutation_finished();
     }
@@ -484,7 +488,7 @@ impl Drop for PreparedRuntime {
     }
 }
 
-struct RuntimeState {
+pub struct RuntimeState {
     regions: Arc<RegionStore>,
     read_engines: Box<[Arc<IoEngine>]>,
     read_lane_cursor: AtomicUsize,
@@ -506,9 +510,11 @@ struct RuntimeState {
     metrics: Arc<RuntimeMetrics>,
     memory: Arc<MemoryStore>,
     staging: Arc<AppendStaging>,
-    // Fences write admission for drain, flush, and shutdown. Reads do not
-    // participate because they cannot extend the set of records being fenced.
+    // Each request carries its guard from admission through staging. Once
+    // fenced and quiescent, even a cancelled drain leaves no gap between
+    // the queues and the flush workers' existing publication barriers.
     operations: Arc<MutationGate>,
+    mutation_queues: Box<[MutationQueue]>,
     append_controls: Box<[Arc<AppendWorkerControl>]>,
     write_flush_threshold_bytes: usize,
     align_reads_for_direct_io: bool,
@@ -698,9 +704,20 @@ impl RuntimeState {
         try_reserve_read_lane(&self.read_engines, route, &self.read_lane_cursor)
     }
 
+    fn ensure_writable(&self) -> io::Result<()> {
+        // A read failure can make the cache miss-only before any worker
+        // fails. Check both terminal states before reporting transient pressure.
+        self.ensure_workers_running()?;
+        if !self.regions.is_healthy() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "cache is in miss-only mode",
+            ));
+        }
+        Ok(())
+    }
+
     fn ensure_workers_running(&self) -> io::Result<()> {
-        // Terminal failure also stops Adaptive and can leave the recovery
-        // fence raised. Neither condition can be cleared by retrying a write.
         if self.metrics.lifecycle.load(Ordering::Acquire) == LIFECYCLE_FAILED {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -974,141 +991,6 @@ impl CacheRuntime {
     pub fn start_close(&self) {
         self.state.stop_fill_and_recovery();
         self.state.operations.start_close();
-    }
-
-    pub fn put(&self, key: &[u8], value: &[u8]) -> io::Result<u64> {
-        self.put_with_l1::<true>(key, value)
-    }
-
-    pub fn put_l2(&self, key: &[u8], value: &[u8]) -> io::Result<u64> {
-        self.put_with_l1::<false>(key, value)
-    }
-
-    fn put_with_l1<const ADMIT_L1: bool>(&self, key: &[u8], value: &[u8]) -> io::Result<u64> {
-        validate_key(key)?;
-        let record_bytes = required_record_bytes(key.len(), value.len())
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
-        if u64::from(record_bytes) > self.data.geometry.region_size {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "encoded cache record exceeds one Region",
-            ));
-        }
-        let state = &self.state;
-        state.ensure_workers_running()?;
-        if state.io_recovery.is_recovering() {
-            return Err(state.reject_write());
-        }
-        let hash = hash_key(self.data.hash_seed, key);
-        let shard_id = state.regions.append_shard(hash);
-        let control = &state.append_controls[shard_id];
-        let activity = state
-            .activity_counters
-            .then(|| state.metrics.activity_for_hash(hash));
-        let Some(operation) = state.operations.try_enter() else {
-            return Err(state.reject_write());
-        };
-        if let Some(fill) = &state.fill_control
-            && !fill.try_admit_fill()
-        {
-            return Err(state.reject_write());
-        }
-        let staged = state.regions.try_stage_value(
-            &state.staging,
-            shard_id,
-            hash,
-            record_bytes,
-            key,
-            value,
-        )?;
-        match staged {
-            RegionStageValue::Staged {
-                seqno,
-                previous_bytes,
-                current_bytes,
-                footerless_full,
-            } => {
-                if ADMIT_L1 {
-                    state.memory.publish(hash, key, value, seqno);
-                } else {
-                    // Prevent an older exact-key L1 value from indefinitely
-                    // shadowing the prefetched L2 record while still allowing
-                    // a subsequent `get` of `seqno` to promote into L1.
-                    state.memory.invalidate_older(hash, key, seqno);
-                }
-                if footerless_full {
-                    control.notify(WAKE_ROTATE | WAKE_DATA)?;
-                } else if should_wake_write(
-                    previous_bytes,
-                    current_bytes,
-                    state.write_flush_threshold_bytes,
-                ) {
-                    control.notify(WAKE_DATA)?;
-                }
-                if let Some(activity) = activity {
-                    RuntimeMetrics::increment(&activity.puts);
-                    RuntimeMetrics::add(&activity.written_bytes, value.len());
-                }
-                Ok(seqno)
-            }
-            RegionStageValue::Contended => {
-                // The lock owner retains normal flush responsibility. A collision
-                // is not buffer pressure and must not force a partial flush.
-                drop(operation);
-                Err(state.reject_write())
-            }
-            RegionStageValue::NeedsFlush => {
-                reject_staged_write(state, control, WAKE_URGENT, operation)
-            }
-            RegionStageValue::NeedsRotation => {
-                reject_staged_write(state, control, WAKE_ROTATE | WAKE_URGENT, operation)
-            }
-        }
-    }
-
-    pub fn delete(&self, key: &[u8]) -> io::Result<u64> {
-        validate_key(key)?;
-        let state = &self.state;
-        state.ensure_workers_running()?;
-        let hash = hash_key(self.data.hash_seed, key);
-        let activity = state
-            .activity_counters
-            .then(|| state.metrics.activity_for_hash(hash));
-        let Some(operation) = state.operations.try_enter() else {
-            return Err(state.reject_write());
-        };
-        let (seqno, staged_tombstone) = match state
-            .regions
-            .try_delete_value(&state.staging, hash)?
-        {
-            DeleteOutcome::Deleted {
-                seqno,
-                staged_tombstone,
-            } => (seqno, staged_tombstone),
-            DeleteOutcome::Contended => {
-                drop(operation);
-                return Err(state.reject_write());
-            }
-            DeleteOutcome::NeedsRotation { shard_id } => {
-                let control = &state.append_controls[shard_id];
-                return reject_staged_write(state, control, WAKE_ROTATE | WAKE_URGENT, operation);
-            }
-        };
-        state.memory.delete(hash, key, seqno);
-        if let Some(staged) = staged_tombstone
-            && ((staged.previous_entries == 0 && staged.current_entries > 0)
-                || should_wake_write(
-                    staged.previous_bytes,
-                    staged.current_bytes,
-                    state.write_flush_threshold_bytes,
-                ))
-        {
-            state.append_controls[staged.shard_id].notify(WAKE_DATA)?;
-        }
-        if let Some(activity) = activity {
-            RuntimeMetrics::increment(&activity.deletes);
-        }
-        Ok(seqno)
     }
 
     #[cfg(test)]
@@ -1854,7 +1736,12 @@ fn prepare_workers(
         shard_count + reclaim_worker_count,
         data.geometry.region_size,
     )?;
+    let spare = config.spare_memory_bytes() / shard_count;
+    let (mutation_queues, writers): (Vec<_>, Vec<_>) = (0..shard_count)
+        .map(|_| MutationQueue::new(region_bytes, spare, &managed_memory))
+        .unzip();
     let state = Arc::new(RuntimeState {
+        mutation_queues: mutation_queues.into_boxed_slice(),
         regions,
         read_engines,
         read_lane_cursor: AtomicUsize::new(0),
@@ -1897,9 +1784,11 @@ fn prepare_workers(
             io::Error::new(io::ErrorKind::OutOfMemory, "cannot allocate worker handles")
         })?;
     let mut append_workers = Vec::new();
-    append_workers.try_reserve_exact(shard_count).map_err(|_| {
-        io::Error::new(io::ErrorKind::OutOfMemory, "cannot allocate worker handles")
-    })?;
+    append_workers
+        .try_reserve_exact(shard_count * 2)
+        .map_err(|_| {
+            io::Error::new(io::ErrorKind::OutOfMemory, "cannot allocate worker handles")
+        })?;
     let mut prepared = PreparedRuntime {
         data,
         workers: Some(RuntimeWorkers {
@@ -1910,12 +1799,26 @@ fn prepare_workers(
         activation: Arc::new(OnceLock::new()),
     };
     let workers = prepared.workers.as_mut().expect("prepared workers");
-    for shard_id in 0..shard_count {
+    for (shard_id, writer) in writers.into_iter().enumerate() {
+        let writer_state = Arc::clone(&workers.state);
+        workers.append_workers.push(spawn_paused_worker(
+            &prepared.activation,
+            format!("cache2-writer-{shard_id}"),
+            move || {
+                shard_worker(&writer_state, shard_id, || {
+                    writer.run(&writer_state, shard_id)
+                })
+            },
+        )?);
         let state = Arc::clone(&workers.state);
         workers.append_workers.push(spawn_paused_worker(
             &prepared.activation,
             format!("cache2-shard-{shard_id}"),
-            move || append_worker(state, shard_id),
+            move || {
+                shard_worker(&state, shard_id, || {
+                    append_worker_result(&state, shard_id, &state.append_controls[shard_id])
+                })
+            },
         )?);
     }
     for (worker_id, buffer) in reclaim_buffers.into_iter().enumerate() {
@@ -1957,11 +1860,13 @@ fn build_engine_pool(
     Ok(engines.into_boxed_slice())
 }
 
-fn append_worker(state: Arc<RuntimeState>, shard_id: usize) -> io::Result<()> {
-    let control = Arc::clone(&state.append_controls[shard_id]);
-    let result = panic::catch_unwind(AssertUnwindSafe(|| {
-        append_worker_result(&state, shard_id, &control)
-    }));
+fn shard_worker(
+    state: &RuntimeState,
+    shard_id: usize,
+    work: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let control = &state.append_controls[shard_id];
+    let result = panic::catch_unwind(AssertUnwindSafe(work));
     let error = match result {
         Ok(Ok(())) => return Ok(()),
         Ok(Err(error)) => error,
@@ -1988,7 +1893,7 @@ fn append_worker(state: Arc<RuntimeState>, shard_id: usize) -> io::Result<()> {
     state.stop_fill_and_recovery();
     control.fail(&error);
     for shard in &state.append_controls {
-        if !Arc::ptr_eq(shard, &control) {
+        if !Arc::ptr_eq(shard, control) {
             shard.fail(&error);
         }
     }
@@ -2284,6 +2189,18 @@ fn stage_hot_reinsert(
     record: RegionReinsertRecord<'_>,
     touched_shards: &mut [bool],
 ) -> io::Result<ReinsertStageOutcome> {
+    let shard = state.regions.append_shard(record.hash);
+    let outcome = state.mutation_queues[shard].try_reinsert(state, record)?;
+    if outcome == ReinsertStageOutcome::Staged {
+        touched_shards[shard] = true;
+    }
+    Ok(outcome)
+}
+
+fn stage_reinsert(
+    state: &RuntimeState,
+    record: RegionReinsertRecord<'_>,
+) -> io::Result<ReinsertStageOutcome> {
     let (canonical_shard, outcome) = state.regions.try_stage_reinsert(&state.staging, record)?;
     match outcome {
         RegionStageReinsert::Value(RegionStageValue::Staged {
@@ -2292,7 +2209,6 @@ fn stage_hot_reinsert(
             footerless_full,
             ..
         }) => {
-            touched_shards[canonical_shard] = true;
             if footerless_full {
                 state.append_controls[canonical_shard]
                     .notify_if_running(WAKE_ROTATE | WAKE_DATA)?;
@@ -2854,20 +2770,6 @@ fn wait_for_shard_work(
     ))
 }
 
-fn reject_staged_write(
-    state: &RuntimeState,
-    control: &AppendWorkerControl,
-    flags: u8,
-    operation: MutationGuard<'_>,
-) -> io::Result<u64> {
-    control.notify(flags)?;
-    drop(operation);
-    if state.activity_counters {
-        RuntimeMetrics::increment(&state.metrics.write_buffer_rejections);
-    }
-    Err(state.reject_write())
-}
-
 fn complete_shard_drain(control: &AppendWorkerControl, generation: u64) -> io::Result<()> {
     let mut state = control.lock()?;
     state.drain_completed = state.drain_completed.max(generation);
@@ -2929,6 +2831,11 @@ fn stop_workers(
     let mut worker_error = None;
     if let Err(error) = workers.state.reclaim_control.stop() {
         worker_error.get_or_insert(error);
+    }
+    // Quiescence includes the final writer-owned operation, so each live
+    // channel has a free slot and no producer can race the stop message.
+    for queue in &workers.state.mutation_queues {
+        queue.stop();
     }
     for shard in &workers.state.append_controls {
         if let Err(error) = shard.stop(seal_active_footers) {
@@ -3055,16 +2962,6 @@ fn reap_engine_after_target_fence(engine: &Arc<IoEngine>) {
     }
 }
 
-fn validate_key(key: &[u8]) -> io::Result<()> {
-    if key.len() > MAX_KEY_SIZE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "cache key exceeds the 4 KiB limit",
-        ));
-    }
-    Ok(())
-}
-
 fn staging_runtime_error(error: StagingError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
@@ -3078,6 +2975,14 @@ fn poisoned_runtime_error() -> io::Error {
 
 fn closed_runtime_error() -> io::Error {
     io::Error::new(io::ErrorKind::NotConnected, "cache runtime is closed")
+}
+
+// Synchronize with shard writers without forcing a flush or publishing
+// the L2 index. These tests exercise reads while the writes are volatile.
+#[cfg(test)]
+fn wait_for_staging(runtime: &CacheRuntime) {
+    let drain = runtime.state.operations.begin_drain().unwrap();
+    drain.wait().unwrap();
 }
 
 #[cfg(test)]
@@ -3110,6 +3015,7 @@ mod tests {
     use crate::region::index::packed::IndexEntry;
     use crate::region::index::packed::PackedLocation;
     use crate::region::record::RECORD_HEADER_SIZE;
+    use crate::region::record::codec::required_record_bytes;
     use crate::region::recovery::DATA_REGION_AREA_OFFSET;
 
     struct ShardStateLockProbe {
@@ -3387,6 +3293,7 @@ mod tests {
                 let new_value = new_length.map(|length| vec![2; length]);
                 if let Some(value) = &new_value {
                     plane.put(b"key", value).unwrap();
+                    wait_for_staging(&plane);
                 }
                 let observed = plane.finish_get(completed, b"key").unwrap().unwrap();
                 let expected = if l1_capacity == 0 {
@@ -3451,6 +3358,7 @@ mod tests {
                     };
                     let completed = pending.wait();
                     plane.put(key, &returned_value).unwrap();
+                    wait_for_staging(&plane);
                     let held = plane.finish_get(completed, key).unwrap().unwrap();
                     let CacheRead::PromotedL2(promoted) = &held else {
                         panic!("promotion must select the newer resident value");
@@ -3538,77 +3446,127 @@ mod tests {
     }
 
     #[test]
-    fn contention_rejects_without_waking_but_full_buffers_flush_and_publish() {
+    fn admission_does_not_wait_for_staging_or_flush_locks() {
         let (mut store, _directory) = write_pressure_store(4096, 1);
         let plane = store.runtime().unwrap().clone();
         for manager_contention in [false, true] {
             let shard = (!manager_contention).then(|| plane.regions().lock_append_for_test(0));
             let manager = manager_contention.then(|| plane.regions().lock_manager_for_test());
-            // A contended producer must not even acquire the worker's wake
-            // mutex. Release it before joining so a regression fails, not hangs.
             let state = plane.state.append_controls[0].lock().unwrap();
             let (send, receive) = mpsc::channel();
             let writer_plane = plane.clone();
             let writer = thread::spawn(move || {
-                send.send(writer_plane.put(b"contended", b"value")).unwrap();
+                let mut value = [7; 2000];
+                let result = writer_plane.put(b"contended", &value);
+                value.fill(9);
+                send.send(result).unwrap();
             });
             let result = receive.recv_timeout(Duration::from_secs(1));
-            assert_eq!(state.wake_flags, 0);
+            let pending = plane.state.operations.active_mutations();
             drop(state);
             drop(manager);
             drop(shard);
             writer.join().unwrap();
-            assert!(matches!(result, Ok(Err(error)) if error.kind() == io::ErrorKind::WouldBlock));
+            result.unwrap().unwrap();
+            assert_eq!(pending, 1);
+            plane.drain().unwrap();
+            assert_eq!(
+                plane.get(b"contended").unwrap().unwrap().value(),
+                &[7; 2000]
+            );
         }
-        assert_eq!(plane.snapshot().write_rejections, 2);
-        assert_eq!(
-            plane.detailed_snapshot().unwrap().write_buffer_rejections,
-            0
-        );
-        let controller = plane.state.fill_control.as_ref().unwrap();
-        assert_eq!(controller.snapshot().outstanding_operations, 0);
+        assert_eq!(plane.snapshot().write_rejections, 0);
+        store.close_warm().unwrap();
+    }
 
-        // Fill without notifying the worker, then make the public path hit
-        // actual capacity pressure. It must still wake, flush and publish.
-        let key = b"pressure";
-        let value = vec![7; 4096 - RECORD_HEADER_SIZE - key.len()];
-        assert!(matches!(
-            plane
-                .regions()
-                .try_stage_value(
-                    &plane.state.staging,
-                    0,
-                    hash_key(plane.data.hash_seed, key),
-                    4096,
-                    key,
-                    &value
-                )
-                .unwrap(),
-            RegionStageValue::Staged { .. }
-        ));
+    #[test]
+    fn large_queued_value_owns_its_bytes_and_fences_drain() {
+        const MIB: usize = 1024 * 1024;
+        let (mut session, _directory) = runtime_store(
+            8 * MIB as u64,
+            RuntimeOptions {
+                append_shards: 1,
+                l1_capacity_bytes: 0,
+                ..RuntimeOptions::default()
+            },
+        );
+        let runtime = session.runtime().unwrap();
+        let baseline = runtime.snapshot().managed_memory_bytes;
+        let gate = runtime.regions().lock_append_for_test(0);
+        let mut bytes = vec![7; 8 * MIB - RECORD_HEADER_SIZE - 1];
+        runtime.put_l2(b"k", &bytes).unwrap();
+        bytes.fill(8);
+        assert!(runtime.snapshot().managed_memory_bytes >= baseline + bytes.len());
         assert_eq!(
-            plane.put(b"next", b"value").unwrap_err().kind(),
+            runtime.put(b"other", b"v").unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+
+        // The guard belongs to the queued value even if a drain is cancelled
+        // while the writer is waiting to enter the MemTable.
+        {
+            let mut drain = pin::pin!(runtime.drain_async());
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(drain.as_mut().poll(&mut context).is_pending());
+            assert_eq!(runtime.state.operations.active_mutations(), 1);
+        }
+        drop(gate);
+        runtime.drain().unwrap();
+        assert_eq!(runtime.snapshot().managed_memory_bytes, baseline);
+        let hit = runtime.get(b"k").unwrap().unwrap();
+        assert_eq!(hit.value().len(), bytes.len());
+        assert!(hit.value().iter().all(|&byte| byte == 7));
+        drop(hit);
+        session.close_fast().unwrap();
+    }
+
+    #[test]
+    fn tiny_requests_cannot_exceed_the_slot_limit_while_the_writer_is_blocked() {
+        let (mut store, _directory) = write_pressure_store(4 * 1024 * 1024, 1);
+        let runtime = store.runtime().unwrap();
+        let gate = runtime.regions().lock_append_for_test(0);
+        for i in 0..MutationQueue::SLOTS {
+            runtime.put_l2(b"k", &i.to_le_bytes()).unwrap();
+        }
+        assert_eq!(
+            runtime.delete(b"k").unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(gate);
+        runtime.drain().unwrap();
+        assert_eq!(
+            runtime.get(b"k").unwrap().unwrap().value(),
+            &(MutationQueue::SLOTS - 1).to_le_bytes()
+        );
+        runtime.delete(b"k").unwrap();
+        runtime.drain().unwrap();
+        assert!(runtime.get(b"k").unwrap().is_none());
+        store.close_warm().unwrap();
+    }
+
+    #[test]
+    fn full_queue_refuses_a_request_without_reordering_accepted_mutations() {
+        let (mut store, _directory) = write_pressure_store(4096, 1);
+        let plane = store.runtime().unwrap();
+        let gate = plane.regions().lock_append_for_test(0);
+        plane.put(b"k", &[1; 2048]).unwrap();
+        plane.put_l2(b"k", b"second").unwrap();
+        plane.delete(b"k").unwrap();
+        assert_eq!(
+            plane.put(b"k", &[2; 2048]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(plane.snapshot().write_rejections, 1);
+        drop(gate);
+        plane.drain().unwrap();
+        assert!(plane.get(b"k").unwrap().is_none());
         assert_eq!(
             plane.detailed_snapshot().unwrap().write_buffer_rejections,
             1
         );
-        // A drain would wake the worker itself and hide a missing pressure
-        // notification. Require automatic completion and publication first.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while plane
-            .regions()
-            .begin_point_read(hash_key(plane.data.hash_seed, key))
-            .is_none()
-        {
-            assert!(
-                Instant::now() < deadline,
-                "capacity pressure must flush and publish without an explicit drain"
-            );
-            thread::sleep(Duration::from_millis(1));
-        }
-        assert!(plane.get(key).unwrap().is_some());
+        plane.put(b"k", b"new").unwrap();
+        plane.drain().unwrap();
+        assert_eq!(plane.get(b"k").unwrap().unwrap().value(), b"new");
         store.close_warm().unwrap();
     }
 
@@ -3618,8 +3576,8 @@ mod tests {
         let plane = store.runtime().unwrap().clone();
         let key = b"full";
         let value = vec![7; 4096 - RECORD_HEADER_SIZE - key.len()];
-        // Fill the entire Region before the worker is notified. The next
-        // public put must preserve rotation despite failing staging preflight.
+        // Stage a full Region without a wake. The next queued request must
+        // trigger rotation and then finish on the fresh Region.
         assert!(matches!(
             plane
                 .regions()
@@ -3634,10 +3592,7 @@ mod tests {
                 .unwrap(),
             RegionStageValue::Staged { .. }
         ));
-        assert_eq!(
-            plane.put(b"next", b"value").unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
+        plane.put(b"next", b"value").unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         while plane.snapshot().region_rotations == 0 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
@@ -3650,14 +3605,14 @@ mod tests {
         store.close_warm().unwrap();
         assert_eq!(
             rotations, 1,
-            "one rejection must flush and rotate the full Region"
+            "one queued request must flush and rotate the full Region"
         );
         assert_eq!(
             snapshot.summary.region_rotations, 1,
             "a duplicate wake must remain idle"
         );
-        assert_eq!(snapshot.summary.write_rejections, 1);
-        assert_eq!(snapshot.write_buffer_rejections, 1);
+        assert_eq!(snapshot.summary.write_rejections, 0);
+        assert_eq!(snapshot.write_buffer_rejections, 0);
     }
 
     #[test]
@@ -3846,10 +3801,7 @@ mod tests {
                 .unwrap(),
             RegionStageValue::Staged { .. }
         ));
-        assert_eq!(
-            plane.put(b"next", b"value").unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
+        plane.put(b"next", b"value").unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         while plane.snapshot().region_rotations == 0 {
             assert!(
@@ -3865,110 +3817,51 @@ mod tests {
         plane.state.append_controls[0].notify(WAKE_ROTATE).unwrap();
         plane.drain().unwrap();
         assert_eq!(plane.snapshot().region_rotations, 1);
-        assert_eq!(plane.snapshot().write_rejections, 1);
+        assert_eq!(plane.snapshot().write_rejections, 0);
+        assert_eq!(plane.get(b"next").unwrap().unwrap().value(), b"value");
         store.close_warm().unwrap();
     }
 
     #[test]
-    fn primary_contention_rejects_without_probing_other_shards() {
-        let (mut store, _directory) = write_pressure_store(8192, 3);
-        let plane = store.runtime().unwrap().clone();
-        let key = b"fixed-route";
-        let value = [7; 64];
-        let primary = plane
-            .regions()
-            .append_shard(hash_key(plane.data.hash_seed, key));
-        let primary_gate = plane.regions().lock_append_for_test(primary);
-        let primary_wake = plane.state.append_controls[primary].lock().unwrap();
-        let (send, receive) = mpsc::channel();
-        let writer_plane = plane.clone();
-        let writer = thread::spawn(move || {
-            send.send(writer_plane.put(key, &value)).unwrap();
-        });
-        let result = receive.recv_timeout(Duration::from_secs(1));
-        assert_eq!(primary_wake.wake_flags, 0);
-        drop(primary_wake);
-        drop(primary_gate);
-        writer.join().unwrap();
-        assert_eq!(
-            result
-                .expect("contention must not wait for a mutation or wake lock")
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::WouldBlock
-        );
-        let controller = plane.state.fill_control.as_ref().unwrap();
-        assert_eq!(controller.snapshot().outstanding_operations, 0);
-        let snapshot = plane.detailed_snapshot().unwrap();
-        assert_eq!(snapshot.summary.puts, 0);
-        assert_eq!(snapshot.summary.write_rejections, 1);
-        assert_eq!(snapshot.write_buffer_rejections, 0);
-        assert_eq!(snapshot.summary.fill_control.outstanding_operations, 0);
-
-        plane.put(key, &value).unwrap();
-        plane.drain().unwrap();
-        assert_eq!(plane.get(key).unwrap().unwrap().value(), value);
-        let snapshot = plane.detailed_snapshot().unwrap();
-        assert_eq!(snapshot.summary.puts, 1);
-        assert_eq!(snapshot.summary.write_rejections, 1);
-        assert_eq!(snapshot.write_buffer_rejections, 0);
-        store.close_warm().unwrap();
-    }
-
-    #[test]
-    fn reclaimed_cache_rejects_primary_contention_without_trying_a_free_neighbor() {
-        let (mut store, _directory) = write_pressure_store(8192, 3);
-        let plane = store.runtime().unwrap().clone();
-        let key = b"stable-route";
-        let primary = plane
-            .regions()
-            .append_shard(hash_key(plane.data.hash_seed, key));
-        plane
-            .regions()
-            .lock_manager_for_test()
-            .request_rotation_for_test(primary)
-            .unwrap();
-        assert_eq!(
-            plane.regions().rotate_shard(primary).unwrap(),
-            RegionRotation::Rotated
-        );
-        let receipt = plane.regions().begin_reclaim().unwrap().unwrap();
-        plane.regions().complete_reclaim(receipt).unwrap();
-
-        let primary_gate = plane.regions().lock_append_for_test(primary);
-        let primary_wake = plane.state.append_controls[primary].lock().unwrap();
-        let (send, receive) = mpsc::channel();
-        let writer_plane = plane.clone();
-        let writer = thread::spawn(move || {
-            send.send(writer_plane.put(key, &[7; 64])).unwrap();
-        });
-        let result = receive.recv_timeout(Duration::from_secs(1));
-        assert_eq!(primary_wake.wake_flags, 0);
-        drop(primary_wake);
-        drop(primary_gate);
-        writer.join().unwrap();
-        assert_eq!(
-            result
-                .expect("contention must not wait for a mutation or wake lock")
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::WouldBlock
-        );
-        let snapshot = plane.detailed_snapshot().unwrap();
-        assert_eq!(snapshot.summary.puts, 0);
-        assert_eq!(snapshot.summary.write_rejections, 1);
-        assert_eq!(snapshot.write_buffer_rejections, 0);
-        assert_eq!(snapshot.summary.fill_control.outstanding_operations, 0);
-        assert_eq!(
-            plane
-                .regions()
-                .begin_point_read(hash_key(plane.data.hash_seed, key)),
-            None
-        );
-        plane.put(key, &[7; 64]).unwrap();
-        plane.drain().unwrap();
-        assert_eq!(plane.get(key).unwrap().unwrap().value(), &[7; 64]);
-        store.close_warm().unwrap();
+    fn queue_pressure_is_local_to_the_routed_shard_before_and_after_reclaim() {
+        for reclaimed in [false, true] {
+            let (mut store, _directory) = write_pressure_store(8192, 3);
+            let plane = store.runtime().unwrap();
+            let key = b"stable-route";
+            let route = |key: &[u8]| {
+                plane
+                    .regions()
+                    .append_shard(hash_key(plane.data.hash_seed, key))
+            };
+            let primary = route(key);
+            if reclaimed {
+                plane
+                    .regions()
+                    .lock_manager_for_test()
+                    .request_rotation_for_test(primary)
+                    .unwrap();
+                assert_eq!(
+                    plane.regions().rotate_shard(primary).unwrap(),
+                    RegionRotation::Rotated
+                );
+                let receipt = plane.regions().begin_reclaim().unwrap().unwrap();
+                plane.regions().complete_reclaim(receipt).unwrap();
+            }
+            let neighbor = (0..=255_u8).find(|k| route(&[*k]) != primary).unwrap();
+            let gate = plane.regions().lock_append_for_test(primary);
+            plane.put(key, &[7; 5000]).unwrap();
+            assert_eq!(
+                plane.put(key, &[8; 5000]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            plane.put(&[neighbor], b"other").unwrap();
+            assert!(plane.get(key).unwrap().is_none());
+            drop(gate);
+            plane.drain().unwrap();
+            assert_eq!(plane.get(key).unwrap().unwrap().value(), &[7; 5000]);
+            assert_eq!(plane.get(&[neighbor]).unwrap().unwrap().value(), b"other");
+            store.close_warm().unwrap();
+        }
     }
 
     #[test]
@@ -4115,7 +4008,7 @@ mod tests {
     #[test]
     fn closing_during_drain_does_not_restore_running_lifecycle() {
         let lifecycle = AtomicU8::new(LIFECYCLE_RUNNING);
-        let operations = MutationGate::new();
+        let operations = Arc::new(MutationGate::new());
         let drain = operations.begin_drain().unwrap();
         let lifecycle_drain = LifecycleDrainingGuard::enter(&lifecycle, &operations);
 
@@ -4478,11 +4371,14 @@ mod tests {
 
         // Request a rotation without writing into the next Region or
         // fencing the reinsert worker with a concurrent drain.
-        let rotate = vec![0; 4 * MIB - RECORD_HEADER_SIZE - keys[0].len()];
-        assert_eq!(
-            runtime.put_l2(&keys[0], &rotate).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
+        runtime
+            .regions()
+            .lock_manager_for_test()
+            .request_rotation_for_test(0)
+            .unwrap();
+        runtime.state.append_controls[0]
+            .notify(WAKE_ROTATE)
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         let stats = loop {
             let stats = runtime.snapshot().reclaim;
@@ -4573,6 +4469,7 @@ mod tests {
         // then write filler records to drive Region rotations and background reclaim.
         eventually_admitted(|| runtime.delete(hot_delete_key));
         eventually_admitted(|| runtime.put_l2(hot_overwrite_key, &val_v2));
+        wait_for_staging(&runtime);
 
         let filler = vec![0x99_u8; 3072];
         for idx in 0_u32..48 {
@@ -4626,9 +4523,15 @@ mod tests {
         let runtime = session.runtime().unwrap();
         let key = b"volatile-promote-key";
         let value = vec![0x7C_u8; 4096];
-        eventually_admitted(|| runtime.put_l2(key, &value));
-        let _gate = runtime.regions().lock_append_for_test(0);
         let hash = hash_key(runtime.data.hash_seed, key);
+        let len = required_record_bytes(key.len(), value.len()).unwrap();
+        assert!(matches!(
+            runtime
+                .regions()
+                .try_stage_value(&runtime.state.staging, 0, hash, len, key, &value)
+                .unwrap(),
+            RegionStageValue::Staged { .. }
+        ));
         assert!(runtime.state.staging.has_unflushed_hash(0, hash).unwrap());
 
         let before_bytes = runtime.state.managed_memory.snapshot().current_bytes;
@@ -4642,7 +4545,6 @@ mod tests {
             before_bytes
         );
         drop(read);
-        drop(_gate);
         session.close_fast().unwrap();
     }
 }

@@ -92,7 +92,7 @@ Collect these quantities before choosing values:
 | Value-size distribution, including the maximum encoded record | Selects Region size, estimates live-key density, and determines read-buffer pressure. |
 | Peak concurrent L2 reads after L1                             | Sizes read admission. Total request concurrency is usually an overestimate.           |
 | Concurrent foreground writers and hash skew                   | Sizes append shards and write execution.                                              |
-| Write burst bytes and acceptable retry policy                 | Determines whether existing Region buffers are sufficient.                            |
+| Write burst bytes and acceptable retry policy                 | Sizes write headroom and the amount of pressure callers must handle.                  |
 | Logical cache turns per unit time                             | Indicates reclaim pressure and whether capacity is large enough.                      |
 | Reuse distribution                                            | Guides L1 sizing and the choice of CLOCK, S3-FIFO, or SIEVE.                          |
 | Cost of a cache miss versus overload                          | Chooses immediate read admission or bounded waiting.                                  |
@@ -112,7 +112,7 @@ fixed index and heat metadata
 + one Region-sized foreground-read allowance
 ```
 
-This is a floor, not a recommended limit. Concurrent L2 reads allocate alignment-rounded transient buffers after admission, and an unpromoted Region-backed value retains the buffer until the caller drops it. Evicted L1 values can also remain charged while callers own them. Leave dynamic headroom for the desired read concurrency and returned-value lifetime.
+Leave headroom above the floor for pending writes, concurrent reads and returned values held by callers. L2 reads allocate alignment-rounded buffers. An unpromoted L2 value can retain its buffer until the caller drops it. Evicted L1 values can also remain charged while callers own them.
 
 `CacheConfig::new` rejects a combination whose fixed footprint cannot fit the managed-memory limit. A configuration that barely meets `minimum_memory_bytes()` can still produce read-memory misses or overload once concurrent transient buffers consume the remaining budget.
 
@@ -124,10 +124,10 @@ The managed-memory limit is not an RSS limit. Allocator metadata, Tokio, the app
 | --------------------------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Increase `expected_entries`       | Lowers fixed-index load                              | Grows index mapping, heat bits, recovery images, and potentially L1 slot metadata; leaves less managed memory for L1 and reads                         |
 | Increase Region size              | Holds larger records and more staged bytes per shard | Multiplies append/reclaim/read allowances, reduces Region count and rotation frequency, and makes reclaim coarser                                      |
-| Increase append shards            | Adds mutation gates and staging paths                | Adds two Region buffers, one Active Region, one worker, controls, and minimum geometry per shard; raises the allowed reclaim-worker ceiling            |
+| Increase append shards            | Adds independent queues and writers                  | Adds two Region buffers, one Active Region, a queue, a writer and a flush worker per shard, and raises the reclaim-worker ceiling                      |
 | Increase read execution capacity  | Admits more L2 reads                                 | Adds queues and possible transient-buffer demand; POSIX also adds worker stacks, while io_uring ring count is independent                              |
 | Enable or lengthen read waiting   | Trades immediate misses for bounded wait             | Adds the configured wait capacity, can raise p99, and returns overload when queue, memory, or deadline is exhausted                                    |
-| Increase write execution capacity | Adds write I/O concurrency                           | Adds queue pressure and device contention; POSIX also adds worker stacks and neither backend adds foreground staging space                             |
+| Increase write execution capacity | Adds write I/O concurrency                           | Adds device contention and POSIX worker stacks. The mutation queue capacity stays the same.                                                            |
 | Increase reclaim concurrency      | Recycles more Regions concurrently                   | Adds one bounded reclaim buffer (`min(Region size, 1 MiB)`) and logical worker per request slot and can compete for device and append-staging capacity |
 | Enable Adaptive fill control      | Pauses new fills; paces flush                        | Ceilings are instance-wide; they do not change reads, deletes, or `CacheHealth` on pre-timeout pause                                                   |
 | Increase L1 capacity              | Retains more reusable values                         | Reduces L2 demand but consumes retained bytes and fixed metadata from the same managed-memory limit                                                    |
@@ -239,30 +239,26 @@ At or above the threshold, ordinary partial flushes defer once for up to one add
 
 ### Append shards, write execution, and flush threshold
 
-The write pipeline is:
-
-```text
-foreground writer -> hash-routed append shard -> two Region buffers
-                  -> ordered shard worker -> bounded write I/O pool
-                  -> L2 index publication
-```
+A mutation can succeed before the cache writes any data to storage. Independent write shards help distribute concurrent fills. Write I/O capacity controls how many background writes the cache can submit at once. Free I/O slots do not guarantee space for another mutation.
 
 The controls operate at different stages:
 
 | Control                       | Primary benefit                                                                    | Main cost                                                                       |
 | ----------------------------- | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
-| `append_shards`               | Reduces foreground mutation-gate contention and supplies independent staging paths | Two Region buffers, one Active Region, one worker, and fixed controls per shard |
-| Backend write pool            | Lets more completed batches reach the device concurrently                          | Queue capacity and device contention; POSIX workers also reserve stacks         |
+| `append_shards`               | Spreads queue pressure across independent writers                                  | Higher minimum memory, more threads and one Active Region per shard             |
+| Backend write pool            | Lets more completed batches reach the device concurrently                          | Device contention and additional thread stacks with POSIX                       |
 | `write_flush_threshold_bytes` | Controls when a partial buffer requests publication                                | Smaller values issue more, smaller writes; larger values favor batching         |
 | Region size                   | Changes per-shard burst reservoir and rotation frequency                           | Multiplies staging and reclaim memory and changes eviction granularity          |
 
-Start with append shards near the number of genuinely concurrent foreground writers, then measure. More shards are not monotonic: excess shards fragment data across additional partial buffers and Active Regions, consume memory, and can reduce useful capacity. Each fill tries its hash-routed shard once, with the same path during initial growth, reclaim, and recovery. Lock contention returns overload; capacity pressure requests progress on that shard. Hash skew can still overload one shard even when aggregate buffers look empty.
+The current implementation bounds pending work by both request count and bytes. Each shard can hold at most 4,096 mutations. Its usual byte budget is `min(Region size, 16 MiB)`. One larger record can occupy an otherwise idle shard if it fits the Region and managed-memory budget. Buffer rounding and concurrent activity can cause overload sooner. Use `CacheConfig::minimum_memory_bytes()` for the fixed cost. Leave additional space for bursts and [buffer reuse](ARCHITECTURE.md#memory).
 
-Start write execution capacity near the append-shard count. Increase it only when write I/O in-flight peaks at the configured capacity or slot-wait time grows while the device still has headroom. More execution capacity cannot fix a foreground mutation-gate collision, a full shard-local staging pair, or a saturated SSD.
+Start with enough shards to distribute bursts and measure `write_buffer_rejections`. A skewed workload can saturate one shard while others are idle. More shards consume memory and can fragment data across partial buffers and Active Regions.
+
+Start write execution capacity near the append-shard count. Increase it only when write I/O in-flight peaks at the configured capacity or slot-wait time grows while the device still has headroom. More execution capacity cannot fix a CPU-bound shard writer, a skewed hash distribution, or a saturated SSD.
 
 The flush threshold is per append shard, defaults to 4 MiB, is 4 KiB-aligned, and ranges from 4 KiB through 4 MiB. Smaller thresholds start writes sooner and reduce the final batch left for `drain`; larger thresholds reduce write-request overhead but can delay publication and capacity recovery. Compare accepted puts plus `drain` as well as continuous traffic when tuning it. Pressure, the bounded flush delay, rotation, and `drain` can flush below the threshold, so it is not a visibility deadline.
 
-`put` and `put_l2` intentionally do not wait for staging capacity. A larger Region or more appropriately placed shards can absorb more of a finite burst, but configuration does not turn immediate admission into an unbounded lossless queue. Applications that require higher acceptance must retry with their own deadline, bypass the cache, or split bursts with completion barriers. Reads can hit values staged by either operation before `drain` writes pending data and waits for L2 index publication.
+`put`, `put_l2`, and `delete` return after acceptance. On `ErrorKind::Overloaded`, skip the optional mutation or back off within the caller's deadline. For batch workloads, measure acceptance and the time to finish the batch with `drain()`. New mutations can be rejected during a drain. Completion provides no freshness guarantee.
 
 ### Reclaim concurrency
 
@@ -350,7 +346,7 @@ With a manual layout, assign the same `StatsOptions` to `RuntimeOptions::stats`.
 
 All collection is disabled by default. Request and latency recording are independent of `activity_counters`. Use `request_counters` to record all terminal public results. The fields `l1_latency`, `l2_latency`, and `mutation_latency` independently select `LatencyMode::Off`, `Full`, or `Sampled { interval }`. Enable `io_latency` to record every engine completion by role. For `shards`, use a power of two from 1 through 64 (default 16).
 
-Request counters distinguish original L1/L2 hits, misses, accepted mutations, overload, invalid input, unavailable mutations, other errors and cancelled gets. Never-polled futures contribute nothing; cancelled durations are partial lifetimes. L1 timing covers successful L1 lookups from the first poll. L2 timing begins immediately after L1 miss and covers index lookup, admission waiting, I/O and promotion, excluding the initial L1 lookup; early misses before L1 lookup contribute only to request counters. L1 miss discards the L1 timer and makes an independent L2 sampling decision. Put timing ends at acceptance, not publication or durability. I/O timing reuses engine timestamps and covers slot reservation through terminal completion, including engine queueing rather than just device service. An I/O histogram may complete after its caller has cancelled.
+Request counters distinguish original L1/L2 hits, misses, accepted mutations, overload, invalid input, unavailable mutations, other errors and cancelled gets. Never-polled futures contribute nothing; cancelled durations are partial lifetimes. L1 timing covers successful L1 lookups from the first poll. L2 timing begins immediately after L1 miss and covers index lookup, admission waiting, I/O and promotion, excluding the initial L1 lookup; early misses before L1 lookup contribute only to request counters. L1 miss discards the L1 timer and makes an independent L2 sampling decision. Mutation timing ends when the public call returns, including rejected attempts. It excludes subsequent background work. I/O timing reuses engine timestamps and covers slot reservation through terminal completion, including engine queueing rather than just device service. An I/O histogram may complete after its caller has cancelled.
 
 For low overhead start with counters and, if needed, full L2 lookup and I/O latency. Keep L1 latency off or sampled independently. Enabling only L2 timing starts no clock on L1 hits. Enable full timing for a selected population when every observed latency matters, or explicitly choose sampling after measuring overhead and per-series sample volume. Combine only matching timing scopes and sample intervals; each structured request row carries its own `latency_scope` and `latency_mode`. Applications choose metric names and attributes and own conversion, timestamps, scheduling and transport. Sampled bucket counts and sums are never inflated to full request volume. Use a full histogram with an aligned bucket boundary for exact observed SLO-threshold counts. No sampling setting guarantees detecting isolated long-tail events.
 
@@ -416,7 +412,7 @@ runtime.cache_policy = CachePolicy::HighHitRate;
 - Increase capacity first if the cache turns so quickly that useful values cannot survive a reasonable reuse interval.
 - Use moderate Region sizes when finer eviction units matter.
 - Start with one reclaimer and increase only for observed capacity lag.
-- Keep foreground staging healthy so reinsertion has somewhere to write.
+- Keep mutation queues below saturation. Reinsertion skips busy shard writers.
 - Evaluate hot retention across repeated runs; scheduling and Region grouping make a single sample misleading.
 - Use S3-FIFO for the L1 hot set, but remember that L2 heat and reinsertion are separate best-effort mechanisms.
 
@@ -469,7 +465,7 @@ Use `Cache::snapshot()` for regular telemetry and `Cache::detailed_snapshot()` f
 | `l2_read_memory_misses`                                             | No managed buffer available                       | Add memory headroom, reduce retained values/fixed allocations, or reduce read concurrency    |
 | `l2_read_overloads` with low wait time                              | Queue saturation                                  | Add execution capacity or reduce L2 demand; a longer timeout alone may not help              |
 | `l2_read_overloads` with high wait time                             | Deadline or slow device                           | Raise the deadline only if p99 allows it; otherwise add capacity or reduce device work       |
-| Rising `write_buffer_rejections`                                    | Shard-local staging or mutation pressure          | Check shard count, hash skew, Region size, write progress, and application burst policy      |
+| Rising `write_buffer_rejections`                                    | Shard queue or managed memory pressure            | Check hash skew, burst size, worker throughput, and spare managed memory                     |
 | Write in-flight peak equals configured capacity and slot wait rises | Write pool is limiting                            | Add write capacity if the device has headroom                                                |
 | Many partial buffers and low per-shard traffic                      | Too many append shards                            | Reduce append shards                                                                         |
 | Persistently low Free Regions with growing Sealed queue             | Reclaim cannot keep up                            | Add capacity or cautiously add reclaim concurrency                                           |
@@ -481,7 +477,7 @@ Use `Cache::snapshot()` for regular telemetry and `Cache::detailed_snapshot()` f
 | Managed-memory peak approaches the limit                            | Fixed or transient memory pressure                | Rebalance index, L1, staging, I/O topology, and read headroom                                |
 | `fill_control.pressure` is `Paused` while `health` is `Running`     | Pre-timeout slow background I/O                   | Expected Adaptive load-shed; correlate with device queueing before treating it as a fault    |
 | Pause refusals with little device wait                              | Checkpoint fired without device saturation        | Confirm I/O timeouts and host scheduling; `FillLimits` do not drive pause                    |
-| `write_rejections` while fill pressure is `Healthy`                 | Staging or paced-flush pressure                   | Distinguish from pause; change ceilings only after measuring sustainable fill                |
+| `write_rejections` while fill pressure is `Healthy`                 | Write capacity, drain or recovery pressure        | Check write buffer rejections, cache health and concurrent drains before tuning limits       |
 | Unexpected cold start after configuration change                    | Static identity or append-shard rebind failed     | Verify Region/index geometry and available Free Regions; cache loss is safe                  |
 
 Always correlate cache counters with device latency, physical IOPS, filesystem behavior, process RSS, and authoritative-backend load. Cache throughput alone can reward configurations that merely turn work into fast misses.
@@ -579,6 +575,6 @@ Do not use the legal minima as NVMe defaults or infer sustainable cache throughp
 
 #### Observing the controller
 
-`CacheSnapshot::fill_control` reports pressure, enforcement, configured and paused rates, rejections, `would_reject`, and `dropped_observations` independently of `RuntimeOptions::stats`. It also reports outstanding bytes (excluding unflushed staging), outstanding operations, oldest age, and an informational drain-time estimate based on validated throughput since open. The estimate is `0` when throughput is unavailable with work pending. Transitions log `cache_fill_pressure_changed` under `cache2::health`.
+`CacheSnapshot::fill_control` reports pressure, enforcement, configured and paused rates, rejections, `would_reject`, and `dropped_observations` independently of `RuntimeOptions::stats`. Outstanding operations, bytes, age and estimated completion time describe observed background I/O. The estimate excludes pending mutations and cannot predict `Cache::drain()` latency. It is `0` when throughput is unavailable. Transitions log `cache_fill_pressure_changed` under `cache2::health`.
 
 Enabled modes preallocate one atomic observation per append and reclaim worker, included in `CacheConfig::minimum_memory_bytes()`. A full observation table increments `dropped_observations` instead of failing I/O. Foreground admission checks controller counters without allocating, reading clocks, or taking controller locks; close stops admission independently. `Disabled` creates no controller or observations.

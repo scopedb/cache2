@@ -91,7 +91,39 @@ pub struct RecordPayload<'a> {
     crc: u32,
 }
 
+/// An immutable copy of validated bytes for transfer to the shard writer.
+pub struct OwnedRecordPayload {
+    bytes: Vec<u8>,
+    key_len: usize,
+    crc: u32,
+}
+
+impl OwnedRecordPayload {
+    pub fn as_payload(&self) -> RecordPayload<'_> {
+        let (key, value) = self.bytes.split_at(self.key_len);
+        RecordPayload {
+            key,
+            value,
+            crc: self.crc,
+        }
+    }
+}
+
 impl<'a> RecordPayload<'a> {
+    pub fn try_copy(&self) -> Option<OwnedRecordPayload> {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(self.key.len() + self.value.len())
+            .ok()?;
+        bytes.extend_from_slice(self.key);
+        bytes.extend_from_slice(self.value);
+        Some(OwnedRecordPayload {
+            bytes,
+            key_len: self.key.len(),
+            crc: self.crc,
+        })
+    }
+
     pub fn new(key: &'a [u8], value: &'a [u8]) -> Self {
         Self {
             key,

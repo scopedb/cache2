@@ -14,6 +14,7 @@
 
 //! Configuration construction, independent of file paths and runtime handles.
 
+use std::fmt;
 use std::io;
 
 use crate::config::runtime::RuntimeOptions;
@@ -31,14 +32,27 @@ pub mod storage;
 /// workers, or requiring Tokio. Resource queries reuse the computed results.
 /// Clone a configuration to reuse it across paths or successive opens; each open
 /// acquires its own resources and can still fail on I/O or allocation.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct CacheConfig {
     sizing: Option<SizingOptions>,
+    planned_read_headroom: usize,
     storage: StorageLayout,
     runtime: RuntimeOptions,
     l1_entry_capacity: usize,
     reserved_memory_bytes: usize,
     minimum_memory_bytes: usize,
+}
+
+impl fmt::Debug for CacheConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CacheConfig")
+            .field("sizing", &self.sizing)
+            .field("storage", self.storage())
+            .field("runtime", self.runtime())
+            .field("minimum_memory_bytes", &self.minimum_memory_bytes())
+            .finish_non_exhaustive()
+    }
 }
 
 impl CacheConfig {
@@ -65,10 +79,16 @@ impl CacheConfig {
     /// Returns the minimum managed-memory budget required by this configuration.
     ///
     /// Includes metadata, L1 capacity, workers, queues, append/reclaim buffers,
-    /// and one Region-sized read allowance. Concurrent reads and retained values
-    /// need additional headroom. This is not an RSS bound.
+    /// and one Region-sized read allowance. Concurrent reads, pending writes
+    /// and retained values may need additional headroom. Process RSS can
+    /// exceed the managed-memory budget.
     pub const fn minimum_memory_bytes(&self) -> usize {
         self.minimum_memory_bytes
+    }
+
+    pub(crate) const fn spare_memory_bytes(&self) -> usize {
+        (self.runtime.managed_memory_limit_bytes - self.minimum_memory_bytes)
+            .saturating_sub(self.planned_read_headroom)
     }
 
     pub(crate) const fn is_planned(&self) -> bool {
@@ -89,12 +109,25 @@ impl CacheConfig {
 /// Created by [`StorageOptions::build`](crate::StorageOptions::build). Changing the geometry or
 /// index size changes the disk identity, so an incompatible recovery image opens empty.
 /// Layout construction neither reserves disk space nor requires a Tokio runtime.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct StorageLayout {
     geometry: DataGeometry,
     index_slots: usize,
     fingerprint: u64,
     peak_disk_bytes: u64,
+}
+
+impl fmt::Debug for StorageLayout {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StorageLayout")
+            .field("capacity_bytes", &self.capacity_bytes())
+            .field("region_size_bytes", &self.region_size_bytes())
+            .field("region_count", &self.region_count())
+            .field("index_slots", &self.index_slots())
+            .field("peak_disk_bytes", &self.peak_disk_bytes())
+            .finish_non_exhaustive()
+    }
 }
 
 impl StorageLayout {

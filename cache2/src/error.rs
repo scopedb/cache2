@@ -31,7 +31,7 @@ pub enum ErrorKind {
     InvalidInput,
     /// The selected engine, I/O mode, or platform capability is unsupported.
     Unsupported,
-    /// Another owner or lifecycle operation currently has exclusive access.
+    /// Opening the cache or publishing a recovery image encountered a file ownership conflict.
     Busy,
     /// A bounded request-path resource is temporarily saturated.
     Overloaded,

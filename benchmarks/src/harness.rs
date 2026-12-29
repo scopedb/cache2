@@ -145,26 +145,25 @@ impl Drop for BenchFiles {
 
 /// Writes one value, retrying overload rejections until `timeout` elapses.
 ///
-/// Returns the write receipt and the number of attempts. The first few
-/// retries yield the thread so bounded staging can drain; later retries back
-/// off with a short sleep.
+/// Returns the number of attempts. The first few retries yield the thread
+/// so the shard writer can drain its queue. Later retries sleep briefly.
 pub fn put_eventually(
     cache: &Cache,
     key: &[u8],
     value: &[u8],
     timeout: Duration,
-) -> io::Result<(u64, usize)> {
+) -> io::Result<usize> {
     let deadline = Instant::now() + timeout;
     let mut attempts = 0_usize;
     loop {
         attempts = attempts.saturating_add(1);
         match cache.put(key, value) {
-            Ok(receipt) => return Ok((receipt, attempts)),
+            Ok(()) => return Ok(attempts),
             Err(error) if error.kind() == ErrorKind::Overloaded => {
                 if Instant::now() >= deadline {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        "benchmark write did not enter bounded staging",
+                        "benchmark write did not enter the shard queue",
                     ));
                 }
                 if attempts <= YIELD_RETRIES {
