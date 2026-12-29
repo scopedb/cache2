@@ -60,9 +60,11 @@
 //!         Err(error) => return Err(error),
 //!     }
 //!
-//!     match cache.get(b"chunk:42").await? {
-//!         Some(value) => println!("cache hit: {} bytes", value.len()),
-//!         None => println!("cache miss: read from the authoritative source"),
+//!     match cache.get(b"chunk:42").await {
+//!         Ok(Some(value)) => println!("cache hit: {} bytes", value.len()),
+//!         Ok(None) => println!("cache miss: read from the authoritative source"),
+//!         Err(error) if error.is_retryable() => println!("cache busy: read from the source"),
+//!         Err(error) => return Err(error),
 //!     }
 //!
 //!     cache.close_warm().await
@@ -80,19 +82,25 @@
 //! that identify the version of the source data; a cache hit is not a freshness
 //! guarantee.
 //!
-//! | Task | API and behavior |
-//! | --- | --- |
-//! | Look up a value | [`Cache::get`] checks L1, then the shard's lock-free volatile MemTables, then validates an L2 Region candidate. By default it reads at most one record from disk. |
-//! | Fill both tiers | [`Cache::put`] attempts L1 admission and stages an L2 write in the shard's volatile MemTable. Accepted entries are immediately readable without disk I/O (even with L1 disabled). |
-//! | Fill L2 directly | [`Cache::put_l2`] bypasses L1 admission and stages the value in the shard's volatile MemTable, where it is immediately readable lock-free without disk I/O (counted as an L2 hit). |
-//! | Remove a mapping | [`Cache::delete`] records a volatile tombstone when needed, removes the L2 mapping, and cleans L1 on a best-effort basis. |
-//! | Wait for publication | [`Cache::drain`] flushes accepted writes to storage and waits for L2 index publication; it is a persistence and index-publication barrier rather than a read-visibility requirement, and does not publish a restart image. |
+//! | Task                 | API and behavior                                                |
+//! | -------------------- | --------------------------------------------------------------- |
+//! | Look up a value      | [`Cache::get`] checks L1, staged L2 writes, then disk.          |
+//! | Fill both tiers      | [`Cache::put`] stages an L2 write and attempts L1 admission.    |
+//! | Fill L2 directly     | [`Cache::put_l2`] skips L1 admission for this write.            |
+//! | Remove a mapping     | [`Cache::delete`] removes the L2 mapping and tries to clear L1. |
+//! | Wait for publication | [`Cache::drain`] waits for writes and L2 index publication.     |
+//!
+//! Reads can hit staged writes without disk I/O or a call to [`Cache::drain`],
+//! even with L1 disabled. These hits count as [`CacheTier::L2`] and can promote
+//! a value to L1 when enabled. A successful write guarantees neither a hit nor
+//! the freshest value on the next lookup.
 //!
 //! A miss and [`ErrorKind::Overloaded`] are expected outcomes of bounded
 //! resources. Use [`Error::is_retryable`] to decide whether to try again
 //! within the original request deadline.
-//! The default [`ReadAdmission::Immediate`] turns read-engine or buffer pressure
-//! into a miss; [`ReadAdmission::Wait`] can instead return explicit overload.
+//! [`ReadAdmission::Immediate`] turns read-engine or buffer pressure into a
+//! miss. [`ReadAdmission::Wait`] can return explicit overload. The planner
+//! can select either mode. Check `cache.config().runtime().read_admission`.
 //! See [`Error`] for the classification table, handling policy, and diagnostic
 //! fields.
 //!
@@ -111,7 +119,8 @@
 //! [`ErrorKind::InvalidInput`] and leaves the clean image available for retry.
 //! Use [`Cache::config`] to inspect the effective configuration.
 //! For mixed sizes, [`SizingOptions::avg_value_bytes`] guides index density
-//! and [`SizingOptions::max_value_bytes`] ensures that larger values fit.
+//! and [`SizingOptions::max_value_bytes`] reserves room for occasional large
+//! values without imposing a write limit.
 //! Use [`SizingOptions::stats`] to budget counters and latency histograms
 //! while keeping automatic layout reuse.
 //!
@@ -161,8 +170,10 @@
 //!
 //! # Platforms and optional features
 //!
-//! C² supports 64-bit Linux, macOS, and Windows with buffered positioned I/O
-//! by default. [`IoMode::Direct`] is Linux-only. The `io-uring` feature enables
+//! C² supports 64-bit Linux, macOS, and Windows. [`SizingOptions::new`] selects
+//! [`IoMode::Direct`] on Linux and [`IoMode::Buffered`] elsewhere.
+//! [`RuntimeOptions::default`] selects buffered I/O on all platforms.
+//! Direct I/O requires Linux and filesystem support. The `io-uring` feature enables
 //! the experimental [`IoEngineOptions::IoUring`] backend on supported Linux
 //! architectures; enabling the feature alone does not select that backend.
 //! Configure it through [`IoUringOptions`]. On Windows, cold and warm index

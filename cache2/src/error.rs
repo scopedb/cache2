@@ -92,7 +92,9 @@ pub enum ErrorOperation {
     Get,
     /// [`Cache::drain`](crate::Cache::drain).
     Drain,
-    /// [`Cache::snapshot`](crate::Cache::snapshot).
+    /// [`Cache::snapshot`](crate::Cache::snapshot),
+    /// [`Cache::stats_snapshot`](crate::Cache::stats_snapshot), or
+    /// [`Cache::io_pressure`](crate::Cache::io_pressure).
     Snapshot,
     /// [`Cache::detailed_snapshot`](crate::Cache::detailed_snapshot).
     DetailedSnapshot,

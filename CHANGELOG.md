@@ -2,53 +2,44 @@
 
 ## Unreleased
 
-### New features
-
-- Use `Error::is_retryable()` to identify temporary request pressure and open contention. Use `CacheHealth::is_terminal()` to decide when to replace a cache instance.
-- Sample foreground read, write, and reclaim slot occupancy and queued reads with `Cache::io_pressure()`, even with statistics disabled. Set `RuntimeOptions::background_io_yield_at_reads` to let ordinary flushes and ahead reclaim yield briefly to active reads without changing foreground admission.
-
-### Performance improvements
-
-- Limit each Linux Direct I/O submission to 512 KiB while retaining one logical request and deadline. POSIX workers skip remaining read segments once they observe cancellation. In a mixed POSIX workload with 4 KiB and 4 MiB reads and concurrent writes on local NVMe, this reduced small-read tail latency at the cost of higher median small-read latency and lower aggregate byte throughput.
-
-### Bug fixes
-
-- Preserve a compatible clean cache for retry if changing append shards runs out of memory or if index mapping, data handle acquisition, I/O engine setup, or worker creation fails during open.
-- Avoid premature L2 evictions when a small final index page would otherwise receive as many keys as a full page.
-- Preserve unrelated files at the `.state`, `.image`, and `.image.next` paths. Opening a cache rejects unrecognized nonzero sidecars with `InvalidInput` and locked files with `Busy`. A conflicting image path created after open makes `close_warm` fail with `Busy`.
-
 ## v0.7.0
+
+### Breaking changes
+
+- Opening a version 1 cache with 0.7 replaces its recovery state and starts empty (`StartupMode::Cold`), even after a successful `close_warm` on 0.6. Version 2 stores checksummed Region footers. Plan for a cold refill during upgrades. Use a separate path to preserve the old cache for rollback.
 
 ### Notable changes
 
-- On-disk control-plane, recovery-image, and Region-metadata formats advance to version 2 to record sealed Region footers. Opening an existing version 1 cache silently drops its stale recovery files, reformats to version 2, and starts cold (`StartupMode::Cold`).
-- Opening a non-empty, non-zero file that does not carry the C² data superblock magic now returns `ErrorKind::InvalidInput` (`ErrorOperation::Open`) without truncating or modifying the file.
-- L1 now defaults to SIEVE, which scans entries in insertion order and skips recently hit entries once. Set `RuntimeOptions::l1_eviction_policy` to `L1EvictionPolicy::Clock` to keep the previous policy.
+- L1 defaults to SIEVE. Set `RuntimeOptions::l1_eviction_policy` to `L1EvictionPolicy::Clock` to keep the previous policy.
+- When `StorageOptions::expected_entries` is unset, index sizing now accounts for record alignment and Region footers. Check `StorageLayout::index_slots()` and `peak_disk_bytes()` when reusing an existing memory or disk budget. Set `expected_entries` to override the estimate.
 
 ### New features
 
-- Size a cache with `CacheConfig::plan(SizingOptions)` from disk and managed-memory budgets. Use `avg_value_bytes` for index density and read buffer sizing, `max_value_bytes` for occasional large values, `without_l1()` for a pure L2 cache, and `stats()` for optional counters and histograms. The planner fits average-sized read batches before increasing write concurrency or L1. Clean restarts reuse the saved Regions and index when memory, concurrency, statistics, or size hints change. If the saved layout cannot fit, open returns `InvalidInput` and preserves the clean image for retry. Inspect `Cache::config()` for the effective settings.
-- Add `StorageOptions::with_entry_size(capacity_bytes, avg_key_bytes, avg_value_bytes)` and use Format v2 physical record density (including 4 KiB page alignment at `>= 64 KiB`, 16-byte footer entries, 64-byte footer trailers, and single-record footerless Regions) when `StorageOptions::expected_entries` is `None`. Without size hints, Regions too small for the default record count as one entry each.
-- Use `RuntimeOptions::high_hit_rate()` to trade additional cache work and a short L2 admission wait for fewer source reads. Set `RuntimeOptions::cache_policy` to `CachePolicy::HighHitRate` independently to keep immediate admission.
-- Unflushed `put` (including with `l1_capacity_bytes = 0`) and `put_l2` entries are immediately readable lock-free via active and flushing per-shard volatile MemTables with zero disk I/O (counted as `CacheTier::L2` / `l2_hits`), and `delete` appends volatile tombstones so reads stay linearizable across active, flushing, and indexed states; `drain()` is now a storage-flush and L2 index-publication barrier rather than a read-visibility prerequisite.
+- Use `CacheConfig::plan(SizingOptions)` to size a cache from disk and managed-memory budgets. Set `avg_value_bytes` for index and buffer sizing, `max_value_bytes` for occasional large values, `without_l1()` for an L2-only cache, and `stats()` to budget telemetry. The planner selects Direct I/O on Linux by default and can enable bounded read waiting. Handle `ErrorKind::Overloaded` on reads when waiting is enabled.
+- Reopen with a planned configuration to keep a compatible clean layout while changing budgets, concurrency, or size hints. If the layout no longer fits, open returns `InvalidInput` and preserves the image for retry. Inspect `Cache::config()` for the effective settings. Use `CacheConfig::new` for an exact layout.
+- Use `StorageOptions::with_entry_size` to estimate index capacity from average key and value sizes when configuring storage manually.
+- Read staged `put` and `put_l2` values before `drain()`, even with L1 disabled. These L2 hits avoid disk I/O. Reads can still miss or return stale values. `drain()` waits for writes and L2 index publication. Only `close_warm()` publishes a recovery image.
+- Use `RuntimeOptions::high_hit_rate()` to trade additional cache work and a short L2 admission wait for fewer source reads. Set `CachePolicy::HighHitRate` independently to keep immediate admission.
+- Use `Error::is_retryable()` to identify temporary request pressure and open contention. Use `CacheHealth::is_terminal()` to decide when to replace a cache instance.
+- Sample I/O slot occupancy and queued reads with `Cache::io_pressure()`, even with statistics disabled. Set `RuntimeOptions::background_io_yield_at_reads` to let ordinary flushes and ahead reclaim yield briefly to active reads.
 
 ### Improvements
 
-- Guard hot-record reinsertion under the canonical append shard gate so reclaim never resurrects a value superseded by a newer `put` or `delete`.
-- Add the Lean 4 `Cache2Protocol` formal verification suite (`formal/verify.sh`), mechanizing seven theorems across two-ended packing, zero read-hole seal and publication, monotonic writes and delete-barrier linearizability, guarded hot-candidate reinsertion, ABA-free reclaim, Region pool conservation, and dual-slot crash recovery with zero `sorry` or custom axioms and 28 verified Rust execution traces.
+- Reclaim checks for superseding writes and deletes before reinserting a hot record.
+- A compatible clean cache remains available for retry if changing append shards runs out of memory or if index mapping, data handle acquisition, I/O engine setup, or worker creation fails during open.
 
 ### Performance improvements
 
-- Make per-shard volatile MemTable lookups lock-free via a cache-line-padded packed atomic slot/epoch word and 64 cache-line-padded reader stripes, decouple L1 promotion from the reader guard, and replace flush-completion spin/yield waits with a Dekker sequentially consistent asynchronous last-reader spare-buffer drain (`15.3x` faster `AppendStaging::lookup_volatile` and `2.47x` faster end-to-end L1-disabled `CacheRuntime::get` on a 16-thread single-hot-shard microbenchmark).
-- Use checksummed Region footers to reclaim cold records without reading their payloads. For hot records, reclaim skips additional reads when the smallest record in the size class exceeds the remaining rewrite budget. `CacheReclaimSnapshot::reinsert_budget_filtered` counts these skips separately from records rejected after validation.
-- Shrink fixed per-reclaimer buffers from `region_size` (up to 32 MiB) to `region_size.min(1 MiB)`, reserving transient managed buffers only for rare hot records exceeding 1 MiB.
-- Replace the fixed 4,096-record staging cap and 4 KiB per-flush record padding with two-ended MemTable layouts, eliminating artificial record caps and padding write amplification.
-- Skip full-Region zeroing on MemTable reset and scale per-shard volatile MemTable lookup buckets dynamically with Region size (`256..=65,536` buckets, `32 KiB` at 32 MiB Regions), cutting rotation CPU overhead and small-Region staging memory.
-- Align encoded records at or above `64 KiB` to `4 KiB` page boundaries and encode L2 size classes above `64 KiB` as exact `4 KiB` page multiples, eliminating cross-page `O_DIRECT` read amplification and capping worst-case over-read below `7%`.
-- Add a two-watermark proactive reclaim cushion that smoothly paces ahead reclaim from foreground write throughput outside slow-I/O tracking while keeping urgent reclaim unpaced and waking immediately on shutdown.
+- Serve staged L2 hits through lock-free lookups. Small records can now fill a Region beyond the previous 4,096-record limit, and partial flushes no longer leave permanent 4 KiB padding between batches.
+- Reclaim can skip cold payloads and hot records whose size class cannot fit the remaining rewrite budget. `CacheReclaimSnapshot::reinsert_budget_filtered` counts the latter skips. Fixed buffers per reclaim worker now use at most 1 MiB each. Larger hot records draw on the managed-memory budget as needed.
+- Start encoded records of at least 64 KiB on 4 KiB boundaries. Size classes above 64 KiB round to whole pages with less than 7% overhead relative to the encoded record size.
+- Pace proactive reclaim with foreground writes while keeping urgent reclaim unpaced.
+- Limit Linux Direct I/O submissions to 512 KiB per segment. POSIX workers skip remaining segments once they observe read cancellation. In a mixed POSIX workload with 4 KiB and 4 MiB reads and concurrent writes on local NVMe, smaller submissions reduced small-read tail latency at the cost of higher median small-read latency and lower aggregate byte throughput.
 
 ### Bug fixes
 
+- Protect unrelated files at the data, `.state`, `.image`, and `.image.next` paths. Open rejects unrecognized nonzero files with `InvalidInput` and locked files with `Busy`. A conflicting image path created after open makes `close_warm` fail with `Busy`.
+- Avoid premature L2 evictions when a small final index page would otherwise receive as many keys as a full page.
 - Release the L2 index when closing a cache. On Unix, retaining closed handles across reopens no longer pins old recovery images on disk.
 - Attempt to discard the recovery image if the final `close_warm` state write or sync fails. A cleanup or unlock error can still leave a usable image, so check `startup_mode()` on reopen.
 - Report `ErrorKind::Unavailable` for mutations after a background worker fails, even when Adaptive or timeout recovery would otherwise report temporary overload.

@@ -319,11 +319,13 @@ impl Cache {
 
     /// Stores a value and returns its monotonic mutation sequence.
     ///
-    /// Accepted entries are immediately readable lock-free through L1 or the
-    /// shard's active/flushing volatile MemTables with zero disk I/O (including
-    /// when L1 is disabled, where volatile reads report [`CacheTier::L2`] and
-    /// `l2_hits`). Use [`Self::drain`] as a storage-flush and L2
-    /// index-publication barrier rather than a read-visibility prerequisite.
+    /// Stages the value for L2 and attempts L1 admission. Reads can hit a
+    /// staged value before [`Self::drain`], even with L1 disabled. A staged
+    /// hit requires no disk I/O and reports [`CacheTier::L2`].
+    ///
+    /// A later lookup can still miss or return an older value. Use versioned
+    /// keys when freshness matters.
+    ///
     /// Keys are limited to 4 KiB. The complete encoded record must fit in one
     /// Region; the Region fit determines the value limit.
     ///
@@ -343,12 +345,10 @@ impl Cache {
     /// Stages a value directly for L2 and returns its monotonic mutation
     /// sequence.
     ///
-    /// An older L1 value is removed on a best-effort basis. Once accepted into
-    /// the shard's volatile MemTable, the value is immediately readable
-    /// lock-free with zero disk I/O (reporting [`CacheTier::L2`] and
-    /// `l2_hits`); [`Self::drain`] waits for storage flush and L2 index
-    /// publication rather than read visibility. Keys are limited to 4 KiB, and
-    /// the encoded record must fit one Region.
+    /// Skips L1 admission for this write and removes an older L1 value on a
+    /// best-effort basis. A later [`Self::get`] can hit the staged value before
+    /// [`Self::drain`] and promote it to L1. Use the same key and record limits
+    /// and freshness precautions as for [`Self::put`].
     ///
     /// # Errors
     ///
@@ -381,14 +381,18 @@ impl Cache {
 
     /// Looks up a value in L1 and then L2.
     ///
-    /// By default, L2 performs at most one record read. With
+    /// [`CachePolicy::LowLatency`](crate::CachePolicy::LowLatency) allows at
+    /// most one on-disk record read. With
     /// [`CachePolicy::HighHitRate`](crate::CachePolicy::HighHitRate), a
     /// rejected candidate from a recycled Region can trigger one more read
     /// without queueing. Every candidate must pass validation.
     ///
-    /// By default, memory or I/O pressure is a miss. With read waiting
-    /// enabled, queue, memory, or timeout pressure is an overload error. A key
-    /// longer than 4 KiB is also a miss.
+    /// [`ReadAdmission::Immediate`](crate::ReadAdmission::Immediate) treats
+    /// read-buffer or execution pressure as a miss. With
+    /// [`ReadAdmission::Wait`](crate::ReadAdmission::Wait), a full queue,
+    /// unavailable buffer or expired admission deadline returns an overload
+    /// error. Only execution slots have a wait queue. A key longer than 4 KiB
+    /// is always a miss.
     ///
     /// Once close starts, every lookup returns a miss.
     ///
@@ -437,9 +441,9 @@ impl Cache {
     /// Waits until all accepted mutations have flushed to storage and published
     /// their L2 index mappings.
     ///
-    /// This is a persistence and L2 index-publication barrier, not a
-    /// read-visibility prerequisite for [`Self::put`] or [`Self::put_l2`]. Use
-    /// [`Self::close_warm`] to publish a recoverable image.
+    /// Staged writes are visible to lookups before this call. Draining keeps
+    /// the cache open and does not provide crash durability. Use
+    /// [`Self::close_warm`] to publish a recovery image.
     ///
     /// # Errors
     ///
@@ -458,7 +462,8 @@ impl Cache {
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::Unavailable`](crate::ErrorKind::Unavailable) after close starts.
+    /// Returns [`ErrorKind::Unavailable`](crate::ErrorKind::Unavailable) with
+    /// [`ErrorOperation::Snapshot`] after close starts.
     pub fn io_pressure(&self) -> Result<IoPressureSnapshot, Error> {
         self.ensure_open(ErrorOperation::Snapshot)?;
         Ok(self.runtime.io_pressure())

@@ -39,9 +39,11 @@ async fn main() -> Result<(), Error> {
         Err(error) => return Err(error),
     }
 
-    match cache.get(b"chunk:42").await? {
-        Some(value) => println!("cache hit: {} bytes", value.len()),
-        None => println!("cache miss: read from the authoritative source"),
+    match cache.get(b"chunk:42").await {
+        Ok(Some(value)) => println!("cache hit: {} bytes", value.len()),
+        Ok(None) => println!("cache miss: read from the authoritative source"),
+        Err(error) if error.is_retryable() => println!("cache busy: read from the source"),
+        Err(error) => return Err(error),
     }
 
     cache.close_warm().await
@@ -50,20 +52,20 @@ async fn main() -> Result<(), Error> {
 
 `Cache::open` uses the current Tokio runtime, which must have time enabled and outlive the cache. Use `Cache::open_with_handle` to select another runtime. Share an open cache through `Arc<Cache>`.
 
-If you know the average value size, set `sizing.avg_value_bytes(bytes)` before planning a new cache. After a warm close, you can change memory and concurrency without resizing the saved Regions or index. Inspect `cache.config()` for the actual layout and runtime settings.
+If you know the average value size, pass the updated options to the planner with `CacheConfig::plan(sizing.avg_value_bytes(bytes))?`. After a warm close, you can change memory and concurrency without resizing the saved Regions or index. Inspect `cache.config()` for the actual layout and runtime settings.
 
 ## Integration contract
 
 - Keys and values are bytes. Keys may be at most 4 KiB, and each encoded key/value record must fit in one Region. Use keys that identify the version of the source data when freshness matters.
 - Misses, eviction, L1 bypass, and overload are normal cache outcomes. Keep the authoritative path available. Use `error.is_retryable()` for bounded retries and `snapshot.health.is_terminal()` to decide when to replace the cache. See [Error handling](ERRORS.md).
 - When the source is expensive, try [`RuntimeOptions::high_hit_rate()`](CONFIGURATION.md#hit-rate-oriented). It enables extra bounded work and a short L2 queue. Handle explicit overload and measure end-to-end latency.
-- Successful `put` (including with `l1_capacity_bytes = 0`) and `put_l2` calls write into the shard's active/flushing volatile MemTables and become immediately readable lock-free with zero disk I/O (reported as `CacheTier::L2` and `l2_hits`). `drain` is a storage-flush and L2 index-publication barrier rather than a read-visibility prerequisite, and does not publish a restart image.
+- `put` and `put_l2` stage writes for L2. Only `put` attempts L1 admission on write. A read can hit a staged value without disk I/O even with L1 disabled. This counts as an L2 hit and can promote the value to L1 when enabled. `drain` waits for writes and L2 index publication. It provides no crash durability.
 - `close_warm` publishes a clean recovery image. `close_fast`, drop, and an unclean exit make the next open a cold start. Prefer explicit async close because drop can block. See [Operating a cache](OPERATIONS.md#shutdown-and-restart).
 - Configuration construction performs no file access and needs no runtime. Use `CacheConfig::plan(SizingOptions)` for deterministic sizing from explicit disk and memory budgets, or inspect `StorageLayout::peak_disk_bytes()` and `CacheConfig::minimum_memory_bytes()` before opening and leave memory headroom for concurrent reads and retained values. See [Configuration](CONFIGURATION.md).
 
 ## Platform support
 
-C² requires Rust 1.98.0 and supports 64-bit Linux, macOS, and Windows. Buffered positioned I/O is the default (`IoEngineOptions::Posix`). Direct I/O is Linux-only; the optional `io-uring` feature makes the experimental backend available on supported Linux architectures, but selecting it also requires `IoEngineOptions::IoUring`. On Windows, cold and warm index storage are heap-backed. See [I/O engine and mode](CONFIGURATION.md#io-engine-and-mode) for configuration and platform requirements.
+C² requires Rust 1.98.0 and supports 64-bit Linux, macOS, and Windows. `SizingOptions::new` selects Direct I/O on Linux and buffered I/O elsewhere. `RuntimeOptions::default()` selects buffered I/O on every platform. Both use the POSIX engine by default. The experimental Linux io_uring backend requires both the `io-uring` feature and `IoEngineOptions::IoUring`. On Windows, cold and warm index storage are heap-backed. See [I/O engine and mode](CONFIGURATION.md#io-engine-and-mode) for platform requirements.
 
 ## Formal verification
 

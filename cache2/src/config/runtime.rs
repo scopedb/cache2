@@ -366,7 +366,10 @@ pub enum L1EvictionPolicy {
     Sieve,
 }
 
-/// Admission after an L2 index candidate has been selected.
+/// L2 read admission and handling of read-buffer pressure.
+///
+/// Waiting applies only to execution slots. A read that cannot reserve a
+/// buffer returns immediately, including reads of staged values.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ReadAdmission {
     /// Return a miss when execution or read-memory capacity is unavailable.
@@ -437,7 +440,7 @@ pub struct RuntimeOptions {
     /// Record I/O mode (defaults to buffered; direct I/O requires supported
     /// Linux storage).
     pub io_mode: IoMode,
-    /// Admission policy after an L2 candidate has been selected.
+    /// Admission policy for L2 reads, including reads of staged values.
     pub read_admission: ReadAdmission,
     /// Cache work budget. Defaults to [`CachePolicy::LowLatency`].
     ///
