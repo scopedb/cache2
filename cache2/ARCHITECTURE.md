@@ -13,7 +13,7 @@ It is not an authoritative store. A miss, bypass, eviction, stale hit, rejected 
 3. Within those limits, weigh extra cache work against the cost of fetching from the source. Compare end-to-end latency and source traffic alongside cache throughput.
 4. Prefer newer values when the available sequence numbers make that cheap.
 
-The default combines `CachePolicy::LowLatency` with `ReadAdmission::Immediate`. `RuntimeOptions::high_hit_rate()` selects `CachePolicy::HighHitRate` and a short read queue. The policy and read admission can be configured independently. Neither mode guarantees the newest value or crash durability. Only `close_warm` publishes recoverable state.
+`RuntimeOptions::default()` combines `CachePolicy::LowLatency` with `ReadAdmission::Immediate`. [Automatic sizing](CONFIGURATION.md#sizing-a-new-cache) can select different policies. `RuntimeOptions::high_hit_rate()` selects `CachePolicy::HighHitRate` and a short read queue. The policy and read admission can be configured independently. Neither mode guarantees the newest value or crash durability. Only `close_warm` publishes recoverable state.
 
 ## Topology
 
@@ -103,7 +103,7 @@ Each MemTable buffer packs 32-byte-aligned records growing upward from offset ze
 2. Enter bounded mutation admission and try the hash-routed append shard once. Preflight two-ended MemTable capacity and reserve an append position under one short manager try-lock.
 3. Encode directly into the selected shard's active MemTable buffer and publish its footer entry to the shard's atomic lookup bucket with Release ordering.
 4. For `put`, attempt bounded L1 admission. For `put_l2`, stage through Region and remove an older exact-key L1 entry best effort.
-5. Return after bounded in-memory admission. Unflushed entries are immediately readable via lock-free per-shard volatile lookup.
+5. Return after bounded in-memory admission. The volatile lookup can serve staged entries before the flush completes.
 6. The shard worker flushes partial batches or seals full Regions with their footer trailer, writes them to storage, and batch-publishes their L2 index mappings only after write completion. An outgoing Region joins the reclaim FIFO only after the entire batch has been published and its flushing MemTable has been detached. The worker releases the global Region manager lock during index publication.
 
 Full staging or lock contention returns structured `ErrorKind::Overloaded`. Every fill tries its hash-routed append shard once across initial growth, capacity reclaim, and recovery, while reads follow the physical Region address recorded in the index. Lock contention does not force an early flush; capacity and rotation pressure still wake the affected shard worker urgently. When a Region fills, the worker seals its footer in place, swaps the clean spare MemTable in for continued writes when a Free Region is available, and pushes the outgoing Region to the sealed FIFO only after write completion and index publication. Staging admission is shard-local; optional adaptive fill budgets are shared across shards. `drain` fences all mutations accepted before its operation barrier, writes partial active data without wasting the Region, publishes their index entries, and advances the volatile cutoff so subsequent reads resolve through the durable L2 index.

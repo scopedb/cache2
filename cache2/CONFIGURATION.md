@@ -225,7 +225,7 @@ runtime.read_admission = ReadAdmission::Wait {
 };
 ```
 
-A full wait queue, memory pressure, or deadline expiry returns explicit `ErrorKind::Overloaded`. Making the timeout longer does not enlarge the queue and cannot compensate for severely undersized execution capacity. If busy misses or queue-full overloads dominate, add execution capacity or reduce L2 demand. If memory misses dominate, adding capacity can make the problem worse; add managed headroom, reduce retained buffers, or improve L1 promotion instead.
+With `Wait`, a full queue, an unavailable read buffer, or an expired admission deadline returns `ErrorKind::Overloaded`. Only execution slots have a wait queue. Buffer pressure can cause an immediate overload even when reading a staged value. Making the timeout longer does not enlarge the queue and cannot compensate for severely undersized execution capacity. If busy misses or queue-full overloads dominate, add execution capacity or reduce L2 demand. If memory misses dominate, adding capacity can make the problem worse; add managed headroom, reduce retained buffers, or improve L1 promotion instead.
 
 Size POSIX workers from peak concurrent L2 reads, not total requests. For io_uring, size `max_in_flight` to that same concurrent depth and keep ring count low until driver CPU is the measured limit. For a strict-hit bias, provision close to that peak and use immediate admission or a very short wait. For a memory/thread bias, use fewer workers plus a short deadline and accept explicit overload. Validate p99 as well as hit rate.
 
@@ -262,7 +262,7 @@ Start write execution capacity near the append-shard count. Increase it only whe
 
 The flush threshold is per append shard, defaults to 4 MiB, is 4 KiB-aligned, and ranges from 4 KiB through 4 MiB. Smaller thresholds start writes sooner and reduce the final batch left for `drain`; larger thresholds reduce write-request overhead but can delay publication and capacity recovery. Compare accepted puts plus `drain` as well as continuous traffic when tuning it. Pressure, the bounded flush delay, rotation, and `drain` can flush below the threshold, so it is not a visibility deadline.
 
-`put` and `put_l2` intentionally do not wait for staging capacity. A larger Region or more appropriately placed shards can absorb more of a finite burst, but configuration does not turn immediate admission into an unbounded lossless queue. Applications that require higher acceptance must retry with their own deadline, bypass the cache, or split bursts with completion barriers. Both `put` and `put_l2` become immediately readable via L1 or the lock-free per-shard volatile MemTable; `drain` writes pending active data and waits for L2 index publication.
+`put` and `put_l2` intentionally do not wait for staging capacity. A larger Region or more appropriately placed shards can absorb more of a finite burst, but configuration does not turn immediate admission into an unbounded lossless queue. Applications that require higher acceptance must retry with their own deadline, bypass the cache, or split bursts with completion barriers. Reads can hit values staged by either operation before `drain` writes pending data and waits for L2 index publication.
 
 ### Reclaim concurrency
 
@@ -304,7 +304,7 @@ Large Direct reads and writes use sequential submissions of at most 512 KiB. Thi
 
 Direct mode is Linux-only and requires `O_DIRECT` for aligned record I/O. It reduces page-cache duplication but can amplify small reads and exposes aligned I/O failures instead of silently falling back. Control and recovery operations remain buffered. Necessarily unaligned runtime remainders use the buffered compatibility path.
 
-io_uring is feature-gated and experimental. Enable `cache2` with `features = ["io-uring"]` on a supported Linux target. `RuntimeOptions::io_mode` stays Buffered unless Direct is chosen separately. Start from `IoUringOptions::default()` and set only the read depth:
+io_uring is feature-gated and experimental. Enable `cache2` with `features = ["io-uring"]` on a supported Linux target. The engine and I/O mode are independent. `RuntimeOptions::default()` selects buffered I/O, while `SizingOptions::new` selects Direct I/O on Linux. Start from `IoUringOptions::default()` and set only the read depth:
 
 ```rust
 use cache2::{IoEngineOptions, IoUringOptions, RuntimeOptions};
@@ -443,7 +443,7 @@ let config = CacheConfig::plan(
 )?;
 ```
 
-- Setting `l1_capacity_bytes = 0` (via `SizingOptions::without_l1()` or `RuntimeOptions`) eliminates L1 copy, shard-lock, and metadata overhead while preserving immediate lock-free read-after-write visibility through each append shard's active and flushing volatile MemTables (zero disk I/O, counted as `CacheTier::L2` / `l2_hits`).
+- Setting `l1_capacity_bytes = 0` through `SizingOptions::without_l1()` or `RuntimeOptions` removes L1 copying and eviction work. Reads can still hit staged values without disk I/O. Such hits report `CacheTier::L2` and require read-buffer capacity for nonempty values.
 - Memory saved from L1 stays available for the L2 index, concurrent aligned direct-I/O read buffers, and Region-backed values retained by callers.
 - On Linux, `SizingOptions` defaults to `IoMode::Direct` so cached NVMe blocks bypass the kernel page cache; pass `.io_mode(IoMode::Buffered)` when buffered I/O is preferred.
 

@@ -79,7 +79,8 @@ const REGION_SIZE_LADDER: [u64; 5] = [
 ///
 /// Sizing is purely deterministic from these inputs and never inspects host
 /// hardware, `/proc`, cgroups, or the filesystem. Start with [`Self::new`] and
-/// customize with chainable setters or public fields.
+/// customize with chainable setters or public fields. Each setter returns a
+/// new copy. Pass the result to [`CacheConfig::plan`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SizingOptions {
@@ -220,6 +221,10 @@ impl CacheConfig {
     /// New caches prefer 32 MiB Regions and step down for smaller budgets.
     /// Within a layout, the planner fits buffers for average-sized L2 reads
     /// before adding append shards, extra reclaim workers, and L1 capacity.
+    /// It can select [`ReadAdmission::Wait`] when memory permits and
+    /// [`CachePolicy::HighHitRate`] for large L1 entries. Check
+    /// [`Self::runtime`] for the selected policies.
+    ///
     /// On a clean restart, [`Cache::open`](crate::Cache::open) keeps the saved
     /// layout and fits runtime resources to the new budgets. If the saved
     /// layout cannot fit, open fails without discarding the clean image.

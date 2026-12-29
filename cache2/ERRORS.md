@@ -31,7 +31,7 @@ fn cache_value(cache: &Cache, key: &[u8], value: &[u8]) -> Result<(), Error> {
 }
 ```
 
-With immediate read admission, read-pool or buffer pressure returns `Ok(None)`. With waiting enabled, queue saturation, buffer pressure and deadline expiry return `ErrorKind::Overloaded`. The [`RuntimeOptions::high_hit_rate()` preset](CONFIGURATION.md#hit-rate-oriented) enables waiting. Its optional second read after Region reuse requires immediate capacity and can also return overload. Bound application retries against the full request deadline.
+With immediate read admission, read-pool or buffer pressure returns `Ok(None)`. With waiting enabled, queue saturation, buffer pressure and deadline expiry return `ErrorKind::Overloaded`. Reads wait only for execution slots. Buffer pressure can cause immediate overload even for staged values. Check `cache.config().runtime().read_admission` after automatic sizing. The [`RuntimeOptions::high_hit_rate()` preset](CONFIGURATION.md#hit-rate-oriented) enables waiting. Its optional second read after Region reuse requires immediate capacity and can also return overload. Bound application retries against the full request deadline.
 
 With `FillControlOptions::Adaptive`, new fills also return `ErrorKind::Overloaded` during controller pauses or paced-flush back-pressure; inspect `CacheSnapshot::fill_control` to distinguish controller pauses from staging pressure. Pre-timeout pauses leave `CacheHealth::Running` unchanged and do not affect reads or deletes.
 
@@ -53,7 +53,7 @@ The classification is contextual. For example, `WouldBlock` during `open` is `Bu
 
 ## Operation context
 
-`ErrorOperation` mirrors the fallible public API: storage and complete configuration construction, `open`, each request operation, snapshots, draining, and both close modes. Disk and memory queries on validated configurations are infallible. Operation context makes telemetry and policy precise without relying on the source message.
+`ErrorOperation` identifies which operation failed. `CacheConfig::new` and `CacheConfig::plan` share `BuildConfig`. Both open methods share `Open`. `io_pressure`, `snapshot`, and `stats_snapshot` share `Snapshot`. Only `detailed_snapshot` uses `DetailedSnapshot`. Disk and memory queries on validated configurations are infallible.
 
 ```rust
 use cache2::{Error, ErrorKind, ErrorOperation};
